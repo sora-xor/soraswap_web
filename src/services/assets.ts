@@ -17,6 +17,15 @@ export interface TokenAssetMetadata extends AssetDefinitionMetadata {
   token: string;
 }
 
+export const requireAssetScale = (metadata: { scale: unknown }, label: string) => {
+  if (!Number.isSafeInteger(metadata.scale) || (metadata.scale as number) < 0) {
+    throw new Error(
+      `${label} does not expose a valid non-negative integer scale on this Torii endpoint.`
+    );
+  }
+  return metadata.scale as number;
+};
+
 const fetchAliasResolution = async (baseUrl: string, alias: string): Promise<string> => {
   const cacheKey = `${baseUrl}::${alias}`;
   if (aliasResolutionCache.has(cacheKey)) {

@@ -4,7 +4,7 @@ import { Icons } from '@/components/ui/Icons';
 import SoraSpinner from '@/components/ui/SoraSpinner.vue';
 import { shorten } from '@/services/format';
 import { getRegistrySourceLabel } from '@/services/registry';
-import type { RuntimeSnapshot, ThemeMode, ViewType } from '@/types';
+import type { ConnectLivePhase, RuntimeSnapshot, ThemeMode, ViewType } from '@/types';
 
 const props = defineProps<{
   activeView: ViewType;
@@ -13,7 +13,9 @@ const props = defineProps<{
   runtimeError: string | null;
   toriiUrl: string;
   theme: ThemeMode;
-  accountId: string | null;
+  watchAccountId: string | null;
+  approvedAccountId: string | null;
+  connectPhase: ConnectLivePhase;
 }>();
 
 const emit = defineEmits<{
@@ -38,12 +40,28 @@ const mobileTabs = computed(() =>
     .filter((item): item is (typeof navItems)[number] => Boolean(item))
 );
 const activeItem = computed(() => navItems.find((item) => item.id === props.activeView) || navItems[0]);
-const connectLabel = computed(() => (props.accountId ? shorten(props.accountId, 10, 8) : 'Connect'));
-const apiVersionLabel = computed(
-  () => props.runtime?.versions?.default_version || props.runtime?.versions?.current_version || 'n/a'
+const connectLabel = computed(() =>
+  props.approvedAccountId ? shorten(props.approvedAccountId, 10, 8) : 'Connect wallet'
 );
-const contractsCount = computed(() => props.runtime?.contracts?.total ?? 0);
-const connectEnabled = computed(() => Boolean(props.runtime?.connectStatus?.enabled));
+const approvedAccountLabel = computed(() =>
+  props.approvedAccountId ? shorten(props.approvedAccountId, 10, 8) : 'Not approved'
+);
+const watchAccountLabel = computed(() =>
+  props.watchAccountId ? shorten(props.watchAccountId, 10, 8) : 'None'
+);
+const endpointHealthLabel = computed(() => props.runtime?.endpoint ? 'Ready' : 'Unknown');
+const endpointHealthClass = computed(() => props.runtime?.endpoint ? 'text-success' : '');
+const endpointLatencyLabel = computed(() =>
+  props.runtime?.endpoint ? `${props.runtime.endpoint.latencyMs} ms` : '--'
+);
+const connectPhaseLabel = computed(() =>
+  props.connectPhase.split('_').map((part) => `${part.charAt(0).toUpperCase()}${part.slice(1)}`).join(' ')
+);
+const connectPhaseClass = computed(() => {
+  if (props.connectPhase === 'approved') return 'text-success';
+  if (props.connectPhase === 'error' || props.connectPhase === 'rejected') return 'text-danger';
+  return '';
+});
 const registrySourceLabel = getRegistrySourceLabel();
 const endpointHost = computed(() => {
   try {
@@ -58,7 +76,7 @@ const goToView = (view: ViewType) => emit('change-view', view);
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="app-shell" :class="`app-shell--${activeView}`">
     <aside class="desktop-sidebar glass-panel">
       <div class="desktop-sidebar__top">
         <button class="brand-lockup" type="button" @click="goToView('swap')">
@@ -100,6 +118,7 @@ const goToView = (view: ViewType) => emit('change-view', view);
             class="nav-link"
             :class="{ 'is-active': item.id === activeView }"
             type="button"
+            :aria-current="item.id === activeView ? 'page' : undefined"
             @click="goToView(item.id)"
           >
             <span class="nav-icon-wrap">
@@ -122,18 +141,24 @@ const goToView = (view: ViewType) => emit('change-view', view);
             <strong class="mono">{{ endpointHost }}</strong>
           </div>
           <div class="status-chip">
-            <span>Contracts</span>
-            <strong>{{ contractsCount }}</strong>
+            <span>Health</span>
+            <strong :class="endpointHealthClass">{{ endpointHealthLabel }}</strong>
+          </div>
+          <div class="status-chip">
+            <span>Latency</span>
+            <strong>{{ endpointLatencyLabel }}</strong>
           </div>
           <div class="status-chip">
             <span>Connect</span>
-            <strong :class="connectEnabled ? 'text-success' : 'text-danger'">
-              {{ connectEnabled ? 'Live' : 'Offline' }}
-            </strong>
+            <strong :class="connectPhaseClass">{{ connectPhaseLabel }}</strong>
           </div>
           <div class="status-chip">
-            <span>API</span>
-            <strong class="mono">{{ apiVersionLabel }}</strong>
+            <span>Mutation account</span>
+            <strong :class="approvedAccountId ? 'text-success' : ''">{{ approvedAccountLabel }}</strong>
+          </div>
+          <div class="status-chip">
+            <span>Watch only</span>
+            <strong class="mono">{{ watchAccountLabel }}</strong>
           </div>
           <div class="status-chip">
             <span>Registry</span>
@@ -187,18 +212,24 @@ const goToView = (view: ViewType) => emit('change-view', view);
             <strong class="mono">{{ endpointHost }}</strong>
           </div>
           <div class="status-chip">
-            <span>Contracts</span>
-            <strong>{{ contractsCount }}</strong>
+            <span>Health</span>
+            <strong :class="endpointHealthClass">{{ endpointHealthLabel }}</strong>
+          </div>
+          <div class="status-chip">
+            <span>Latency</span>
+            <strong>{{ endpointLatencyLabel }}</strong>
           </div>
           <div class="status-chip">
             <span>Connect</span>
-            <strong :class="connectEnabled ? 'text-success' : 'text-danger'">
-              {{ connectEnabled ? 'Live' : 'Offline' }}
-            </strong>
+            <strong :class="connectPhaseClass">{{ connectPhaseLabel }}</strong>
           </div>
           <div class="status-chip">
-            <span>API</span>
-            <strong class="mono">{{ apiVersionLabel }}</strong>
+            <span>Mutation account</span>
+            <strong :class="approvedAccountId ? 'text-success' : ''">{{ approvedAccountLabel }}</strong>
+          </div>
+          <div class="status-chip">
+            <span>Watch only</span>
+            <strong class="mono">{{ watchAccountLabel }}</strong>
           </div>
           <div class="status-chip">
             <span>Registry</span>
@@ -218,7 +249,7 @@ const goToView = (view: ViewType) => emit('change-view', view);
 
       <main class="app-main-glass">
         <div class="page-scroll no-scrollbar">
-          <section class="page-frame">
+          <section class="page-frame" :data-view="activeView">
             <main class="page">
               <slot />
             </main>
@@ -233,6 +264,7 @@ const goToView = (view: ViewType) => emit('change-view', view);
               class="mobile-tab"
               :class="{ 'is-active': activeView === item.id }"
               type="button"
+              :aria-current="activeView === item.id ? 'page' : undefined"
               @click="goToView(item.id)"
             >
               <component :is="item.icon" :size="18" />

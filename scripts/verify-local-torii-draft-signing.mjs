@@ -4,9 +4,7 @@ import {
   AccountAddress,
   ToriiClient,
   publicKeyFromPrivate,
-  resignSignedTransaction,
   signEd25519,
-  submitSignedTransaction,
 } from '@iroha/iroha-js';
 
 const repoRoot = process.cwd();
@@ -110,6 +108,19 @@ const fetchJson = async (target, init) => {
   return response.json();
 };
 
+const probeToriiStatus = async (baseUrl) => {
+  const response = await fetch(new URL('/status', `${baseUrl}/`), {
+    headers: {
+      Accept: 'application/x-norito',
+    },
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`${response.status} ${response.statusText}`);
+  }
+  await response.body?.cancel();
+};
+
 const postContractCall = (baseUrl, body) =>
   fetchJson(new URL('/v1/contracts/call', `${baseUrl}/`), {
     method: 'POST',
@@ -119,35 +130,94 @@ const postContractCall = (baseUrl, body) =>
     body: JSON.stringify(body),
   });
 
+const requireExactDeploymentString = (value, label) => {
+  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) {
+    throw new Error(`${label} must be a non-empty exact string`);
+  }
+  return value;
+};
+
+const requireDeploymentHash = (value, label) => {
+  const hash = requireExactDeploymentString(value, label);
+  if (!/^[0-9a-f]{64}$/u.test(hash)) {
+    throw new Error(`${label} must be an exact lowercase 32-byte hex digest`);
+  }
+  return hash;
+};
+
 const resolveLocalContractDeployment = async (contractKey) => {
   const deploymentPath = path.join(localDeploymentsDir, `${contractKey}.deploy.json`);
   if (!(await exists(deploymentPath))) {
-    return {
-      contractId: contractKey,
-      namespace: (process.env.VITE_SORASWAP_NAMESPACE || 'universal').trim(),
-    };
+    throw new Error(`local deployment record is missing at ${deploymentPath}`);
   }
 
   const raw = await readFile(deploymentPath, 'utf8');
   const deployment = JSON.parse(raw);
   return {
-    contractId: String(deployment.contract_id || deployment.contract_address || contractKey).trim(),
-    namespace: String(deployment.dataspace || process.env.VITE_SORASWAP_NAMESPACE || 'universal').trim(),
+    contractAddress: requireExactDeploymentString(
+      deployment.contract_address,
+      'local deployment contract_address'
+    ),
+    dataspace: requireExactDeploymentString(deployment.dataspace, 'local deployment dataspace'),
+    codeHashHex: requireDeploymentHash(deployment.code_hash_hex, 'local deployment code_hash_hex'),
+    abiHashHex: requireDeploymentHash(deployment.abi_hash_hex, 'local deployment abi_hash_hex'),
   };
 };
 
-const buildQuoteMintRequest = (authority, namespace, contractId, creationTimeMs) => ({
-  authority,
-  namespace,
-  contract_id: contractId,
-  entrypoint: 'quote_mint',
-  payload: {
-    usdt_in: 1,
-    usdc_in: 2,
-    kusd_in: 3,
+const assertDraftDeploymentBinding = (draft, deployment) => {
+  if (draft.ok !== true || draft.submitted !== false) {
+    throw new Error('expected a successful unsigned contract-call draft response');
+  }
+  if (draft.dataspace !== deployment.dataspace) {
+    throw new Error(
+      `draft dataspace ${JSON.stringify(draft.dataspace)} does not match deployment ${JSON.stringify(deployment.dataspace)}`
+    );
+  }
+  if (draft.contract_address !== deployment.contractAddress) {
+    throw new Error(
+      `draft contract_address ${JSON.stringify(draft.contract_address)} does not match deployment ${JSON.stringify(deployment.contractAddress)}`
+    );
+  }
+  if (draft.code_hash_hex !== deployment.codeHashHex) {
+    throw new Error(
+      `draft code_hash_hex ${JSON.stringify(draft.code_hash_hex)} does not match deployment ${JSON.stringify(deployment.codeHashHex)}`
+    );
+  }
+  if (draft.abi_hash_hex !== deployment.abiHashHex) {
+    throw new Error(
+      `draft abi_hash_hex ${JSON.stringify(draft.abi_hash_hex)} does not match deployment ${JSON.stringify(deployment.abiHashHex)}`
+    );
+  }
+
+  const receipt = draft.operation_receipt;
+  if (!receipt || typeof receipt !== 'object') {
+    throw new Error('unsigned draft did not include operation_receipt');
+  }
+  if (
+    receipt.contract_address !== deployment.contractAddress
+    || receipt.code_hash_hex !== deployment.codeHashHex
+    || receipt.abi_hash_hex !== deployment.abiHashHex
+  ) {
+    throw new Error('unsigned draft operation_receipt does not repeat the exact deployment binding');
+  }
+};
+
+const createAuthorityFeePayment = (chargeLimits = []) => ({
+  payer: 'authority',
+  value: {
+    charge_limits: chargeLimits,
+    gas_limit: gasLimit,
   },
-  gas_limit: gasLimit,
+});
+
+const buildSmokeRequest = (authority, contractAddress, creationTimeMs, transactionTtlMs, feePayment) => ({
+  authority,
+  contract_address: contractAddress,
+  entrypoint: 'main',
+  payload: {},
+  fee_payment: feePayment || createAuthorityFeePayment(),
   ...(creationTimeMs ? { creation_time_ms: creationTimeMs } : {}),
+  ...(transactionTtlMs ? { transaction_ttl_ms: transactionTtlMs } : {}),
 });
 
 const ensureApplied = async (client, hashHex, label) => {
@@ -167,37 +237,36 @@ const main = async () => {
   const client = new ToriiClient(toriiUrl);
   const hubDeployment = await resolveLocalContractDeployment('n3x.n3x_hub');
 
-  const instances = await fetchJson(new URL(`/v1/contracts/instances/${hubDeployment.namespace}`, `${toriiUrl}/`));
-  const hasHub = Array.isArray(instances.instances)
-    && instances.instances.some((instance) => instance.contract_id === hubDeployment.contractId);
-  if (!hasHub) {
-    throw new Error(
-      `namespace "${hubDeployment.namespace}" does not expose n3x.n3x_hub (${hubDeployment.contractId}) on ${toriiUrl}`
-    );
+  if (!hubDeployment.contractAddress) {
+    throw new Error('n3x.n3x_hub deployment does not contain a contract_address');
   }
+  await probeToriiStatus(toriiUrl);
 
   const detachedDraft = await postContractCall(
     toriiUrl,
-    buildQuoteMintRequest(authority, hubDeployment.namespace, hubDeployment.contractId)
+    buildSmokeRequest(authority, hubDeployment.contractAddress)
   );
-  if (detachedDraft.submitted !== false) {
-    throw new Error('expected detached draft response before providing a signature');
-  }
+  assertDraftDeploymentBinding(detachedDraft, hubDeployment);
   if (!detachedDraft.signing_message_b64) {
     throw new Error('detached draft did not include signing_message_b64');
+  }
+  const quotedFeePayment = detachedDraft.operation_receipt?.fee_payment;
+  if (!quotedFeePayment) {
+    throw new Error('detached draft did not expose operation_receipt.fee_payment');
   }
   const detachedSignature = signEd25519(
     Buffer.from(detachedDraft.signing_message_b64, 'base64'),
     privateKey,
   );
   const detachedSubmit = await postContractCall(toriiUrl, {
-    ...buildQuoteMintRequest(
+    ...buildSmokeRequest(
       authority,
-      hubDeployment.namespace,
-      hubDeployment.contractId,
-      detachedDraft.creation_time_ms
+      hubDeployment.contractAddress,
+      detachedDraft.creation_time_ms,
+      detachedDraft.transaction_ttl_ms,
+      quotedFeePayment
     ),
-    public_key_hex: publicKey.toString('hex').toUpperCase(),
+    public_key_hex: publicKey.toString('hex'),
     signature_b64: detachedSignature.toString('base64'),
   });
   if (!detachedSubmit.tx_hash_hex) {
@@ -205,38 +274,16 @@ const main = async () => {
   }
   const detachedStatus = await ensureApplied(client, detachedSubmit.tx_hash_hex, 'detached submit');
 
-  const scaffoldDraft = await postContractCall(
-    toriiUrl,
-    buildQuoteMintRequest(
-      authority,
-      hubDeployment.namespace,
-      hubDeployment.contractId,
-      detachedDraft.creation_time_ms + 1
-    ),
-  );
-  const scaffoldB64 = scaffoldDraft.transaction_scaffold_b64 || scaffoldDraft.signed_transaction_b64;
-  if (!scaffoldB64) {
-    throw new Error('scaffold draft did not include transaction_scaffold_b64 or signed_transaction_b64');
-  }
-  const resignedTransaction = resignSignedTransaction(Buffer.from(scaffoldB64, 'base64'), privateKey);
-  const scaffoldSubmit = await submitSignedTransaction(client, resignedTransaction, {
-    waitForCommit: true,
-    pollIntervalMs: 250,
-    timeoutMs: 15_000,
-  });
-  const scaffoldHash = String(scaffoldSubmit.hash);
-  const scaffoldStatus = await ensureApplied(client, scaffoldHash, 'scaffold submit');
-
   process.stdout.write('Local Torii draft signing verification\n');
   process.stdout.write(`Client config: ${clientConfigPath}\n`);
   process.stdout.write(`Torii URL: ${toriiUrl}\n`);
   process.stdout.write(`Authority: ${authority}\n`);
-  process.stdout.write(`Namespace: ${hubDeployment.namespace}\n`);
-  process.stdout.write(`n3x contract id: ${hubDeployment.contractId}\n`);
+  process.stdout.write(`Dataspace: ${hubDeployment.dataspace}\n`);
+  process.stdout.write(`n3x contract address: ${hubDeployment.contractAddress}\n`);
+  process.stdout.write(`n3x code hash: ${hubDeployment.codeHashHex}\n`);
+  process.stdout.write(`n3x ABI hash: ${hubDeployment.abiHashHex}\n`);
   process.stdout.write(`Detached submit hash: ${detachedSubmit.tx_hash_hex}\n`);
   process.stdout.write(`Detached submit status: ${detachedStatus}\n`);
-  process.stdout.write(`Scaffold submit hash: ${scaffoldHash}\n`);
-  process.stdout.write(`Scaffold submit status: ${scaffoldStatus}\n`);
 };
 
 await main();

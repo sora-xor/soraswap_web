@@ -1,6 +1,6 @@
 import { fetchContractState } from '@/services/contracts';
+import { resolveContractAddressForRole, type ContractRole } from '@/services/registry';
 import type {
-  ContractStateEntry,
   LiveAutomationJob,
   LiveCoverPolicy,
   LiveFarmPosition,
@@ -17,6 +17,20 @@ interface LogicalStateEntry {
 }
 
 const DEFAULT_PREFIX_LIMIT = 1000;
+const CANONICAL_INTEGER = /^(?:0|-?[1-9]\d*)$/;
+const CANONICAL_DECIMAL = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+const CANONICAL_QUANTITY = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
+const PREFIX_RESPONSE_FIELDS = new Set([
+  'contract_address',
+  'prefix',
+  'entries',
+  'offset',
+  'limit',
+  'next_offset'
+]);
+const DECODED_ENTRY_FIELDS = new Set(['path', 'found', 'value_json']);
+
+type LogicalStateMap = Map<string, unknown>;
 
 const logicalKeySuffix = (path: string, prefix: string) => {
   const expectedPrefix = `${prefix}/`;
@@ -26,36 +40,127 @@ const logicalKeySuffix = (path: string, prefix: string) => {
   return null;
 };
 
-const normalizeNumberLike = (value: unknown, fallback = '0') => {
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return String(value);
+const requireStateValue = (map: LogicalStateMap, field: string, entityId: string) => {
+  if (!map.has(entityId)) {
+    throw new Error(`Contract state ${field}/${entityId} is missing.`);
   }
-  if (typeof value === 'bigint') {
-    return value.toString();
-  }
-  if (typeof value === 'string' && value.trim() !== '') {
-    return value.trim();
-  }
-  if (typeof value === 'boolean') {
-    return value ? '1' : '0';
-  }
-  return fallback;
+  return map.get(entityId);
 };
 
-const normalizeStringLike = (value: unknown) =>
-  typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+const requireCanonicalIdentifier = (
+  map: LogicalStateMap,
+  field: string,
+  entityId: string
+) => {
+  const value = requireStateValue(map, field, entityId);
+  if (typeof value !== 'string' || value.length === 0 || value !== value.trim()) {
+    throw new Error(`Contract state ${field}/${entityId} is not a canonical identifier.`);
+  }
+  return value;
+};
 
-const normalizeFlag = (value: unknown) => normalizeNumberLike(value) !== '0';
+const optionalCanonicalIdentifier = (
+  map: LogicalStateMap,
+  field: string,
+  entityId: string
+) => (map.has(entityId) ? requireCanonicalIdentifier(map, field, entityId) : null);
+
+const requireCanonicalNumericString = (
+  map: LogicalStateMap,
+  field: string,
+  entityId: string,
+  pattern: RegExp,
+  type: string
+) => {
+  const value = requireStateValue(map, field, entityId);
+  if (typeof value !== 'string' || !pattern.test(value)) {
+    throw new Error(`Contract state ${field}/${entityId} is not a canonical ${type}.`);
+  }
+  return value;
+};
+
+const requireCanonicalInteger = (map: LogicalStateMap, field: string, entityId: string) =>
+  requireCanonicalNumericString(map, field, entityId, CANONICAL_INTEGER, 'integer');
+
+const requireCanonicalUnsignedInteger = (
+  map: LogicalStateMap,
+  field: string,
+  entityId: string
+) => {
+  const value = requireCanonicalInteger(map, field, entityId);
+  if (value.startsWith('-')) {
+    throw new Error(`Contract state ${field}/${entityId} is not a non-negative integer.`);
+  }
+  return value;
+};
+
+const requireCanonicalDecimal = (map: LogicalStateMap, field: string, entityId: string) =>
+  requireCanonicalNumericString(map, field, entityId, CANONICAL_DECIMAL, 'decimal');
+
+const requireCanonicalQuantity = (map: LogicalStateMap, field: string, entityId: string) =>
+  requireCanonicalNumericString(map, field, entityId, CANONICAL_QUANTITY, 'quantity');
+
+const requireCanonicalFlag = (map: LogicalStateMap, field: string, entityId: string) => {
+  const value = requireCanonicalInteger(map, field, entityId);
+  if (value !== '0' && value !== '1') {
+    throw new Error(`Contract state ${field}/${entityId} is not a canonical 0/1 flag.`);
+  }
+  return value === '1';
+};
+
+const requireNameEntityId = (entityId: string, field: string) => {
+  if (entityId.length === 0 || entityId !== entityId.trim()) {
+    throw new Error(`Contract state ${field} contains a malformed entity identifier.`);
+  }
+  return entityId;
+};
+
+const requireIntegerEntityId = (entityId: string, field: string) => {
+  if (!CANONICAL_INTEGER.test(entityId) || entityId.startsWith('-')) {
+    throw new Error(`Contract state ${field} contains a malformed integer entity identifier.`);
+  }
+  return entityId;
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const rejectUnknownFields = (
+  record: Record<string, unknown>,
+  supported: Set<string>,
+  label: string
+) => {
+  const unknown = Object.keys(record).filter((field) => !supported.has(field));
+  if (unknown.length > 0) {
+    throw new Error(`${label} contains unsupported fields: ${unknown.join(', ')}.`);
+  }
+};
 
 const sortByKey = <T extends { id: string }>(items: T[]) =>
   [...items].sort((left, right) => left.id.localeCompare(right.id));
 
-const fetchLogicalMapEntries = async (baseUrl: string, prefix: string): Promise<LogicalStateEntry[]> => {
+const requireContractAddress = (role: ContractRole) => {
+  const contractAddress = resolveContractAddressForRole(role);
+  if (!contractAddress) {
+    throw new Error(
+      `No deployed contract address is configured for ${role}. Sync the registry from the target deployment.`
+    );
+  }
+  return contractAddress;
+};
+
+const fetchLogicalMapEntries = async (
+  baseUrl: string,
+  contractAddress: string,
+  prefix: string
+): Promise<LogicalStateEntry[]> => {
   let offset = 0;
   const entries: LogicalStateEntry[] = [];
+  const observedKeys = new Set<string>();
 
   while (true) {
-    const response = await fetchContractState(baseUrl, {
+    const response: unknown = await fetchContractState(baseUrl, {
+      contract_address: contractAddress,
       prefix,
       offset,
       limit: DEFAULT_PREFIX_LIMIT,
@@ -63,74 +168,153 @@ const fetchLogicalMapEntries = async (baseUrl: string, prefix: string): Promise<
       decode: 'json'
     });
 
-    response.entries.forEach((entry: ContractStateEntry) => {
+    if (!isRecord(response)) {
+      throw new Error(`Contract state ${prefix} returned a malformed response.`);
+    }
+    rejectUnknownFields(response, PREFIX_RESPONSE_FIELDS, `Contract state ${prefix} response`);
+    if (response.contract_address !== contractAddress) {
+      throw new Error(`Contract state ${prefix} returned an unexpected contract address.`);
+    }
+    if (response.prefix !== prefix) {
+      throw new Error(`Contract state ${prefix} returned an unexpected prefix.`);
+    }
+    if (response.offset !== offset || response.limit !== DEFAULT_PREFIX_LIMIT) {
+      throw new Error(`Contract state ${prefix} returned unexpected pagination metadata.`);
+    }
+    if (!Array.isArray(response.entries)) {
+      throw new Error(`Contract state ${prefix} returned malformed entries.`);
+    }
+    if (response.entries.length > DEFAULT_PREFIX_LIMIT) {
+      throw new Error(`Contract state ${prefix} exceeded the requested page limit.`);
+    }
+
+    response.entries.forEach((entry: unknown) => {
+      if (!isRecord(entry) || typeof entry.path !== 'string') {
+        throw new Error(`Contract state ${prefix} returned a malformed entry.`);
+      }
+      rejectUnknownFields(entry, DECODED_ENTRY_FIELDS, `Contract state ${entry.path} entry`);
       const key = logicalKeySuffix(entry.path, prefix);
-      if (!key) return;
+      if (key === null || key.length === 0) {
+        throw new Error(`Contract state ${prefix} returned an out-of-scope entry path.`);
+      }
+      if (entry.found !== true) {
+        throw new Error(`Contract state ${entry.path} was reported as missing.`);
+      }
+      if (!Object.prototype.hasOwnProperty.call(entry, 'value_json')) {
+        throw new Error(`Contract state ${entry.path} did not include decoded JSON.`);
+      }
+      if (observedKeys.has(key)) {
+        throw new Error(`Contract state ${prefix} returned duplicate entity ${key}.`);
+      }
+      observedKeys.add(key);
       entries.push({
         key,
         value: entry.value_json
       });
     });
 
-    if (response.next_offset === undefined || response.next_offset === null) {
+    if (!Object.prototype.hasOwnProperty.call(response, 'next_offset')) {
       break;
     }
-    offset = response.next_offset;
+    const nextOffset = response.next_offset;
+    if (
+      !Number.isSafeInteger(nextOffset) ||
+      nextOffset !== offset + response.entries.length
+    ) {
+      throw new Error(`Contract state ${prefix} returned an invalid next offset.`);
+    }
+    if (response.entries.length === 0) {
+      throw new Error(`Contract state ${prefix} returned an empty paginated page.`);
+    }
+    offset = nextOffset as number;
   }
 
   return entries;
 };
 
-const fetchLogicalMap = async (baseUrl: string, prefix: string) =>
-  new Map((await fetchLogicalMapEntries(baseUrl, prefix)).map((entry) => [entry.key, entry.value]));
+const createLogicalMapReader = (baseUrl: string, role: ContractRole) => {
+  const contractAddress = requireContractAddress(role);
+  return async (prefix: string) =>
+    new Map(
+      (await fetchLogicalMapEntries(baseUrl, contractAddress, prefix)).map((entry) => [
+        entry.key,
+        entry.value
+      ])
+    );
+};
 
 export const loadLaunchpadSales = async (baseUrl: string): Promise<LiveLaunchpadSale[]> => {
+  const fetchLogicalMap = createLogicalMapReader(baseUrl, 'launchpadSaleFactory');
   const [
+    saleOwner,
     saleAsset,
     paymentAsset,
     treasury,
     unitPrice,
+    softCap,
     hardCap,
     raised,
     sold,
+    seedInventory,
+    seededPaymentUsed,
+    seededSaleUsed,
     claimInventory,
+    claimedSupply,
+    refundedPayment,
     closed,
     successful,
     seeded,
     claimStartSlot,
     claimEndSlot
   ] = await Promise.all([
-    fetchLogicalMap(baseUrl, 'SaleAsset'),
-    fetchLogicalMap(baseUrl, 'PaymentAsset'),
-    fetchLogicalMap(baseUrl, 'Treasury'),
-    fetchLogicalMap(baseUrl, 'UnitPrice'),
-    fetchLogicalMap(baseUrl, 'HardCap'),
-    fetchLogicalMap(baseUrl, 'Raised'),
-    fetchLogicalMap(baseUrl, 'Sold'),
-    fetchLogicalMap(baseUrl, 'ClaimInventory'),
-    fetchLogicalMap(baseUrl, 'Closed'),
-    fetchLogicalMap(baseUrl, 'Successful'),
-    fetchLogicalMap(baseUrl, 'Seeded'),
-    fetchLogicalMap(baseUrl, 'ClaimStartSlot'),
-    fetchLogicalMap(baseUrl, 'ClaimEndSlot')
+    fetchLogicalMap('SaleOwner'),
+    fetchLogicalMap('SaleAsset'),
+    fetchLogicalMap('PaymentAsset'),
+    fetchLogicalMap('Treasury'),
+    fetchLogicalMap('UnitPrice'),
+    fetchLogicalMap('SoftCap'),
+    fetchLogicalMap('HardCap'),
+    fetchLogicalMap('Raised'),
+    fetchLogicalMap('Sold'),
+    fetchLogicalMap('SeedInventory'),
+    fetchLogicalMap('SeedPaymentUsed'),
+    fetchLogicalMap('SeedSaleUsed'),
+    fetchLogicalMap('ClaimInventory'),
+    fetchLogicalMap('ClaimedSupply'),
+    fetchLogicalMap('RefundedPayment'),
+    fetchLogicalMap('Closed'),
+    fetchLogicalMap('Successful'),
+    fetchLogicalMap('Seeded'),
+    fetchLogicalMap('ClaimStartSlot'),
+    fetchLogicalMap('ClaimEndSlot')
   ]);
 
-  const sales = Array.from(saleAsset.keys()).map((id) => ({
-    id,
-    saleAssetId: normalizeStringLike(saleAsset.get(id)) || '',
-    paymentAssetId: normalizeStringLike(paymentAsset.get(id)) || '',
-    treasuryAccountId: normalizeStringLike(treasury.get(id)),
-    unitPrice: normalizeNumberLike(unitPrice.get(id)),
-    hardCap: normalizeNumberLike(hardCap.get(id)),
-    raised: normalizeNumberLike(raised.get(id)),
-    sold: normalizeNumberLike(sold.get(id)),
-    claimInventory: normalizeNumberLike(claimInventory.get(id)),
-    closed: normalizeFlag(closed.get(id)),
-    successful: normalizeFlag(successful.get(id)),
-    seeded: normalizeFlag(seeded.get(id)),
-    claimStartSlot: normalizeNumberLike(claimStartSlot.get(id)),
-    claimEndSlot: normalizeNumberLike(claimEndSlot.get(id))
-  }));
+  const sales = Array.from(saleAsset.keys()).map((candidateId) => {
+    const id = requireNameEntityId(candidateId, 'SaleAsset');
+    return {
+      id,
+      ownerAccountId: requireCanonicalIdentifier(saleOwner, 'SaleOwner', id),
+      saleAssetId: requireCanonicalIdentifier(saleAsset, 'SaleAsset', id),
+      paymentAssetId: requireCanonicalIdentifier(paymentAsset, 'PaymentAsset', id),
+      treasuryAccountId: requireCanonicalIdentifier(treasury, 'Treasury', id),
+      unitPrice: requireCanonicalDecimal(unitPrice, 'UnitPrice', id),
+      softCap: requireCanonicalQuantity(softCap, 'SoftCap', id),
+      hardCap: requireCanonicalQuantity(hardCap, 'HardCap', id),
+      raised: requireCanonicalQuantity(raised, 'Raised', id),
+      sold: requireCanonicalQuantity(sold, 'Sold', id),
+      seedInventory: requireCanonicalQuantity(seedInventory, 'SeedInventory', id),
+      seededPaymentUsed: requireCanonicalQuantity(seededPaymentUsed, 'SeedPaymentUsed', id),
+      seededSaleUsed: requireCanonicalQuantity(seededSaleUsed, 'SeedSaleUsed', id),
+      claimInventory: requireCanonicalQuantity(claimInventory, 'ClaimInventory', id),
+      claimedSupply: requireCanonicalQuantity(claimedSupply, 'ClaimedSupply', id),
+      refundedPayment: requireCanonicalQuantity(refundedPayment, 'RefundedPayment', id),
+      closed: requireCanonicalFlag(closed, 'Closed', id),
+      successful: requireCanonicalFlag(successful, 'Successful', id),
+      seeded: requireCanonicalFlag(seeded, 'Seeded', id),
+      claimStartSlot: requireCanonicalUnsignedInteger(claimStartSlot, 'ClaimStartSlot', id),
+      claimEndSlot: requireCanonicalUnsignedInteger(claimEndSlot, 'ClaimEndSlot', id)
+    };
+  });
 
   return sortByKey(sales);
 };
@@ -139,6 +323,7 @@ export const loadLaunchpadAllocations = async (
   baseUrl: string,
   buyerAccountId: string
 ): Promise<LiveLaunchpadAllocation[]> => {
+  const fetchLogicalMap = createLogicalMapReader(baseUrl, 'launchpadSaleFactory');
   const [
     allocationBuyer,
     allocationSale,
@@ -147,73 +332,105 @@ export const loadLaunchpadAllocations = async (
     allocationClaimed,
     allocationRefunded
   ] = await Promise.all([
-    fetchLogicalMap(baseUrl, 'AllocationBuyer'),
-    fetchLogicalMap(baseUrl, 'AllocationSale'),
-    fetchLogicalMap(baseUrl, 'AllocationPaymentAmount'),
-    fetchLogicalMap(baseUrl, 'AllocationSaleAmount'),
-    fetchLogicalMap(baseUrl, 'AllocationClaimed'),
-    fetchLogicalMap(baseUrl, 'AllocationRefunded')
+    fetchLogicalMap('AllocationBuyer'),
+    fetchLogicalMap('AllocationSale'),
+    fetchLogicalMap('AllocationPaymentAmount'),
+    fetchLogicalMap('AllocationSaleAmount'),
+    fetchLogicalMap('AllocationClaimed'),
+    fetchLogicalMap('AllocationRefunded')
   ]);
 
-  const allocations = Array.from(allocationBuyer.entries())
-    .filter(([, buyer]) => normalizeStringLike(buyer) === buyerAccountId)
-    .map(([id, buyer]) => ({
-      id,
-      saleId: normalizeStringLike(allocationSale.get(id)) || '',
-      buyerAccountId: normalizeStringLike(buyer) || buyerAccountId,
-      paymentAmount: normalizeNumberLike(allocationPaymentAmount.get(id)),
-      saleAmount: normalizeNumberLike(allocationSaleAmount.get(id)),
-      claimedAmount: normalizeNumberLike(allocationClaimed.get(id)),
-      refunded: normalizeFlag(allocationRefunded.get(id))
-    }));
+  const allocations = Array.from(allocationBuyer.keys())
+    .map((candidateId) => {
+      const id = requireNameEntityId(candidateId, 'AllocationBuyer');
+      return {
+        id,
+        saleId: requireCanonicalIdentifier(allocationSale, 'AllocationSale', id),
+        buyerAccountId: requireCanonicalIdentifier(allocationBuyer, 'AllocationBuyer', id),
+        paymentAmount: requireCanonicalQuantity(
+          allocationPaymentAmount,
+          'AllocationPaymentAmount',
+          id
+        ),
+        saleAmount: requireCanonicalQuantity(allocationSaleAmount, 'AllocationSaleAmount', id),
+        claimedAmount: requireCanonicalQuantity(allocationClaimed, 'AllocationClaimed', id),
+        refunded: requireCanonicalFlag(allocationRefunded, 'AllocationRefunded', id)
+      };
+    })
+    .filter((allocation) => allocation.buyerAccountId === buyerAccountId);
 
   return sortByKey(allocations);
 };
 
 export const loadOptionSeries = async (baseUrl: string): Promise<LiveOptionSeries[]> => {
+  const fetchManagerMap = createLogicalMapReader(baseUrl, 'optionsManager');
+  const fetchFactoryMap = createLogicalMapReader(baseUrl, 'optionsFactory');
   const [
     underlyingAsset,
-    settlementAsset,
-    treasury,
-    strikePrice,
-    premium,
+    quoteAsset,
+    managerStatus,
+    factoryKind,
+    maxNotional,
+    premiumBps,
+    strikeBps,
+    collateralMultiplierBps,
     expirySlot,
-    active,
-    ticketsIssued,
-    ticketsExercised,
-    ticketsVoided,
-    collateralInventory,
-    collateralReserved
+    openNotional,
+    utilisationBps,
+    settlementReady
   ] = await Promise.all([
-    fetchLogicalMap(baseUrl, 'UnderlyingAsset'),
-    fetchLogicalMap(baseUrl, 'SettlementAsset'),
-    fetchLogicalMap(baseUrl, 'Treasury'),
-    fetchLogicalMap(baseUrl, 'StrikePrice'),
-    fetchLogicalMap(baseUrl, 'Premium'),
-    fetchLogicalMap(baseUrl, 'SeriesExpirySlot'),
-    fetchLogicalMap(baseUrl, 'SeriesActive'),
-    fetchLogicalMap(baseUrl, 'TicketsIssued'),
-    fetchLogicalMap(baseUrl, 'TicketsExercised'),
-    fetchLogicalMap(baseUrl, 'TicketsVoided'),
-    fetchLogicalMap(baseUrl, 'SeriesCollateralInventory'),
-    fetchLogicalMap(baseUrl, 'SeriesCollateralReserved')
+    fetchManagerMap('OptMgrSeriesUnderlyingAsset'),
+    fetchManagerMap('OptMgrSeriesQuoteAsset'),
+    fetchManagerMap('OptMgrSeriesStatus'),
+    fetchFactoryMap('OptFactorySeriesKind'),
+    fetchFactoryMap('OptFactorySeriesMaxNotional'),
+    fetchFactoryMap('OptFactorySeriesPremiumBps'),
+    fetchFactoryMap('OptFactorySeriesStrikeBps'),
+    fetchFactoryMap('OptFactorySeriesCollateralMultiplierBps'),
+    fetchFactoryMap('OptFactorySeriesExpirySlot'),
+    fetchFactoryMap('OptFactorySeriesOpenNotional'),
+    fetchFactoryMap('OptFactorySeriesUtilisationBps'),
+    fetchFactoryMap('OptFactorySeriesSettlementReady')
   ]);
 
-  const series = Array.from(underlyingAsset.keys()).map((id) => ({
-    id,
-    underlyingAssetId: normalizeStringLike(underlyingAsset.get(id)) || '',
-    settlementAssetId: normalizeStringLike(settlementAsset.get(id)) || '',
-    treasuryAccountId: normalizeStringLike(treasury.get(id)),
-    strikePrice: normalizeNumberLike(strikePrice.get(id)),
-    premium: normalizeNumberLike(premium.get(id)),
-    expirySlot: normalizeNumberLike(expirySlot.get(id)),
-    active: normalizeFlag(active.get(id)),
-    ticketsIssued: normalizeNumberLike(ticketsIssued.get(id)),
-    ticketsExercised: normalizeNumberLike(ticketsExercised.get(id)),
-    ticketsVoided: normalizeNumberLike(ticketsVoided.get(id)),
-    collateralInventory: normalizeNumberLike(collateralInventory.get(id)),
-    collateralReserved: normalizeNumberLike(collateralReserved.get(id))
-  }));
+  const seriesIds = new Set([...underlyingAsset.keys(), ...factoryKind.keys()]);
+  const series = Array.from(seriesIds).map((candidateId) => {
+    const id = requireIntegerEntityId(candidateId, 'option series');
+    const status = requireCanonicalUnsignedInteger(managerStatus, 'OptMgrSeriesStatus', id);
+    const active = status === '1';
+    return {
+      id,
+      underlyingAssetId: requireCanonicalIdentifier(
+        underlyingAsset,
+        'OptMgrSeriesUnderlyingAsset',
+        id
+      ),
+      settlementAssetId: requireCanonicalIdentifier(quoteAsset, 'OptMgrSeriesQuoteAsset', id),
+      kind: requireCanonicalUnsignedInteger(factoryKind, 'OptFactorySeriesKind', id),
+      maxNotional: requireCanonicalQuantity(maxNotional, 'OptFactorySeriesMaxNotional', id),
+      openNotional: requireCanonicalQuantity(openNotional, 'OptFactorySeriesOpenNotional', id),
+      utilisationBps: requireCanonicalUnsignedInteger(
+        utilisationBps,
+        'OptFactorySeriesUtilisationBps',
+        id
+      ),
+      collateralMultiplierBps: requireCanonicalUnsignedInteger(
+        collateralMultiplierBps,
+        'OptFactorySeriesCollateralMultiplierBps',
+        id
+      ),
+      status,
+      settlementReady: requireCanonicalFlag(
+        settlementReady,
+        'OptFactorySeriesSettlementReady',
+        id
+      ),
+      strikePrice: requireCanonicalUnsignedInteger(strikeBps, 'OptFactorySeriesStrikeBps', id),
+      premium: requireCanonicalUnsignedInteger(premiumBps, 'OptFactorySeriesPremiumBps', id),
+      expirySlot: requireCanonicalUnsignedInteger(expirySlot, 'OptFactorySeriesExpirySlot', id),
+      active
+    };
+  });
 
   return sortByKey(series);
 };
@@ -222,36 +439,76 @@ export const loadOptionTickets = async (
   baseUrl: string,
   ownerAccountId: string
 ): Promise<LiveOptionTicket[]> => {
+  const fetchLogicalMap = createLogicalMapReader(baseUrl, 'optionsFactory');
   const [
-    ticketOwner,
-    ticketSeries,
-    ticketActive,
-    ticketPremiumPaid,
-    ticketContracts,
-    ticketCollateralReserved,
-    ticketPayoutPaid
+    positionOwner,
+    positionSeries,
+    positionKind,
+    positionNotional,
+    positionPremiumPaid,
+    positionCollateralLocked,
+    positionStatus,
+    positionRecordedPayout,
+    positionSettlementReady
   ] = await Promise.all([
-    fetchLogicalMap(baseUrl, 'TicketOwner'),
-    fetchLogicalMap(baseUrl, 'TicketSeries'),
-    fetchLogicalMap(baseUrl, 'TicketActive'),
-    fetchLogicalMap(baseUrl, 'TicketPremiumPaid'),
-    fetchLogicalMap(baseUrl, 'TicketContracts'),
-    fetchLogicalMap(baseUrl, 'TicketCollateralReserved'),
-    fetchLogicalMap(baseUrl, 'TicketPayoutPaid')
+    fetchLogicalMap('OptFactoryPositionOwner'),
+    fetchLogicalMap('OptFactoryPositionSeriesId'),
+    fetchLogicalMap('OptFactoryPositionKind'),
+    fetchLogicalMap('OptFactoryPositionNotional'),
+    fetchLogicalMap('OptFactoryPositionPremiumPaid'),
+    fetchLogicalMap('OptFactoryPositionCollateralLocked'),
+    fetchLogicalMap('OptFactoryPositionStatus'),
+    fetchLogicalMap('OptFactoryPositionRecordedPayout'),
+    fetchLogicalMap('OptFactoryPositionSettlementReady')
   ]);
 
-  const tickets = Array.from(ticketOwner.entries())
-    .filter(([, owner]) => normalizeStringLike(owner) === ownerAccountId)
-    .map(([id, owner]) => ({
-      id,
-      ownerAccountId: normalizeStringLike(owner) || ownerAccountId,
-      seriesId: normalizeStringLike(ticketSeries.get(id)) || '',
-      active: normalizeFlag(ticketActive.get(id)),
-      premiumPaid: normalizeNumberLike(ticketPremiumPaid.get(id)),
-      contracts: normalizeNumberLike(ticketContracts.get(id)),
-      collateralReserved: normalizeNumberLike(ticketCollateralReserved.get(id)),
-      payoutPaid: normalizeNumberLike(ticketPayoutPaid.get(id))
-    }));
+  const tickets = Array.from(positionOwner.keys())
+    .map((candidateId) => {
+      const id = requireIntegerEntityId(candidateId, 'OptFactoryPositionOwner');
+      const status = requireCanonicalUnsignedInteger(
+        positionStatus,
+        'OptFactoryPositionStatus',
+        id
+      );
+      return {
+        id,
+        ownerAccountId: requireCanonicalIdentifier(
+          positionOwner,
+          'OptFactoryPositionOwner',
+          id
+        ),
+        seriesId: requireCanonicalUnsignedInteger(
+          positionSeries,
+          'OptFactoryPositionSeriesId',
+          id
+        ),
+        kind: requireCanonicalUnsignedInteger(positionKind, 'OptFactoryPositionKind', id),
+        status,
+        active: status === '1',
+        premiumPaid: requireCanonicalQuantity(
+          positionPremiumPaid,
+          'OptFactoryPositionPremiumPaid',
+          id
+        ),
+        notional: requireCanonicalQuantity(positionNotional, 'OptFactoryPositionNotional', id),
+        collateralLocked: requireCanonicalQuantity(
+          positionCollateralLocked,
+          'OptFactoryPositionCollateralLocked',
+          id
+        ),
+        recordedPayout: requireCanonicalQuantity(
+          positionRecordedPayout,
+          'OptFactoryPositionRecordedPayout',
+          id
+        ),
+        settlementReady: requireCanonicalFlag(
+          positionSettlementReady,
+          'OptFactoryPositionSettlementReady',
+          id
+        )
+      };
+    })
+    .filter((ticket) => ticket.ownerAccountId === ownerAccountId);
 
   return sortByKey(tickets);
 };
@@ -260,42 +517,63 @@ export const loadPerpsPositions = async (
   baseUrl: string,
   ownerAccountId: string
 ): Promise<LivePerpsPosition[]> => {
+  const fetchLogicalMap = createLogicalMapReader(baseUrl, 'perpsEngine');
   const [
     positionOwner,
+    positionMarketId,
     positionSize,
-    positionCollateral,
+    positionMargin,
     entryPrice,
     markPrice,
     indexPrice,
     fundingAccrued,
     realizedPnl,
-    liquidated
+    status,
+    activeSlot,
+    queuedSlot
   ] = await Promise.all([
-    fetchLogicalMap(baseUrl, 'PositionOwner'),
-    fetchLogicalMap(baseUrl, 'PositionSize'),
-    fetchLogicalMap(baseUrl, 'PositionCollateral'),
-    fetchLogicalMap(baseUrl, 'PositionEntryPrice'),
-    fetchLogicalMap(baseUrl, 'PositionMarkPrice'),
-    fetchLogicalMap(baseUrl, 'PositionIndexPrice'),
-    fetchLogicalMap(baseUrl, 'FundingAccrued'),
-    fetchLogicalMap(baseUrl, 'RealizedPnl'),
-    fetchLogicalMap(baseUrl, 'Liquidated')
+    fetchLogicalMap('PerpsPositionOwner'),
+    fetchLogicalMap('PerpsPositionMarketId'),
+    fetchLogicalMap('PerpsPositionSize'),
+    fetchLogicalMap('PerpsPositionMargin'),
+    fetchLogicalMap('PerpsPositionEntryPrice'),
+    fetchLogicalMap('PerpsPositionMarkPrice'),
+    fetchLogicalMap('PerpsPositionIndexPrice'),
+    fetchLogicalMap('PerpsPositionFundingAccrued'),
+    fetchLogicalMap('PerpsPositionRealizedPnl'),
+    fetchLogicalMap('PerpsPositionStatus'),
+    fetchLogicalMap('PerpsPositionActiveSlot'),
+    fetchLogicalMap('PerpsPositionQueuedSlot')
   ]);
 
-  const positions = Array.from(positionOwner.entries())
-    .filter(([, owner]) => normalizeStringLike(owner) === ownerAccountId)
-    .map(([id, owner]) => ({
-      id,
-      ownerAccountId: normalizeStringLike(owner) || ownerAccountId,
-      size: normalizeNumberLike(positionSize.get(id)),
-      collateral: normalizeNumberLike(positionCollateral.get(id)),
-      entryPrice: normalizeNumberLike(entryPrice.get(id)),
-      markPrice: normalizeNumberLike(markPrice.get(id)),
-      indexPrice: normalizeNumberLike(indexPrice.get(id)),
-      fundingAccrued: normalizeNumberLike(fundingAccrued.get(id)),
-      realizedPnl: normalizeNumberLike(realizedPnl.get(id)),
-      liquidated: normalizeFlag(liquidated.get(id))
-    }));
+  const positions = Array.from(positionOwner.keys())
+    .map((candidateId) => {
+      const id = requireIntegerEntityId(candidateId, 'PerpsPositionOwner');
+      const margin = requireCanonicalUnsignedInteger(positionMargin, 'PerpsPositionMargin', id);
+      const positionStatus = requireCanonicalUnsignedInteger(status, 'PerpsPositionStatus', id);
+      return {
+        id,
+        ownerAccountId: requireCanonicalIdentifier(positionOwner, 'PerpsPositionOwner', id),
+        marketId: requireCanonicalUnsignedInteger(positionMarketId, 'PerpsPositionMarketId', id),
+        size: requireCanonicalInteger(positionSize, 'PerpsPositionSize', id),
+        collateral: margin,
+        margin,
+        entryPrice: requireCanonicalUnsignedInteger(entryPrice, 'PerpsPositionEntryPrice', id),
+        markPrice: requireCanonicalUnsignedInteger(markPrice, 'PerpsPositionMarkPrice', id),
+        indexPrice: requireCanonicalUnsignedInteger(indexPrice, 'PerpsPositionIndexPrice', id),
+        fundingAccrued: requireCanonicalInteger(
+          fundingAccrued,
+          'PerpsPositionFundingAccrued',
+          id
+        ),
+        realizedPnl: requireCanonicalInteger(realizedPnl, 'PerpsPositionRealizedPnl', id),
+        status: positionStatus,
+        activeSlot: requireCanonicalInteger(activeSlot, 'PerpsPositionActiveSlot', id),
+        queuedSlot: requireCanonicalUnsignedInteger(queuedSlot, 'PerpsPositionQueuedSlot', id),
+        liquidated: positionStatus === '4'
+      };
+    })
+    .filter((position) => position.ownerAccountId === ownerAccountId);
 
   return sortByKey(positions);
 };
@@ -304,73 +582,118 @@ export const loadFarmPositions = async (
   baseUrl: string,
   ownerAccountId: string
 ): Promise<LiveFarmPosition[]> => {
+  const fetchLogicalMap = createLogicalMapReader(baseUrl, 'farm');
   const [positionOwner, stakeOf, accrued, claimed] = await Promise.all([
-    fetchLogicalMap(baseUrl, 'PositionOwner'),
-    fetchLogicalMap(baseUrl, 'StakeOf'),
-    fetchLogicalMap(baseUrl, 'Accrued'),
-    fetchLogicalMap(baseUrl, 'PositionClaimed')
+    fetchLogicalMap('PositionOwner'),
+    fetchLogicalMap('StakeOf'),
+    fetchLogicalMap('Accrued'),
+    fetchLogicalMap('PositionClaimed')
   ]);
 
-  const positions = Array.from(positionOwner.entries())
-    .filter(([, owner]) => normalizeStringLike(owner) === ownerAccountId)
-    .map(([id, owner]) => ({
-      id,
-      ownerAccountId: normalizeStringLike(owner) || ownerAccountId,
-      stakeAmount: normalizeNumberLike(stakeOf.get(id)),
-      accruedRewards: normalizeNumberLike(accrued.get(id)),
-      claimedRewards: normalizeNumberLike(claimed.get(id))
-    }));
+  const positions = Array.from(positionOwner.keys())
+    .map((candidateId) => {
+      const id = requireNameEntityId(candidateId, 'PositionOwner');
+      return {
+        id,
+        ownerAccountId: requireCanonicalIdentifier(positionOwner, 'PositionOwner', id),
+        stakeAmount: requireCanonicalQuantity(stakeOf, 'StakeOf', id),
+        accruedRewards: requireCanonicalQuantity(accrued, 'Accrued', id),
+        claimedRewards: requireCanonicalQuantity(claimed, 'PositionClaimed', id)
+      };
+    })
+    .filter((position) => position.ownerAccountId === ownerAccountId);
 
   return sortByKey(positions);
 };
 
 export const loadCoverPolicies = async (baseUrl: string): Promise<LiveCoverPolicy[]> => {
+  const fetchLogicalMap = createLogicalMapReader(baseUrl, 'coverPolicyManager');
   const [
-    settlementAsset,
-    vaultAccount,
     policyOwner,
-    durationSlots,
-    payoutBps,
-    premium,
-    notional,
+    lowerBound,
+    upperBound,
+    payoutAmount,
+    monitoringWindowSlots,
+    requiredObservations,
+    coveredNotional,
     premiumPaid,
+    status,
+    registrationSlot,
     breachElapsed,
-    claimPayout,
-    claimCount,
-    active,
-    expired
+    observationCount,
+    lastOracleSlot,
+    lastObservedPrice,
+    claimPayout
   ] = await Promise.all([
-    fetchLogicalMap(baseUrl, 'SettlementAsset'),
-    fetchLogicalMap(baseUrl, 'VaultAccount'),
-    fetchLogicalMap(baseUrl, 'PolicyOwner'),
-    fetchLogicalMap(baseUrl, 'DurationSlots'),
-    fetchLogicalMap(baseUrl, 'PayoutBps'),
-    fetchLogicalMap(baseUrl, 'Premium'),
-    fetchLogicalMap(baseUrl, 'PolicyNotional'),
-    fetchLogicalMap(baseUrl, 'PremiumPaid'),
-    fetchLogicalMap(baseUrl, 'BreachElapsed'),
-    fetchLogicalMap(baseUrl, 'ClaimPayout'),
-    fetchLogicalMap(baseUrl, 'ClaimCount'),
-    fetchLogicalMap(baseUrl, 'Active'),
-    fetchLogicalMap(baseUrl, 'Expired')
+    fetchLogicalMap('CoverPolicyOwner'),
+    fetchLogicalMap('CoverPolicyLowerBound'),
+    fetchLogicalMap('CoverPolicyUpperBound'),
+    fetchLogicalMap('CoverPolicyPayoutAmount'),
+    fetchLogicalMap('CoverPolicyMonitoringWindowSlots'),
+    fetchLogicalMap('CoverPolicyRequiredObservations'),
+    fetchLogicalMap('CoverPolicyCoveredNotional'),
+    fetchLogicalMap('CoverPolicyPremiumPaid'),
+    fetchLogicalMap('CoverPolicyStatus'),
+    fetchLogicalMap('CoverPolicyRegistrationSlot'),
+    fetchLogicalMap('CoverPolicyBreachElapsedSlots'),
+    fetchLogicalMap('CoverPolicyObservationCount'),
+    fetchLogicalMap('CoverPolicyLastOracleSlot'),
+    fetchLogicalMap('CoverPolicyLastObservedPrice'),
+    fetchLogicalMap('CoverPolicyClaimPayout')
   ]);
 
-  const policies = Array.from(settlementAsset.keys()).map((id) => ({
-    id,
-    settlementAssetId: normalizeStringLike(settlementAsset.get(id)) || '',
-    vaultAccountId: normalizeStringLike(vaultAccount.get(id)),
-    ownerAccountId: normalizeStringLike(policyOwner.get(id)),
-    durationSlots: normalizeNumberLike(durationSlots.get(id)),
-    payoutBps: normalizeNumberLike(payoutBps.get(id)),
-    premium: normalizeNumberLike(premium.get(id)),
-    notional: normalizeNumberLike(notional.get(id)),
-    premiumPaid: normalizeNumberLike(premiumPaid.get(id)),
-    breachElapsed: normalizeNumberLike(breachElapsed.get(id)),
-    claimPayout: normalizeNumberLike(claimPayout.get(id)),
-    claimCount: normalizeNumberLike(claimCount.get(id)),
-    active: normalizeFlag(active.get(id)),
-    expired: normalizeFlag(expired.get(id))
-  }));
+  const policies = Array.from(policyOwner.keys()).map((candidateId) => {
+    const id = requireIntegerEntityId(candidateId, 'CoverPolicyOwner');
+    const policyStatus = requireCanonicalUnsignedInteger(status, 'CoverPolicyStatus', id);
+    return {
+      id,
+      ownerAccountId: requireCanonicalIdentifier(policyOwner, 'CoverPolicyOwner', id),
+      lowerBound: requireCanonicalDecimal(lowerBound, 'CoverPolicyLowerBound', id),
+      upperBound: requireCanonicalDecimal(upperBound, 'CoverPolicyUpperBound', id),
+      payoutAmount: requireCanonicalQuantity(payoutAmount, 'CoverPolicyPayoutAmount', id),
+      monitoringWindowSlots: requireCanonicalUnsignedInteger(
+        monitoringWindowSlots,
+        'CoverPolicyMonitoringWindowSlots',
+        id
+      ),
+      requiredObservations: requireCanonicalUnsignedInteger(
+        requiredObservations,
+        'CoverPolicyRequiredObservations',
+        id
+      ),
+      coveredNotional: requireCanonicalQuantity(
+        coveredNotional,
+        'CoverPolicyCoveredNotional',
+        id
+      ),
+      premiumPaid: requireCanonicalQuantity(premiumPaid, 'CoverPolicyPremiumPaid', id),
+      registrationSlot: requireCanonicalUnsignedInteger(
+        registrationSlot,
+        'CoverPolicyRegistrationSlot',
+        id
+      ),
+      breachElapsed: requireCanonicalUnsignedInteger(
+        breachElapsed,
+        'CoverPolicyBreachElapsedSlots',
+        id
+      ),
+      observationCount: requireCanonicalUnsignedInteger(
+        observationCount,
+        'CoverPolicyObservationCount',
+        id
+      ),
+      lastOracleSlot: requireCanonicalInteger(lastOracleSlot, 'CoverPolicyLastOracleSlot', id),
+      lastObservedPrice: requireCanonicalDecimal(
+        lastObservedPrice,
+        'CoverPolicyLastObservedPrice',
+        id
+      ),
+      claimPayout: requireCanonicalQuantity(claimPayout, 'CoverPolicyClaimPayout', id),
+      status: policyStatus,
+      active: policyStatus === '1',
+      expired: policyStatus === '4'
+    };
+  });
 
   return sortByKey(policies);
 };
@@ -387,6 +710,7 @@ export const loadAutomationJobs = async (
   baseUrl: string,
   ownerAccountId: string
 ): Promise<LiveAutomationJob[]> => {
+  const fetchLogicalMap = createLogicalMapReader(baseUrl, 'automationQueue');
   const [
     jobOwner,
     jobExecutor,
@@ -400,35 +724,46 @@ export const loadAutomationJobs = async (
     lastRunSlot,
     runCount
   ] = await Promise.all([
-    fetchLogicalMap(baseUrl, 'JobOwner'),
-    fetchLogicalMap(baseUrl, 'JobExecutor'),
-    fetchLogicalMap(baseUrl, 'JobPayloadHash'),
-    fetchLogicalMap(baseUrl, 'JobStatus'),
-    fetchLogicalMap(baseUrl, 'RetryCount'),
-    fetchLogicalMap(baseUrl, 'JobNextSlot'),
-    fetchLogicalMap(baseUrl, 'JobCronIntervalSlots'),
-    fetchLogicalMap(baseUrl, 'JobMaxRetries'),
-    fetchLogicalMap(baseUrl, 'JobRetryDelaySlots'),
-    fetchLogicalMap(baseUrl, 'JobLastRunSlot'),
-    fetchLogicalMap(baseUrl, 'JobRunCount')
+    fetchLogicalMap('JobOwner'),
+    fetchLogicalMap('JobExecutor'),
+    fetchLogicalMap('JobPayloadHash'),
+    fetchLogicalMap('JobStatus'),
+    fetchLogicalMap('RetryCount'),
+    fetchLogicalMap('JobNextSlot'),
+    fetchLogicalMap('JobCronIntervalSlots'),
+    fetchLogicalMap('JobMaxRetries'),
+    fetchLogicalMap('JobRetryDelaySlots'),
+    fetchLogicalMap('JobLastRunSlot'),
+    fetchLogicalMap('JobRunCount')
   ]);
 
-  const jobs = Array.from(jobOwner.entries())
-    .filter(([, owner]) => normalizeStringLike(owner) === ownerAccountId)
-    .map(([id, owner]) => ({
-      id,
-      ownerAccountId: normalizeStringLike(owner) || ownerAccountId,
-      executorAccountId: normalizeStringLike(jobExecutor.get(id)),
-      payloadHash: normalizeNumberLike(payloadHash.get(id)),
-      status: normalizeNumberLike(status.get(id)),
-      retryCount: normalizeNumberLike(retryCount.get(id)),
-      nextSlot: normalizeNumberLike(nextSlot.get(id)),
-      cronIntervalSlots: normalizeNumberLike(cronIntervalSlots.get(id)),
-      maxRetries: normalizeNumberLike(maxRetries.get(id)),
-      retryDelaySlots: normalizeNumberLike(retryDelaySlots.get(id)),
-      lastRunSlot: normalizeNumberLike(lastRunSlot.get(id)),
-      runCount: normalizeNumberLike(runCount.get(id))
-    }));
+  const jobs = Array.from(jobOwner.keys())
+    .map((candidateId) => {
+      const id = requireNameEntityId(candidateId, 'JobOwner');
+      return {
+        id,
+        ownerAccountId: requireCanonicalIdentifier(jobOwner, 'JobOwner', id),
+        executorAccountId: optionalCanonicalIdentifier(jobExecutor, 'JobExecutor', id),
+        payloadHash: requireCanonicalInteger(payloadHash, 'JobPayloadHash', id),
+        status: requireCanonicalUnsignedInteger(status, 'JobStatus', id),
+        retryCount: requireCanonicalUnsignedInteger(retryCount, 'RetryCount', id),
+        nextSlot: requireCanonicalUnsignedInteger(nextSlot, 'JobNextSlot', id),
+        cronIntervalSlots: requireCanonicalUnsignedInteger(
+          cronIntervalSlots,
+          'JobCronIntervalSlots',
+          id
+        ),
+        maxRetries: requireCanonicalUnsignedInteger(maxRetries, 'JobMaxRetries', id),
+        retryDelaySlots: requireCanonicalUnsignedInteger(
+          retryDelaySlots,
+          'JobRetryDelaySlots',
+          id
+        ),
+        lastRunSlot: requireCanonicalUnsignedInteger(lastRunSlot, 'JobLastRunSlot', id),
+        runCount: requireCanonicalUnsignedInteger(runCount, 'JobRunCount', id)
+      };
+    })
+    .filter((job) => job.ownerAccountId === ownerAccountId);
 
   return sortByKey(jobs);
 };

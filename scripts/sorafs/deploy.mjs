@@ -720,7 +720,7 @@ const main = async () => {
   const { paths, sorafsCli, urls } = performPackaging(config);
   process.stdout.write(`[sorafs] Packaged ${urls.content_cid}\n`);
   process.stdout.write(`[sorafs] CID host: ${urls.cid_host_url ?? 'not configured'}\n`);
-  process.stdout.write(`[sorafs] Path gateway: ${urls.cid_gateway_url}\n`);
+  process.stdout.write(`[sorafs] Torii diagnostic URL: ${urls.cid_gateway_url}\n`);
 
   if (config.command === 'package') {
     return;
@@ -761,8 +761,7 @@ const main = async () => {
   writeJson(paths.packageSummaryPath, summary);
 
   process.stdout.write(`[sorafs] Published ${urls.content_cid}\n`);
-  process.stdout.write(`[sorafs] Primary URL: ${urls.cid_host_url ?? urls.cid_gateway_url}\n`);
-  process.stdout.write(`[sorafs] Compatibility URL: ${urls.cid_gateway_url}\n`);
+  process.stdout.write(`[sorafs] Primary URL: ${urls.cid_host_url ?? 'not configured'}\n`);
 };
 
 main().catch((error) => {

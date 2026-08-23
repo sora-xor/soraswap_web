@@ -1,12 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import ConnectQrCard from '@/components/ui/ConnectQrCard.vue';
-import { resolveConnectLaunchUri, resolveConnectLaunchUriForProtocol } from '@/services/connect';
+import { SORASWAP_DATASPACE } from '@/services/env';
 import { getRegistrySourceLabel } from '@/services/registry';
 import type {
   AppRuntimeConfig,
   ConnectPreview,
-  ConnectSessionResponse,
   LiveConnectState,
   RuntimePresetId,
   RuntimeSnapshot,
@@ -16,32 +14,27 @@ import type {
 const props = defineProps<{
   runtime: RuntimeSnapshot | null;
   runtimeError: string | null;
-  accountId: string | null;
-  authorityPublicKeyHex: string;
-  effectiveAuthorityPublicKeyHex: string;
+  watchAccountId: string | null;
+  approvedSigningPublicKeyHex: string;
   connectPreview: ConnectPreview | null;
-  connectResponse: ConnectSessionResponse | null;
   connectBusy: boolean;
   connectError: string | null;
   liveConnect: LiveConnectState;
   theme: ThemeMode;
   runtimeConfig: AppRuntimeConfig;
   runtimePresetLabel: string;
-  toriiUrl: string;
-  appName: string;
-  appUrl: string;
   writeGateReason: string;
-  registryExpectedTotal: number;
-  registryDiscoveredTotal: number;
-  registryVerifiedTotal: number;
-  registryMissingContractAddresses: string[];
+  registryManifestTotal: number;
+  registryConfiguredRoleTotal: number;
+  registryMissingContractKeys: string[];
+  registryNetworkId: string;
+  registryNetworkMatches: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'generate-connect'): void;
   (e: 'set-account', value: string): void;
   (e: 'clear-account'): void;
-  (e: 'set-authority-public-key', value: string): void;
   (e: 'set-theme', value: ThemeMode): void;
   (e: 'refresh-runtime'): void;
   (e: 'save-runtime-config', value: Partial<AppRuntimeConfig>): void;
@@ -49,27 +42,17 @@ const emit = defineEmits<{
   (e: 'reset-runtime-config'): void;
 }>();
 
-const accountInput = ref(props.accountId || '');
-const authorityPublicKeyInput = ref(props.authorityPublicKeyHex || '');
+const accountInput = ref(props.watchAccountId || '');
 const toriiUrlInput = ref(props.runtimeConfig.toriiUrl);
-const dataspaceInput = ref(props.runtimeConfig.dataspace);
-const chainIdInput = ref(props.runtimeConfig.connectChainId);
 const appNameInput = ref(props.runtimeConfig.connectAppName);
 const appUrlInput = ref(props.runtimeConfig.connectAppUrl);
 const refreshMsInput = ref(String(props.runtimeConfig.refreshMs));
 const copyState = ref('');
 
 watch(
-  () => props.accountId,
+  () => props.watchAccountId,
   (next) => {
     accountInput.value = next || '';
-  }
-);
-
-watch(
-  () => props.authorityPublicKeyHex,
-  (next) => {
-    authorityPublicKeyInput.value = next || '';
   }
 );
 
@@ -77,8 +60,6 @@ watch(
   () => props.runtimeConfig,
   (next) => {
     toriiUrlInput.value = next.toriiUrl;
-    dataspaceInput.value = next.dataspace;
-    chainIdInput.value = next.connectChainId;
     appNameInput.value = next.connectAppName;
     appUrlInput.value = next.connectAppUrl;
     refreshMsInput.value = String(next.refreshMs);
@@ -86,15 +67,10 @@ watch(
   { deep: true }
 );
 
-const responseJson = computed(() => (props.connectResponse ? JSON.stringify(props.connectResponse, null, 2) : ''));
-const liveFrameJson = computed(() => (props.liveConnect.lastFrame ? JSON.stringify(props.liveConnect.lastFrame, null, 2) : ''));
-const liveEnvelopeJson = computed(() => (props.liveConnect.lastEnvelope ? JSON.stringify(props.liveConnect.lastEnvelope, null, 2) : ''));
 const registrySourceLabel = getRegistrySourceLabel();
-const walletCanonicalUri = computed(() => resolveConnectLaunchUri('wallet', props.connectPreview, props.connectResponse));
-const walletLaunchUri = computed(() =>
-  resolveConnectLaunchUriForProtocol('wallet', props.connectPreview, props.connectResponse)
+const endpointCheckedAtLabel = computed(() =>
+  props.runtime?.lastUpdatedAt ? new Date(props.runtime.lastUpdatedAt).toLocaleTimeString() : '--'
 );
-const appLaunchUri = computed(() => resolveConnectLaunchUri('app', props.connectPreview, props.connectResponse));
 
 const copy = async (value: string, label: string) => {
   try {
@@ -112,18 +88,12 @@ const saveRuntimeConfig = () => {
   const refreshMs = Number.parseInt(refreshMsInput.value, 10);
   emit('save-runtime-config', {
     toriiUrl: toriiUrlInput.value,
-    dataspace: dataspaceInput.value,
-    connectChainId: chainIdInput.value,
     connectAppName: appNameInput.value,
     connectAppUrl: appUrlInput.value,
     refreshMs: Number.isFinite(refreshMs) ? refreshMs : props.runtimeConfig.refreshMs
   });
 };
 
-const openUri = (value: string) => {
-  if (!value || typeof window === 'undefined') return;
-  window.location.href = value;
-};
 </script>
 
 <template>
@@ -132,7 +102,7 @@ const openUri = (value: string) => {
       <p class="eyebrow">More</p>
       <h2 class="panel-title">Connect, diagnostics, and runtime controls</h2>
       <p class="panel-subtitle">
-        This app now supports Iroha Connect session bootstrap, the live encrypted approval and signing channel, direct watch mode, and detached contract-call submit. Endpoint settings are runtime-editable so the same static bundle can target TAIRA or a local sibling node.
+        This app supports Iroha Connect approval and detached signing, direct watch mode, and runtime-editable Torii reads. Writes require the selected endpoint to match this bundle's deployment registry exactly.
       </p>
       <div class="action-row">
         <button class="button" type="button" :disabled="connectBusy" @click="emit('generate-connect')">
@@ -156,20 +126,12 @@ const openUri = (value: string) => {
         <p class="eyebrow">Endpoint</p>
         <h3 class="panel-title">Runtime Torii target</h3>
         <p class="panel-subtitle">
-          Current preset: {{ runtimePresetLabel }}. Changing any of these values resets the live Connect session and refreshes runtime discovery.
+          Current preset: {{ runtimePresetLabel }}. Changing any of these values resets the active Connect session and refreshes endpoint health.
         </p>
         <div class="form-grid">
           <label class="field">
             <span>Torii URL</span>
             <input v-model="toriiUrlInput" class="input mono" placeholder="https://taira.sora.org" />
-          </label>
-          <label class="field">
-            <span>Dataspace</span>
-            <input v-model="dataspaceInput" class="input mono" placeholder="universal" />
-          </label>
-          <label class="field">
-            <span>Connect chain id</span>
-            <input v-model="chainIdInput" class="input mono" placeholder="809574f5-fee7-5e69-bfcf-52451e42d50f" />
           </label>
           <label class="field">
             <span>Refresh ms</span>
@@ -194,9 +156,10 @@ const openUri = (value: string) => {
 
       <section class="panel">
         <p class="eyebrow">Watch mode</p>
-        <h3 class="panel-title">Read any account directly and prepare detached authorities</h3>
+        <h3 class="panel-title">Read any account directly</h3>
+        <p class="panel-subtitle">A watched account is read-only and never becomes the mutation identity without a separate wallet approval.</p>
         <label class="field">
-          <span>Account ID</span>
+          <span>Read-only account ID</span>
           <input
             v-model="accountInput"
             class="input mono"
@@ -211,26 +174,14 @@ const openUri = (value: string) => {
             Clear
           </button>
         </div>
-        <label class="field">
-          <span>Authority public key override</span>
-          <input
-            v-model="authorityPublicKeyInput"
-            class="input mono"
-            placeholder="32-byte Ed25519 public key hex"
-          />
-        </label>
-        <div class="action-row">
-          <button class="button is-ghost" type="button" @click="emit('set-authority-public-key', authorityPublicKeyInput)">
-            Save public key
-          </button>
-          <button class="button is-ghost" type="button" @click="emit('set-authority-public-key', '')">
-            Clear public key
-          </button>
-        </div>
         <div class="summary-list">
           <div>
-            <span>Effective public key</span>
-            <strong class="mono">{{ effectiveAuthorityPublicKeyHex || '--' }}</strong>
+            <span>Watched account</span>
+            <strong class="mono">{{ watchAccountId || '--' }}</strong>
+          </div>
+          <div>
+            <span>Authority</span>
+            <strong>Reads only</strong>
           </div>
         </div>
       </section>
@@ -243,20 +194,20 @@ const openUri = (value: string) => {
         <div class="summary-list">
           <div>
             <span>Theme</span>
-            <strong>{{ theme }}</strong>
+            <strong>{{ theme === 'night' ? 'Dark' : 'Light' }}</strong>
           </div>
           <div>
             <span>App name</span>
-            <strong>{{ appName }}</strong>
+            <strong>{{ runtimeConfig.connectAppName }}</strong>
           </div>
           <div>
             <span>App URL</span>
-            <strong class="mono">{{ appUrl || '--' }}</strong>
+            <strong class="mono">{{ runtimeConfig.connectAppUrl || '--' }}</strong>
           </div>
         </div>
         <div class="action-row">
-          <button class="button is-ghost" type="button" @click="emit('set-theme', 'night')">Night</button>
-          <button class="button is-ghost" type="button" @click="emit('set-theme', 'paper')">Paper</button>
+          <button class="button is-ghost" type="button" @click="emit('set-theme', 'night')">Dark</button>
+          <button class="button is-ghost" type="button" @click="emit('set-theme', 'paper')">Light</button>
         </div>
       </section>
 
@@ -266,19 +217,31 @@ const openUri = (value: string) => {
         <div class="summary-list">
           <div>
             <span>Torii URL</span>
-            <strong class="mono">{{ toriiUrl }}</strong>
+            <strong class="mono">{{ runtimeConfig.toriiUrl }}</strong>
           </div>
           <div>
-            <span>Connect enabled</span>
-            <strong>{{ runtime?.connectStatus?.enabled ? 'yes' : 'no' }}</strong>
+            <span>SoraSwap dataspace</span>
+            <strong class="mono">{{ SORASWAP_DATASPACE }}</strong>
           </div>
           <div>
-            <span>Dataspace instances</span>
-            <strong>{{ runtime?.contracts?.total ?? 0 }}</strong>
+            <span>Endpoint health</span>
+            <strong>{{ runtime?.endpoint ? 'healthy and ready' : 'unknown' }}</strong>
           </div>
           <div>
-            <span>API version</span>
-            <strong>{{ runtime?.versions?.default_version || runtime?.versions?.current_version || '--' }}</strong>
+            <span>Probe latency</span>
+            <strong>{{ runtime?.endpoint ? `${runtime.endpoint.latencyMs} ms` : '--' }}</strong>
+          </div>
+          <div>
+            <span>Endpoint NetworkId</span>
+            <strong class="mono">{{ runtime?.endpoint?.networkId || '--' }}</strong>
+          </div>
+          <div>
+            <span>Last health check</span>
+            <strong>{{ endpointCheckedAtLabel }}</strong>
+          </div>
+          <div>
+            <span>Connect phase</span>
+            <strong>{{ liveConnect.phase }}</strong>
           </div>
         </div>
       </section>
@@ -286,7 +249,7 @@ const openUri = (value: string) => {
 
     <section class="panel" v-if="connectPreview">
       <p class="eyebrow">Connect session</p>
-      <h3 class="panel-title">Wallet pairing bootstrap and live app channel</h3>
+      <h3 class="panel-title">Wallet pairing bootstrap and app channel</h3>
       <div class="summary-list">
         <div>
           <span>SID</span>
@@ -305,104 +268,28 @@ const openUri = (value: string) => {
           <strong>{{ liveConnect.socketState }}</strong>
         </div>
       </div>
-      <div class="stack">
-        <ConnectQrCard
-          :value="walletLaunchUri"
-          label="Wallet connect QR"
-          description="Scan this irohaconnect launch code on mobile, or open it directly when the wallet is installed on the same device."
-        />
-        <div class="split-grid">
-          <label class="field">
-            <span>Launch URI</span>
-            <div class="code-block mono">{{ walletLaunchUri || '--' }}</div>
-          </label>
-          <label class="field">
-            <span>Canonical wallet URI</span>
-            <div class="code-block mono">{{ walletCanonicalUri || '--' }}</div>
-          </label>
-        </div>
-        <label class="field">
-          <span>App URI</span>
-          <div class="code-block mono">{{ appLaunchUri || '--' }}</div>
-        </label>
-        <div class="action-row">
-          <button
-            class="button"
-            type="button"
-            :disabled="!walletLaunchUri"
-            @click="openUri(walletLaunchUri)"
-          >
-            Open Iroha Connect
-          </button>
-          <button
-            class="button is-ghost"
-            type="button"
-            :disabled="!walletLaunchUri"
-            @click="copy(walletLaunchUri, 'Wallet URI')"
-          >
-            Copy launch URI
-          </button>
-          <button
-            class="button is-ghost"
-            type="button"
-            :disabled="!walletCanonicalUri"
-            @click="copy(walletCanonicalUri, 'Canonical wallet URI')"
-          >
-            Copy canonical URI
-          </button>
-          <button
-            class="button is-ghost"
-            type="button"
-            :disabled="!appLaunchUri"
-            @click="copy(appLaunchUri, 'App URI')"
-          >
-            Copy app URI
-          </button>
-          <button class="button is-ghost" type="button" @click="copy(connectPreview.sid, 'SID')">Copy SID</button>
-        </div>
+      <div class="action-row">
+        <button class="button is-ghost" type="button" @click="copy(connectPreview.sid, 'SID')">Copy SID</button>
       </div>
     </section>
 
-    <section class="panel" v-if="connectPreview">
-      <p class="eyebrow">Live connect state</p>
-      <h3 class="panel-title">Open and approval status</h3>
+    <section class="panel" v-if="connectPreview || liveConnect.phase === 'approved'">
+      <p class="eyebrow">Connect approval</p>
+      <h3 class="panel-title">Mutation identity and request state</h3>
       <div class="summary-list">
         <div>
-          <span>Open sent</span>
-          <strong>{{ liveConnect.openSent ? 'yes' : 'no' }}</strong>
-        </div>
-        <div>
-          <span>Approved account</span>
+          <span>Approved mutation account</span>
           <strong class="mono">{{ liveConnect.approvedAccountId || '--' }}</strong>
         </div>
         <div>
-          <span>Wallet X25519 key</span>
-          <strong class="mono">{{ liveConnect.walletPublicKeyHex || '--' }}</strong>
-        </div>
-        <div>
-          <span>Approval signature verified</span>
-          <strong>{{ liveConnect.approvalVerified === null ? 'pending' : liveConnect.approvalVerified ? 'yes' : 'no' }}</strong>
+          <span>Approved signing key</span>
+          <strong class="mono">{{ approvedSigningPublicKeyHex || '--' }}</strong>
         </div>
         <div>
           <span>Pending sign request</span>
           <strong>{{ liveConnect.pendingRequest ? 'yes' : 'no' }}</strong>
         </div>
       </div>
-    </section>
-
-    <section class="panel" v-if="responseJson">
-      <p class="eyebrow">Torii session response</p>
-      <div class="code-block mono">{{ responseJson }}</div>
-    </section>
-
-    <section class="panel" v-if="liveFrameJson">
-      <p class="eyebrow">Last connect frame</p>
-      <div class="code-block mono">{{ liveFrameJson }}</div>
-    </section>
-
-    <section class="panel" v-if="liveEnvelopeJson">
-      <p class="eyebrow">Last decrypted envelope</p>
-      <div class="code-block mono">{{ liveEnvelopeJson }}</div>
     </section>
 
     <section class="panel">
@@ -414,20 +301,29 @@ const openUri = (value: string) => {
           <strong>{{ registrySourceLabel }}</strong>
         </div>
         <div>
+          <span>Registry network</span>
+          <strong class="mono">{{ registryNetworkId }}</strong>
+        </div>
+        <div>
+          <span>Live endpoint match</span>
+          <strong :class="registryNetworkMatches ? 'text-success' : 'text-danger'">
+            {{ registryNetworkMatches ? 'yes' : 'no' }}
+          </strong>
+        </div>
+        <div>
           <span>Deploy-address-backed contracts</span>
-          <strong>{{ registryExpectedTotal }}</strong>
+          <strong>{{ registryManifestTotal }}</strong>
         </div>
         <div>
-          <span>Discovered on endpoint</span>
-          <strong>{{ registryDiscoveredTotal }}</strong>
-        </div>
-        <div>
-          <span>Code-hash verified</span>
-          <strong>{{ registryVerifiedTotal }}</strong>
+          <span>Product roles configured</span>
+          <strong>{{ registryConfiguredRoleTotal }}</strong>
         </div>
       </div>
-      <div v-if="registryMissingContractAddresses.length" class="code-block mono">
-        {{ registryMissingContractAddresses.join('\n') }}
+      <p class="panel-subtitle">
+        Runtime code and ABI hashes are verified against these manifests on every unsigned write draft, before signing.
+      </p>
+      <div v-if="registryMissingContractKeys.length" class="code-block mono">
+        {{ registryMissingContractKeys.join('\n') }}
       </div>
     </section>
   </div>

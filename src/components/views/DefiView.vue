@@ -1,45 +1,59 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import ExecutionInspector from '@/components/ExecutionInspector.vue';
 import { SORASWAP_MODULES } from '@/data/soraswap';
 import { formatBaseUnits, scaleDecimalToBaseUnits } from '@/services/amounts';
+import { CONTRACT_CALL_SIGNING_DOMAIN } from '@/services/connectSignature';
 import {
+  requireAssetScale,
   resolveAssetDefinitionMetadata,
   resolveTokenAssetMetadata,
   type AssetDefinitionMetadata
 } from '@/services/assets';
-import { fetchFarmConfig, prepareContractCallDraft } from '@/services/contracts';
+import {
+  createAuthorityFeePayment,
+  fetchCoverManagerConfig,
+  fetchFarmConfig,
+  prepareContractCallDraft
+} from '@/services/contracts';
 import { formatNumber } from '@/services/format';
+import { SORASWAP_DATASPACE } from '@/services/env';
 import { buildDefiIntent, type DefiOperationKind } from '@/services/intents';
+import { createLatestRequestGate } from '@/services/latestRequest';
 import {
   loadAutomationJobs,
   loadCoverPolicies,
   loadFarmPositions
 } from '@/services/liveSoraswap';
-import { resolveContractAddressForRole, summarizeModuleRegistryCoverage } from '@/services/registry';
+import {
+  getContractRoleRegistryStatus,
+  resolveContractAddressForRole,
+  summarizeModuleRegistryCoverage,
+  type ContractRole
+} from '@/services/registry';
 import { toriiClient } from '@/services/torii';
 import type {
   ContractCallDraftRequest,
   ContractCallResponse,
   ContractCallSubmitResult,
-  ContractInstancesResponse,
   FarmConfig,
   LiveAutomationJob,
   LiveCoverPolicy,
-  LiveFarmPosition
+  LiveFarmPosition,
+  PipelineStatusOutcome
 } from '@/types';
 
 const props = defineProps<{
-  contracts: ContractInstancesResponse | null;
   writeGateReason: string;
   toriiUrl: string;
-  dataspace: string;
+  networkId: string | null;
   authorityAccountId: string | null;
   connectReady: boolean;
   submitDraftViaConnect: (input: {
     request: ContractCallDraftRequest;
     draft: ContractCallResponse;
     domainTag: string;
+    signal: AbortSignal;
   }) => Promise<ContractCallSubmitResult>;
 }>();
 
@@ -47,18 +61,41 @@ const emit = defineEmits<{
   (e: 'open-connect'): void;
 }>();
 
+type DefiModuleId = 'n3x' | 'farms' | 'cover' | 'automation';
+
+const DEFI_MODULE_ROLE: Record<DefiModuleId, ContractRole> = {
+  n3x: 'n3xHub',
+  farms: 'farm',
+  cover: 'coverPolicyManager',
+  automation: 'automationQueue'
+};
+
+const getModuleMutationStatus = (moduleId: DefiModuleId) =>
+  getContractRoleRegistryStatus(DEFI_MODULE_ROLE[moduleId], props.networkId);
+
 const moduleCoverage = computed(() => {
-  const instances = props.contracts?.instances || [];
   return Object.fromEntries(
-    SORASWAP_MODULES.map((module) => [module.id, summarizeModuleRegistryCoverage(module.id, instances)])
+    SORASWAP_MODULES.map((module) => [
+      module.id,
+      summarizeModuleRegistryCoverage(module.id, props.networkId)
+    ])
   );
 });
 const getCoverage = (moduleId: string) => moduleCoverage.value[moduleId];
-const isDiscovered = (moduleId: string) => getCoverage(moduleId)?.discoveredTotal > 0;
-const isVerified = (moduleId: string) => {
+const hasConfiguredRole = (moduleId: string) =>
+  (getCoverage(moduleId)?.configuredRoleTotal || 0) > 0;
+const isConfigured = (moduleId: string) => {
   const coverage = getCoverage(moduleId);
-  return Boolean(coverage && coverage.expectedTotal > 0 && coverage.verifiedTotal === coverage.expectedTotal);
+  return Boolean(
+    coverage &&
+    coverage.networkMatches &&
+    coverage.requiredRoleTotal > 0 &&
+    coverage.configuredRoleTotal === coverage.requiredRoleTotal
+  );
 };
+const configuredModuleCount = computed(() =>
+  SORASWAP_MODULES.filter((module) => isConfigured(module.id)).length
+);
 
 const operation = ref<DefiOperationKind>('n3x_mint');
 const n3xUsdt = ref('100');
@@ -68,8 +105,13 @@ const n3xAmount = ref('250');
 const farmPosition = ref('');
 const farmAmount = ref('1000');
 const coverPolicy = ref('');
+const coverLowerBound = ref('9000');
+const coverUpperBound = ref('11000');
+const coverPayoutAmount = ref('100');
+const coverMonitoringWindowSlots = ref('100');
+const coverRequiredObservations = ref('3');
 const coverNotional = ref('1000');
-const coverRefundPercent = ref('50');
+const coverPremiumPaid = ref('10');
 const automationJob = ref('job-001');
 const automationPayloadHash = ref('1');
 const automationNextSlot = ref('0');
@@ -87,6 +129,7 @@ const submitError = ref<string | null>(null);
 const submitResponseJson = ref('');
 const submitPipelineJson = ref('');
 const submitPipelineNote = ref('');
+const submitPipelineOutcome = ref<PipelineStatusOutcome | null>(null);
 const farmConfig = ref<FarmConfig | null>(null);
 const reviewItems = ref<Array<{ label: string; value: string }>>([]);
 
@@ -100,8 +143,73 @@ const currentSlot = ref<number | null>(null);
 const assetMetadata = ref<Record<string, AssetDefinitionMetadata | null>>({});
 
 let assetRequestId = 0;
+let currentSlotRequestId = 0;
+let farmPortfolioRequestId = 0;
+let coverPortfolioRequestId = 0;
+let automationPortfolioRequestId = 0;
+const intentRequests = createLatestRequestGate();
+const draftRequests = createLatestRequestGate();
+const submitRequests = createLatestRequestGate();
+
+const createRemoteStateKey = (...parts: Array<string | null>) => JSON.stringify(parts);
+const approvedAuthorityAccountId = computed(() => props.authorityAccountId?.trim() || null);
+const configuredContractAddress = (role: ContractRole) => {
+  const status = getContractRoleRegistryStatus(role, props.networkId);
+  return status.ready ? status.contractAddress : null;
+};
+
+const currentSlotLoadContext = computed(() => ({
+  key: createRemoteStateKey(props.toriiUrl),
+  toriiUrl: props.toriiUrl
+}));
+
+const farmPortfolioLoadContext = computed(() => {
+  const contractAddress = configuredContractAddress('farm');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, approvedAuthorityAccountId.value, contractAddress),
+    toriiUrl: props.toriiUrl,
+    authorityAccountId: approvedAuthorityAccountId.value,
+    contractAddress
+  };
+});
+
+const coverPortfolioLoadContext = computed(() => {
+  const contractAddress = configuredContractAddress('coverPolicyManager');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, contractAddress),
+    toriiUrl: props.toriiUrl,
+    contractAddress
+  };
+});
+
+const automationPortfolioLoadContext = computed(() => {
+  const contractAddress = configuredContractAddress('automationQueue');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, approvedAuthorityAccountId.value, contractAddress),
+    toriiUrl: props.toriiUrl,
+    authorityAccountId: approvedAuthorityAccountId.value,
+    contractAddress
+  };
+});
+
+const defiExecutionContextKey = computed(() =>
+  createRemoteStateKey(
+    props.toriiUrl,
+    props.networkId,
+    approvedAuthorityAccountId.value,
+    configuredContractAddress('n3xHub'),
+    configuredContractAddress('farm'),
+    configuredContractAddress('coverPolicyManager'),
+    configuredContractAddress('automationQueue')
+  )
+);
 
 const resetExecutionState = (clearIntent = false) => {
+  intentRequests.invalidate();
+  draftRequests.invalidate();
+  submitRequests.invalidate();
+  draftBusy.value = false;
+  submitBusy.value = false;
   draftError.value = null;
   draftResponseJson.value = '';
   draftRequest.value = null;
@@ -110,6 +218,7 @@ const resetExecutionState = (clearIntent = false) => {
   submitResponseJson.value = '';
   submitPipelineJson.value = '';
   submitPipelineNote.value = '';
+  submitPipelineOutcome.value = null;
   reviewItems.value = [];
   farmConfig.value = null;
   if (clearIntent) {
@@ -117,7 +226,16 @@ const resetExecutionState = (clearIntent = false) => {
   }
 };
 
-const ensureAssetMetadata = async (assetIds: string[]) => {
+watch(
+  () => props.toriiUrl,
+  () => {
+    assetRequestId += 1;
+    assetMetadata.value = {};
+  },
+  { immediate: true }
+);
+
+const ensureAssetMetadata = async (toriiUrl: string, assetIds: string[]) => {
   const uniqueIds = [...new Set(assetIds.map((id) => id.trim()).filter(Boolean))];
   const missingIds = uniqueIds.filter((id) => !(id in assetMetadata.value));
   if (!missingIds.length) return;
@@ -127,7 +245,7 @@ const ensureAssetMetadata = async (assetIds: string[]) => {
   const entries = await Promise.all(
     missingIds.map(async (assetId) => {
       try {
-        return [assetId, await resolveAssetDefinitionMetadata(props.toriiUrl, assetId)] as const;
+        return [assetId, await resolveAssetDefinitionMetadata(toriiUrl, assetId)] as const;
       } catch {
         return [assetId, null] as const;
       }
@@ -153,90 +271,145 @@ const formatAssetQuantity = (amount: string, assetId: string, digits = 4) => {
   return `${formatNumber(formatBaseUnits(amount, metadata.scale), digits)} ${assetLabel(assetId)}`;
 };
 
-const loadCurrentSlot = async () => {
-  try {
-    const metrics = await toriiClient.fetchExplorerMetrics(props.toriiUrl);
-    currentSlot.value = metrics.blockHeight || null;
-  } catch {
+watch(
+  () => currentSlotLoadContext.value.key,
+  async () => {
+    const context = currentSlotLoadContext.value;
+    const requestId = currentSlotRequestId + 1;
+    currentSlotRequestId = requestId;
     currentSlot.value = null;
-  }
-};
 
-const loadFarmPortfolio = async () => {
-  farmPositionsError.value = null;
-  try {
-    if (!props.authorityAccountId) {
-      farmPositions.value = [];
-      return;
+    try {
+      const metrics = await toriiClient.fetchExplorerMetrics(context.toriiUrl);
+      if (requestId !== currentSlotRequestId) return;
+      currentSlot.value = metrics.blockHeight || null;
+    } catch {
+      if (requestId !== currentSlotRequestId) return;
+      currentSlot.value = null;
     }
-    farmPositions.value = await loadFarmPositions(props.toriiUrl, props.authorityAccountId);
-  } catch (caught) {
-    farmPositionsError.value = caught instanceof Error ? caught.message : String(caught);
-  }
-};
-
-const loadCoverPortfolio = async () => {
-  coverPoliciesError.value = null;
-  try {
-    const nextPolicies = await loadCoverPolicies(props.toriiUrl);
-    coverPolicies.value = nextPolicies;
-    await ensureAssetMetadata(nextPolicies.map((policy) => policy.settlementAssetId));
-  } catch (caught) {
-    coverPoliciesError.value = caught instanceof Error ? caught.message : String(caught);
-  }
-};
-
-const loadAutomationPortfolio = async () => {
-  automationJobsError.value = null;
-  try {
-    if (!props.authorityAccountId) {
-      automationJobs.value = [];
-      return;
-    }
-    automationJobs.value = await loadAutomationJobs(props.toriiUrl, props.authorityAccountId);
-  } catch (caught) {
-    automationJobsError.value = caught instanceof Error ? caught.message : String(caught);
-  }
-};
-
-watch(
-  () => props.toriiUrl,
-  async () => {
-    await Promise.all([loadCurrentSlot(), loadCoverPortfolio()]);
   },
   { immediate: true }
 );
 
 watch(
-  () => props.authorityAccountId,
+  () => farmPortfolioLoadContext.value.key,
   async () => {
-    await Promise.all([loadFarmPortfolio(), loadAutomationPortfolio()]);
+    const context = farmPortfolioLoadContext.value;
+    const requestId = farmPortfolioRequestId + 1;
+    farmPortfolioRequestId = requestId;
+    farmPositions.value = [];
+    farmPositionsError.value = null;
+    farmPosition.value = '';
+
+    if (!context.authorityAccountId || !context.contractAddress) {
+      return;
+    }
+
+    try {
+      const positions = await loadFarmPositions(context.toriiUrl, context.authorityAccountId);
+      if (requestId !== farmPortfolioRequestId) return;
+      farmPositions.value = positions;
+    } catch (caught) {
+      if (requestId !== farmPortfolioRequestId) return;
+      farmPositionsError.value = caught instanceof Error ? caught.message : String(caught);
+    }
   },
   { immediate: true }
 );
 
 watch(
-  [operation, n3xUsdt, n3xUsdc, n3xKusd, n3xAmount, farmPosition, farmAmount, coverPolicy, coverNotional, coverRefundPercent, automationJob, automationPayloadHash, automationNextSlot, automationMaxRetries, automationRetryDelaySlots, () => props.authorityAccountId],
+  () => coverPortfolioLoadContext.value.key,
+  async () => {
+    const context = coverPortfolioLoadContext.value;
+    const requestId = coverPortfolioRequestId + 1;
+    coverPortfolioRequestId = requestId;
+    coverPolicies.value = [];
+    coverPoliciesError.value = null;
+    coverPolicy.value = '';
+
+    if (!context.contractAddress) {
+      return;
+    }
+
+    try {
+      const policies = await loadCoverPolicies(context.toriiUrl);
+      if (requestId !== coverPortfolioRequestId) return;
+      coverPolicies.value = policies;
+    } catch (caught) {
+      if (requestId !== coverPortfolioRequestId) return;
+      coverPoliciesError.value = caught instanceof Error ? caught.message : String(caught);
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  () => automationPortfolioLoadContext.value.key,
+  async () => {
+    const context = automationPortfolioLoadContext.value;
+    const requestId = automationPortfolioRequestId + 1;
+    automationPortfolioRequestId = requestId;
+    automationJobs.value = [];
+    automationJobsError.value = null;
+    automationJob.value = '';
+
+    if (!context.authorityAccountId || !context.contractAddress) {
+      return;
+    }
+
+    try {
+      const jobs = await loadAutomationJobs(context.toriiUrl, context.authorityAccountId);
+      if (requestId !== automationPortfolioRequestId) return;
+      automationJobs.value = jobs;
+    } catch (caught) {
+      if (requestId !== automationPortfolioRequestId) return;
+      automationJobsError.value = caught instanceof Error ? caught.message : String(caught);
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  [
+    operation,
+    n3xUsdt,
+    n3xUsdc,
+    n3xKusd,
+    n3xAmount,
+    farmPosition,
+    farmAmount,
+    coverPolicy,
+    coverLowerBound,
+    coverUpperBound,
+    coverPayoutAmount,
+    coverMonitoringWindowSlots,
+    coverRequiredObservations,
+    coverNotional,
+    coverPremiumPaid,
+    automationJob,
+    automationPayloadHash,
+    automationNextSlot,
+    automationMaxRetries,
+    automationRetryDelaySlots,
+    defiExecutionContextKey
+  ],
   () => {
     resetExecutionState(true);
-  }
+  },
+  { flush: 'sync' }
 );
+
+onBeforeUnmount(() => {
+  intentRequests.invalidate();
+  draftRequests.invalidate();
+  submitRequests.invalidate();
+});
 
 watch(
   farmPositions,
   (positions) => {
     if (!farmPosition.value && positions.length) {
       farmPosition.value = positions[0].id;
-    }
-  },
-  { immediate: true }
-);
-
-watch(
-  coverPolicies,
-  (policies) => {
-    if (!coverPolicy.value && policies.length) {
-      coverPolicy.value = policies[0].id;
     }
   },
   { immediate: true }
@@ -252,7 +425,7 @@ watch(
   { immediate: true }
 );
 
-const activeModuleId = computed(() => {
+const activeModuleId = computed<DefiModuleId>(() => {
   if (operation.value.startsWith('farm')) return 'farms';
   if (operation.value.startsWith('cover')) return 'cover';
   if (operation.value.startsWith('automation')) return 'automation';
@@ -264,6 +437,7 @@ const moduleTabs = [
   { id: 'cover', label: 'Cover' },
   { id: 'automation', label: 'Automation' }
 ] as const;
+const activeMutationStatus = computed(() => getModuleMutationStatus(activeModuleId.value));
 const moduleActions: Record<(typeof moduleTabs)[number]['id'], Array<{ value: DefiOperationKind; label: string }>> = {
   n3x: [
     { value: 'n3x_mint', label: 'Mint' },
@@ -274,9 +448,9 @@ const moduleActions: Record<(typeof moduleTabs)[number]['id'], Array<{ value: De
     { value: 'farm_claim', label: 'Claim' }
   ],
   cover: [
-    { value: 'cover_buy', label: 'Buy' },
+    { value: 'cover_register', label: 'Register' },
     { value: 'cover_claim', label: 'Claim' },
-    { value: 'cover_cancel', label: 'Cancel' }
+    { value: 'cover_expire', label: 'Expire' }
   ],
   automation: [
     { value: 'automation_enqueue', label: 'Enqueue' },
@@ -306,12 +480,12 @@ const activeOperationLabel = computed(() => {
       return 'farm stake';
     case 'farm_claim':
       return 'farm claim';
-    case 'cover_buy':
-      return 'cover buy';
+    case 'cover_register':
+      return 'cover register';
     case 'cover_claim':
       return 'cover claim';
-    case 'cover_cancel':
-      return 'cover cancel';
+    case 'cover_expire':
+      return 'cover expire';
     case 'automation_enqueue':
       return 'automation enqueue';
     case 'automation_configure':
@@ -337,12 +511,12 @@ const flowSummary = computed(() => {
       return 'Stake the configured farm asset into a live position from the same wallet session path as Swap.';
     case 'farm_claim':
       return 'Claim accrued rewards for an existing farm position without bouncing back into diagnostics.';
-    case 'cover_buy':
-      return 'Pick a live cover policy and size the covered notional directly from its deployed settlement asset.';
+    case 'cover_register':
+      return 'Register a new policy with explicit bounds, payout, window, and premium inputs.';
     case 'cover_claim':
       return 'Claim against an owned live policy using the current policy state and payout rules.';
-    case 'cover_cancel':
-      return 'Cancel a live policy by sending an explicit refund percentage instead of working from raw payloads only.';
+    case 'cover_expire':
+      return 'Expire an active policy at the current chain slot without routing a payout.';
     case 'automation_enqueue':
       return 'Queue a job for the selected owner account and keep the scheduling metadata in the same view.';
     case 'automation_configure':
@@ -359,6 +533,7 @@ const flowSummary = computed(() => {
 });
 
 const executionState = computed(() => {
+  if (!activeMutationStatus.value.ready) return 'Contract unavailable';
   if (!props.authorityAccountId) return 'Account needed';
   if (!draftResponse.value) return 'Draft not prepared';
   if (!props.connectReady) return 'Wallet session needed';
@@ -366,8 +541,11 @@ const executionState = computed(() => {
 });
 
 const nextActionHint = computed(() => {
+  if (!activeMutationStatus.value.ready) {
+    return activeMutationStatus.value.reason || `${activeContractLabel.value} is unavailable on the selected runtime.`;
+  }
   if (!props.authorityAccountId) {
-    return 'Open the wallet drawer to connect a session or choose a watch account first.';
+    return 'Connect a wallet or choose a watch account first.';
   }
   if (!draftResponse.value) {
     return 'Review the live portfolio state, then prepare the contract-call draft.';
@@ -379,6 +557,7 @@ const nextActionHint = computed(() => {
 });
 
 const primaryActionLabel = computed(() => {
+  if (!activeMutationStatus.value.ready) return 'Contract unavailable';
   if (!props.authorityAccountId) return 'Connect wallet or watch account';
   if (!draftResponse.value) return draftBusy.value ? 'Preparing draft…' : 'Prepare draft';
   if (!props.connectReady) return 'Open wallet session';
@@ -388,14 +567,33 @@ const primaryActionLabel = computed(() => {
 const selectedFarmPosition = computed(
   () => farmPositions.value.find((position) => position.id === farmPosition.value) || null
 );
-const selectedCoverPolicy = computed(
-  () => coverPolicies.value.find((policy) => policy.id === coverPolicy.value) || null
-);
 const selectedAutomationJob = computed(
   () => automationJobs.value.find((job) => job.id === automationJob.value) || null
 );
 const ownedCoverPolicies = computed(() =>
   coverPolicies.value.filter((policy) => policy.ownerAccountId === props.authorityAccountId)
+);
+const selectableCoverPolicies = computed(() => {
+  if (operation.value === 'cover_claim') {
+    return ownedCoverPolicies.value.filter((policy) => policy.status === '2');
+  }
+  if (operation.value === 'cover_expire') {
+    return coverPolicies.value.filter((policy) => policy.status === '1');
+  }
+  return coverPolicies.value;
+});
+const selectedCoverPolicy = computed(
+  () => selectableCoverPolicies.value.find((policy) => policy.id === coverPolicy.value) || null
+);
+
+watch(
+  selectableCoverPolicies,
+  (policies) => {
+    if (!policies.some((policy) => policy.id === coverPolicy.value)) {
+      coverPolicy.value = policies[0]?.id || '';
+    }
+  },
+  { immediate: true }
 );
 
 const automationStatusLabel = (status: string) => {
@@ -415,9 +613,18 @@ const automationStatusLabel = (status: string) => {
   }
 };
 const coverStatusLabel = (policy: LiveCoverPolicy) => {
-  if (policy.active) return 'active';
-  if (policy.expired) return 'expired';
-  return 'inactive';
+  switch (policy.status) {
+    case '1':
+      return 'active';
+    case '2':
+      return 'claimable';
+    case '3':
+      return 'claimed';
+    case '4':
+      return 'expired';
+    default:
+      return `status ${policy.status}`;
+  }
 };
 const useFarmSelectionCards = computed(() => farmPositions.value.length > 0);
 const useAutomationSelectionCards = computed(
@@ -436,7 +643,16 @@ const defiInspectorEntries = computed(() => [
   { label: 'Pipeline status', value: submitPipelineJson.value }
 ]);
 
-const buildIntent = async () => {
+type ExecutionRequestGuard = () => boolean;
+
+const assertCurrentExecutionRequest = (isCurrent: ExecutionRequestGuard) => {
+  if (!isCurrent()) {
+    throw new DOMException('The DeFi operation changed while its request was being prepared.', 'AbortError');
+  }
+};
+
+const buildIntent = async (isCurrent: ExecutionRequestGuard) => {
+  assertCurrentExecutionRequest(isCurrent);
   const authorityAccountId = props.authorityAccountId || '<authority-account-id>';
 
   switch (operation.value) {
@@ -446,20 +662,34 @@ const buildIntent = async () => {
         resolveTokenAssetMetadata(props.toriiUrl, 'USDC'),
         resolveTokenAssetMetadata(props.toriiUrl, 'KUSD')
       ]);
-      const usdtIn = scaleDecimalToBaseUnits(n3xUsdt.value, usdtMeta.scale ?? 0, 'USDT in', { allowZero: true });
-      const usdcIn = scaleDecimalToBaseUnits(n3xUsdc.value, usdcMeta.scale ?? 0, 'USDC in', { allowZero: true });
-      const kusdIn = scaleDecimalToBaseUnits(n3xKusd.value, kusdMeta.scale ?? 0, 'KUSD in', { allowZero: true });
+      assertCurrentExecutionRequest(isCurrent);
+      const usdtIn = scaleDecimalToBaseUnits(
+        n3xUsdt.value,
+        requireAssetScale(usdtMeta, 'USDT asset'),
+        'USDT in',
+        { allowZero: true }
+      );
+      const usdcIn = scaleDecimalToBaseUnits(
+        n3xUsdc.value,
+        requireAssetScale(usdcMeta, 'USDC asset'),
+        'USDC in',
+        { allowZero: true }
+      );
+      const kusdIn = scaleDecimalToBaseUnits(
+        n3xKusd.value,
+        requireAssetScale(kusdMeta, 'KUSD asset'),
+        'KUSD in',
+        { allowZero: true }
+      );
       if (BigInt(usdtIn) + BigInt(usdcIn) + BigInt(kusdIn) <= 0n) {
         throw new Error('Enter at least one stable input greater than zero.');
       }
       const intent = buildDefiIntent({
         kind: 'n3x_mint',
         authorityAccountId,
-        dataspace: props.dataspace,
         usdtIn,
         usdcIn,
-        kusdIn,
-        gate: props.writeGateReason
+        kusdIn
       });
       reviewItems.value = [
         { label: 'USDT in', value: `${n3xUsdt.value} -> ${usdtIn}` },
@@ -471,13 +701,16 @@ const buildIntent = async () => {
     }
     case 'n3x_redeem': {
       const n3xMeta = await resolveTokenAssetMetadata(props.toriiUrl, 'N3X');
-      const n3xScaled = scaleDecimalToBaseUnits(n3xAmount.value, n3xMeta.scale ?? 0, 'n3x amount');
+      assertCurrentExecutionRequest(isCurrent);
+      const n3xScaled = scaleDecimalToBaseUnits(
+        n3xAmount.value,
+        requireAssetScale(n3xMeta, 'N3X asset'),
+        'n3x amount'
+      );
       const intent = buildDefiIntent({
         kind: 'n3x_redeem',
         authorityAccountId,
-        dataspace: props.dataspace,
-        n3xAmount: n3xScaled,
-        gate: props.writeGateReason
+        n3xAmount: n3xScaled
       });
       reviewItems.value = [{ label: 'n3x amount', value: `${n3xAmount.value} -> ${n3xScaled}` }];
       intentJson.value = JSON.stringify(intent.payload, null, 2);
@@ -493,16 +726,19 @@ const buildIntent = async () => {
       }
       const config = await fetchFarmConfig(props.toriiUrl, props.authorityAccountId, farmAddress);
       const stakeMeta = await resolveAssetDefinitionMetadata(props.toriiUrl, config.stakeAssetId, 'Stake asset');
-      const stakeAmount = scaleDecimalToBaseUnits(farmAmount.value, stakeMeta.scale ?? 0, 'Stake amount');
+      const stakeAmount = scaleDecimalToBaseUnits(
+        farmAmount.value,
+        requireAssetScale(stakeMeta, 'Stake asset'),
+        'Stake amount'
+      );
+      await ensureAssetMetadata(props.toriiUrl, [config.stakeAssetId, config.rewardAssetId]);
+      assertCurrentExecutionRequest(isCurrent);
       farmConfig.value = config;
-      await ensureAssetMetadata([config.stakeAssetId, config.rewardAssetId]);
       const intent = buildDefiIntent({
         kind: 'farm_stake',
         authorityAccountId,
-        dataspace: props.dataspace,
         position: farmPosition.value,
-        amount: stakeAmount,
-        gate: props.writeGateReason
+        amount: stakeAmount
       });
       reviewItems.value = [
         { label: 'Position', value: farmPosition.value },
@@ -516,77 +752,82 @@ const buildIntent = async () => {
       const intent = buildDefiIntent({
         kind: 'farm_claim',
         authorityAccountId,
-        dataspace: props.dataspace,
-        position: farmPosition.value,
-        gate: props.writeGateReason
+        position: farmPosition.value
       });
       reviewItems.value = [{ label: 'Position', value: farmPosition.value }];
       intentJson.value = JSON.stringify(intent.payload, null, 2);
       return intent;
     }
-    case 'cover_buy': {
-      if (!selectedCoverPolicy.value) {
-        throw new Error('Choose a live cover policy before preparing a buy.');
+    case 'cover_register': {
+      if (!props.authorityAccountId) {
+        throw new Error('Choose an account before preparing a cover draft.');
       }
-      const policy = selectedCoverPolicy.value;
-      const settlementMeta = await resolveAssetDefinitionMetadata(props.toriiUrl, policy.settlementAssetId, 'Settlement asset');
-      const coveredNotional = scaleDecimalToBaseUnits(coverNotional.value, settlementMeta.scale ?? 0, 'Covered notional');
+      const coverAddress = resolveContractAddressForRole('coverPolicyManager');
+      if (!coverAddress) {
+        throw new Error('No deployed cover policy manager address is configured yet. Sync the registry from a live deployment first.');
+      }
+      const config = await fetchCoverManagerConfig(props.toriiUrl, props.authorityAccountId, coverAddress);
+      const settlementMeta = await resolveAssetDefinitionMetadata(
+        props.toriiUrl,
+        config.settlementAssetId,
+        'Cover settlement asset'
+      );
+      assertCurrentExecutionRequest(isCurrent);
+      const settlementScale = requireAssetScale(settlementMeta, 'Cover settlement asset');
+      const settlementLabel = settlementMeta.alias || settlementMeta.name || config.settlementAssetId;
+      const payoutAmount = scaleDecimalToBaseUnits(coverPayoutAmount.value, settlementScale, 'Payout amount');
+      const coveredNotional = scaleDecimalToBaseUnits(coverNotional.value, settlementScale, 'Covered notional');
+      const premiumPaid = scaleDecimalToBaseUnits(coverPremiumPaid.value, settlementScale, 'Premium paid');
       const intent = buildDefiIntent({
-        kind: 'cover_buy',
+        kind: 'cover_register',
         authorityAccountId,
-        dataspace: props.dataspace,
-        policy: policy.id,
+        lowerBound: coverLowerBound.value,
+        upperBound: coverUpperBound.value,
+        payoutAmount,
+        monitoringWindowSlots: coverMonitoringWindowSlots.value,
+        requiredObservations: coverRequiredObservations.value,
         coveredNotional,
-        gate: props.writeGateReason
+        premiumPaid
       });
       reviewItems.value = [
-        { label: 'Policy', value: policy.id },
-        { label: 'Settlement asset', value: settlementMeta.alias || settlementMeta.id },
-        { label: 'Premium', value: formatAssetQuantity(policy.premium, policy.settlementAssetId) },
-        { label: 'Covered notional', value: `${coverNotional.value} -> ${coveredNotional}` }
+        { label: 'Bounds', value: `${coverLowerBound.value} - ${coverUpperBound.value}` },
+        { label: 'Settlement asset', value: settlementLabel },
+        { label: 'Payout', value: `${coverPayoutAmount.value} -> ${payoutAmount}` },
+        { label: 'Covered notional', value: `${coverNotional.value} -> ${coveredNotional}` },
+        { label: 'Premium paid', value: `${coverPremiumPaid.value} -> ${premiumPaid}` }
       ];
       intentJson.value = JSON.stringify(intent.payload, null, 2);
       return intent;
     }
     case 'cover_claim': {
       if (!selectedCoverPolicy.value) {
-        throw new Error('Choose a live cover policy before preparing a claim.');
+        throw new Error('Choose an owned claimable cover policy before preparing a claim.');
       }
-      const policy = selectedCoverPolicy.value;
-      const settlementMeta = await resolveAssetDefinitionMetadata(props.toriiUrl, policy.settlementAssetId, 'Settlement asset');
-      const coveredNotional = scaleDecimalToBaseUnits(coverNotional.value, settlementMeta.scale ?? 0, 'Covered notional');
       const intent = buildDefiIntent({
         kind: 'cover_claim',
         authorityAccountId,
-        dataspace: props.dataspace,
-        policy: policy.id,
-        coveredNotional,
-        gate: props.writeGateReason
+        policyId: selectedCoverPolicy.value.id
       });
       reviewItems.value = [
-        { label: 'Policy', value: policy.id },
-        { label: 'Breach elapsed', value: policy.breachElapsed },
-        { label: 'Covered notional', value: `${coverNotional.value} -> ${coveredNotional}` }
+        { label: 'Policy', value: selectedCoverPolicy.value.id },
+        { label: 'Breach elapsed', value: selectedCoverPolicy.value.breachElapsed },
+        { label: 'Claim payout', value: selectedCoverPolicy.value.claimPayout }
       ];
       intentJson.value = JSON.stringify(intent.payload, null, 2);
       return intent;
     }
-    case 'cover_cancel': {
+    case 'cover_expire': {
       if (!selectedCoverPolicy.value) {
-        throw new Error('Choose a live cover policy before preparing a cancellation.');
+        throw new Error('Choose an active cover policy before preparing an expiry.');
       }
-      const refundBps = scaleDecimalToBaseUnits(coverRefundPercent.value, 2, 'Refund %', { allowZero: true });
       const intent = buildDefiIntent({
-        kind: 'cover_cancel',
+        kind: 'cover_expire',
         authorityAccountId,
-        dataspace: props.dataspace,
-        policy: selectedCoverPolicy.value.id,
-        refundBps,
-        gate: props.writeGateReason
+        policyId: selectedCoverPolicy.value.id
       });
       reviewItems.value = [
         { label: 'Policy', value: selectedCoverPolicy.value.id },
-        { label: 'Refund %', value: `${coverRefundPercent.value}% -> ${refundBps} bps` }
+        { label: 'Expiry slot source', value: 'block_height()' }
       ];
       intentJson.value = JSON.stringify(intent.payload, null, 2);
       return intent;
@@ -595,10 +836,8 @@ const buildIntent = async () => {
       const intent = buildDefiIntent({
         kind: 'automation_enqueue',
         authorityAccountId,
-        dataspace: props.dataspace,
         job: automationJob.value,
-        payloadHash: automationPayloadHash.value,
-        gate: props.writeGateReason
+        payloadHash: automationPayloadHash.value
       });
       reviewItems.value = [
         { label: 'Job', value: automationJob.value },
@@ -611,12 +850,10 @@ const buildIntent = async () => {
       const intent = buildDefiIntent({
         kind: 'automation_configure',
         authorityAccountId,
-        dataspace: props.dataspace,
         job: automationJob.value,
         nextSlot: automationNextSlot.value,
         maxRetries: automationMaxRetries.value,
-        retryDelaySlots: automationRetryDelaySlots.value,
-        gate: props.writeGateReason
+        retryDelaySlots: automationRetryDelaySlots.value
       });
       reviewItems.value = [
         { label: 'Job', value: automationJob.value },
@@ -631,49 +868,29 @@ const buildIntent = async () => {
       const intent = buildDefiIntent({
         kind: 'automation_pause',
         authorityAccountId,
-        dataspace: props.dataspace,
-        job: automationJob.value,
-        gate: props.writeGateReason
+        job: automationJob.value
       });
       reviewItems.value = [{ label: 'Job', value: automationJob.value }];
       intentJson.value = JSON.stringify(intent.payload, null, 2);
       return intent;
     }
     case 'automation_resume': {
-      if (currentSlot.value === null) {
-        throw new Error('The current chain slot is not readable from this endpoint yet.');
-      }
       const intent = buildDefiIntent({
         kind: 'automation_resume',
         authorityAccountId,
-        dataspace: props.dataspace,
-        job: automationJob.value,
-        currentSlot: String(currentSlot.value),
-        gate: props.writeGateReason
+        job: automationJob.value
       });
-      reviewItems.value = [
-        { label: 'Job', value: automationJob.value },
-        { label: 'Current slot', value: String(currentSlot.value) }
-      ];
+      reviewItems.value = [{ label: 'Job', value: automationJob.value }];
       intentJson.value = JSON.stringify(intent.payload, null, 2);
       return intent;
     }
     case 'automation_retry': {
-      if (currentSlot.value === null) {
-        throw new Error('The current chain slot is not readable from this endpoint yet.');
-      }
       const intent = buildDefiIntent({
         kind: 'automation_retry',
         authorityAccountId,
-        dataspace: props.dataspace,
-        job: automationJob.value,
-        currentSlot: String(currentSlot.value),
-        gate: props.writeGateReason
+        job: automationJob.value
       });
-      reviewItems.value = [
-        { label: 'Job', value: automationJob.value },
-        { label: 'Current slot', value: String(currentSlot.value) }
-      ];
+      reviewItems.value = [{ label: 'Job', value: automationJob.value }];
       intentJson.value = JSON.stringify(intent.payload, null, 2);
       return intent;
     }
@@ -681,9 +898,7 @@ const buildIntent = async () => {
       const intent = buildDefiIntent({
         kind: 'automation_cancel',
         authorityAccountId,
-        dataspace: props.dataspace,
-        job: automationJob.value,
-        gate: props.writeGateReason
+        job: automationJob.value
       });
       reviewItems.value = [{ label: 'Job', value: automationJob.value }];
       intentJson.value = JSON.stringify(intent.payload, null, 2);
@@ -693,16 +908,29 @@ const buildIntent = async () => {
 };
 
 const previewPayload = async () => {
+  const request = intentRequests.begin();
+  const contextKey = defiExecutionContextKey.value;
+  const isCurrent = () => request.isCurrent() && defiExecutionContextKey.value === contextKey;
   draftError.value = null;
   try {
-    await buildIntent();
+    await buildIntent(isCurrent);
   } catch (caught) {
+    if (!isCurrent()) return;
     draftError.value = caught instanceof Error ? caught.message : String(caught);
   }
 };
 
 const prepareDraft = async () => {
+  intentRequests.invalidate();
+  submitRequests.invalidate();
+  const draftAttempt = draftRequests.begin();
+  const contextKey = defiExecutionContextKey.value;
+  const toriiUrl = props.toriiUrl;
+  const authorityAccountId = approvedAuthorityAccountId.value;
+  const isCurrent = () =>
+    draftAttempt.isCurrent() && defiExecutionContextKey.value === contextKey;
   draftBusy.value = true;
+  submitBusy.value = false;
   draftError.value = null;
   draftResponseJson.value = '';
   draftRequest.value = null;
@@ -711,64 +939,96 @@ const prepareDraft = async () => {
   submitResponseJson.value = '';
   submitPipelineJson.value = '';
   submitPipelineNote.value = '';
+  submitPipelineOutcome.value = null;
   try {
-    if (!props.authorityAccountId) {
-      throw new Error('Open the wallet drawer and choose an account before preparing a DeFi draft.');
+    if (!activeMutationStatus.value.ready) {
+      throw new Error(
+        activeMutationStatus.value.reason || `${activeContractLabel.value} is unavailable on the selected runtime.`
+      );
     }
-    const intent = await buildIntent();
+    if (!authorityAccountId) {
+      throw new Error('Connect a wallet and choose an account before preparing a DeFi draft.');
+    }
+    const intent = await buildIntent(isCurrent);
+    if (!isCurrent()) return;
     if (!intent.contractAddress) {
       throw new Error(
         `No deployed contract address is configured for ${intent.contractKey}. Sync the registry from a live deployment before preparing Torii drafts.`
       );
     }
     const request: ContractCallDraftRequest = {
-      authority: props.authorityAccountId,
+      authority: authorityAccountId,
       contract_address: intent.contractAddress,
       entrypoint: intent.entrypoint,
       payload: intent.payload,
-      gas_limit: 5000
+      fee_payment: createAuthorityFeePayment(5000)
     };
-    const response = await prepareContractCallDraft(props.toriiUrl, request);
+    const response = await prepareContractCallDraft(toriiUrl, request, draftAttempt.signal);
+    if (!isCurrent()) return;
     draftRequest.value = request;
     draftResponse.value = response;
     draftResponseJson.value = JSON.stringify(response, null, 2);
   } catch (caught) {
+    if (!isCurrent()) return;
     draftError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    draftBusy.value = false;
+    if (isCurrent()) draftBusy.value = false;
   }
 };
 
 const submitViaConnect = async () => {
+  const request = draftRequest.value;
+  const draft = draftResponse.value;
+  const submitAttempt = submitRequests.begin();
+  const contextKey = defiExecutionContextKey.value;
+  const isCurrent = () =>
+    submitAttempt.isCurrent() &&
+    defiExecutionContextKey.value === contextKey &&
+    draftRequest.value === request &&
+    draftResponse.value === draft;
   submitBusy.value = true;
   submitError.value = null;
   submitResponseJson.value = '';
+  submitPipelineJson.value = '';
+  submitPipelineNote.value = '';
+  submitPipelineOutcome.value = null;
   try {
-    if (!draftRequest.value || !draftResponse.value) {
+    if (!request || !draft) {
       throw new Error('Prepare a draft before requesting a wallet signature.');
     }
     const response = await props.submitDraftViaConnect({
-      request: draftRequest.value,
-      draft: draftResponse.value,
-      domainTag: 'IROHA_TORII_CONTRACT_CALL'
+      request,
+      draft,
+      domainTag: CONTRACT_CALL_SIGNING_DOMAIN,
+      signal: submitAttempt.signal
     });
+    if (!isCurrent()) return;
     submitResponseJson.value = JSON.stringify(response.response, null, 2);
+    submitPipelineOutcome.value = response.pipelineOutcome;
     if (response.pipelineStatus) {
       submitPipelineJson.value = JSON.stringify(response.pipelineStatus, null, 2);
-      submitPipelineNote.value = response.pipelineCompleted
-        ? `Pipeline confirmation reached ${response.pipelineStatus.content.status.kind}.`
-        : `Latest pipeline status is ${response.pipelineStatus.content.status.kind}; waiting for Applied can continue after refresh.`;
+      submitPipelineNote.value = response.pipelineOutcome === 'failed'
+        ? `Pipeline failed with ${response.pipelineStatus.status.kind}.`
+        : response.pipelineOutcome === 'succeeded'
+          ? `Pipeline confirmation reached ${response.pipelineStatus.status.kind}.`
+          : `Latest pipeline status is ${response.pipelineStatus.status.kind}; waiting for Applied can continue after refresh.`;
     } else if (response.response.tx_hash_hex) {
       submitPipelineNote.value = 'Detached submit returned a transaction hash, but pipeline status is not visible yet.';
     }
   } catch (caught) {
+    if (!isCurrent()) return;
     submitError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    submitBusy.value = false;
+    if (isCurrent()) submitBusy.value = false;
   }
 };
 
 const handlePrimaryAction = async () => {
+  if (!activeMutationStatus.value.ready) {
+    draftError.value =
+      activeMutationStatus.value.reason || `${activeContractLabel.value} is unavailable on the selected runtime.`;
+    return;
+  }
   if (!props.authorityAccountId) {
     emit('open-connect');
     return;
@@ -784,7 +1044,8 @@ const handlePrimaryAction = async () => {
   await submitViaConnect();
 };
 
-const selectModule = (moduleId: (typeof moduleTabs)[number]['id']) => {
+const selectModule = (moduleId: DefiModuleId) => {
+  if (!getModuleMutationStatus(moduleId).ready) return;
   operation.value = moduleActions[moduleId][0].value;
 };
 
@@ -812,16 +1073,16 @@ const selectAutomationJob = (jobId: string) => {
       <p class="eyebrow">DeFi</p>
       <h2 class="panel-title">Live protocol surface</h2>
       <p class="panel-subtitle">
-        Registry coverage stays visible, but the main surface now works from live farms, cover policies, and automation jobs instead of module placeholders.
+        Release-manifest coverage stays visible, while supported protocols read their state directly from Torii. Every write is hash-pinned during unsigned draft preflight before a wallet can sign.
       </p>
       <div class="metric-grid">
         <article class="metric-card">
           <span class="metric-label">Dataspace</span>
-          <strong class="metric-value mono">{{ contracts?.dataspace || dataspace }}</strong>
+          <strong class="metric-value mono">{{ SORASWAP_DATASPACE }}</strong>
         </article>
         <article class="metric-card">
-          <span class="metric-label">Instances discovered</span>
-          <strong class="metric-value">{{ contracts?.total ?? 0 }}</strong>
+          <span class="metric-label">Modules configured</span>
+          <strong class="metric-value">{{ configuredModuleCount }}</strong>
         </article>
         <article class="metric-card">
           <span class="metric-label">Selected flow</span>
@@ -846,9 +1107,9 @@ const selectAutomationJob = (jobId: string) => {
           <span
             class="tag"
             :class="
-              isVerified(module.id)
+              isConfigured(module.id)
                 ? 'is-success'
-                : isDiscovered(module.id)
+                : hasConfiguredRole(module.id)
                   ? 'is-live'
                   : module.status === 'blocked'
                     ? 'is-danger'
@@ -856,10 +1117,10 @@ const selectAutomationJob = (jobId: string) => {
             "
           >
             {{
-              isVerified(module.id)
-                ? 'manifest verified'
-                : isDiscovered(module.id)
-                  ? 'instance discovered'
+              isConfigured(module.id)
+                ? 'release configured'
+                : hasConfiguredRole(module.id)
+                  ? 'partially configured'
                   : module.status
             }}
           </span>
@@ -889,9 +1150,11 @@ const selectAutomationJob = (jobId: string) => {
               class="subtab"
               :class="{ 'is-active': activeModuleId === module.id }"
               type="button"
+              :disabled="!getModuleMutationStatus(module.id).ready"
+              :title="getModuleMutationStatus(module.id).reason || `${module.label} is included in the release registry`"
               @click="selectModule(module.id)"
             >
-              {{ module.label }}
+              {{ module.label }}{{ getModuleMutationStatus(module.id).ready ? '' : ' · unavailable' }}
             </button>
           </div>
 
@@ -902,6 +1165,7 @@ const selectAutomationJob = (jobId: string) => {
               class="subtab"
               :class="{ 'is-active': operation === action.value }"
               type="button"
+              :disabled="!activeMutationStatus.ready"
               @click="operation = action.value"
             >
               {{ action.label }}
@@ -909,7 +1173,11 @@ const selectAutomationJob = (jobId: string) => {
           </div>
         </div>
 
-        <div v-if="!authorityAccountId" class="notice is-warn onboarding-note">
+        <div v-if="!activeMutationStatus.ready" class="notice is-warn">
+          {{ activeMutationStatus.reason }}
+        </div>
+
+        <div v-if="!authorityAccountId && activeMutationStatus.ready" class="notice is-warn onboarding-note">
           <div class="stack stack--tight">
             <strong>Connect a wallet or choose a watch account to prepare live DeFi drafts.</strong>
             <span>{{ nextActionHint }}</span>
@@ -958,17 +1226,39 @@ const selectAutomationJob = (jobId: string) => {
           </template>
 
           <template v-else-if="operation.startsWith('cover')">
-            <label class="field">
+            <label v-if="operation !== 'cover_register'" class="field">
               <span>Selected policy</span>
               <input :value="coverPolicy || 'Choose from live policies'" class="input mono" readonly />
             </label>
-            <label v-if="operation !== 'cover_cancel'" class="field">
+            <template v-if="operation === 'cover_register'">
+              <label class="field">
+                <span>Lower bound</span>
+                <input v-model="coverLowerBound" class="input mono" inputmode="numeric" />
+              </label>
+              <label class="field">
+                <span>Upper bound</span>
+                <input v-model="coverUpperBound" class="input mono" inputmode="numeric" />
+              </label>
+              <label class="field">
+                <span>Payout amount</span>
+                <input v-model="coverPayoutAmount" class="input" inputmode="decimal" />
+              </label>
+              <label class="field">
+                <span>Window slots</span>
+                <input v-model="coverMonitoringWindowSlots" class="input mono" inputmode="numeric" />
+              </label>
+              <label class="field">
+                <span>Required observations</span>
+                <input v-model="coverRequiredObservations" class="input mono" inputmode="numeric" />
+              </label>
+            </template>
+            <label v-if="operation === 'cover_register'" class="field">
               <span>Covered notional</span>
               <input v-model="coverNotional" class="input" inputmode="decimal" />
             </label>
-            <label v-else class="field">
-              <span>Refund %</span>
-              <input v-model="coverRefundPercent" class="input" inputmode="decimal" />
+            <label v-if="operation === 'cover_register'" class="field">
+              <span>Premium paid</span>
+              <input v-model="coverPremiumPaid" class="input" inputmode="decimal" />
             </label>
           </template>
 
@@ -1011,14 +1301,27 @@ const selectAutomationJob = (jobId: string) => {
 
         <div class="action-row action-row--trade">
           <button class="button is-ghost" type="button" @click="previewPayload">Preview payload</button>
-          <button class="button" type="button" :disabled="draftBusy || submitBusy" @click="handlePrimaryAction">
+          <button
+            class="button"
+            type="button"
+            :disabled="!activeMutationStatus.ready || draftBusy || submitBusy"
+            @click="handlePrimaryAction"
+          >
             {{ primaryActionLabel }}
           </button>
         </div>
 
         <div v-if="draftError" class="notice is-danger">{{ draftError }}</div>
         <div v-if="submitError" class="notice is-danger">{{ submitError }}</div>
-        <div v-if="submitPipelineNote" class="notice" :class="submitPipelineJson && submitPipelineNote.includes('reached') ? 'is-success' : 'is-warn'">
+        <div
+          v-if="submitPipelineNote"
+          class="notice"
+          :class="submitPipelineOutcome === 'failed'
+            ? 'is-danger'
+            : submitPipelineOutcome === 'succeeded'
+              ? 'is-success'
+              : 'is-warn'"
+        >
           {{ submitPipelineNote }}
         </div>
 
@@ -1047,8 +1350,8 @@ const selectAutomationJob = (jobId: string) => {
             <strong class="mono">{{ activeContractLabel }}</strong>
           </div>
           <div>
-            <span>Instance discovered</span>
-            <strong>{{ isDiscovered(activeModuleId) ? 'yes' : 'no' }}</strong>
+            <span>Mutation contract</span>
+            <strong>{{ activeMutationStatus.ready ? 'draft preflight required' : 'unavailable' }}</strong>
           </div>
           <div>
             <span>Authority</span>
@@ -1106,9 +1409,9 @@ const selectAutomationJob = (jobId: string) => {
           </div>
         </div>
 
-        <div v-if="activeModuleId === 'cover' && coverPolicies.length" class="market-list">
+        <div v-if="activeModuleId === 'cover' && selectableCoverPolicies.length" class="market-list">
           <button
-            v-for="policy in coverPolicies"
+            v-for="policy in selectableCoverPolicies"
             :key="policy.id"
             class="market-list__item"
             :class="{ 'is-active': policy.id === coverPolicy }"
@@ -1120,24 +1423,28 @@ const selectAutomationJob = (jobId: string) => {
               <span class="market-list__route">{{ coverStatusLabel(policy) }}</span>
             </div>
             <div class="market-list__stats">
-              <strong>{{ formatAssetQuantity(policy.premium, policy.settlementAssetId) }}</strong>
-              <span>{{ assetLabel(policy.settlementAssetId) }}</span>
+              <strong>{{ policy.premiumPaid }} premium</strong>
+              <span>{{ policy.coveredNotional }} notional</span>
             </div>
           </button>
         </div>
 
         <div v-if="activeModuleId === 'cover' && selectedCoverPolicy" class="summary-list">
           <div>
-            <span>Settlement asset</span>
-            <strong>{{ assetLabel(selectedCoverPolicy.settlementAssetId) }}</strong>
+            <span>Bounds</span>
+            <strong>{{ selectedCoverPolicy.lowerBound }} - {{ selectedCoverPolicy.upperBound }}</strong>
           </div>
           <div>
             <span>Premium</span>
-            <strong>{{ formatAssetQuantity(selectedCoverPolicy.premium, selectedCoverPolicy.settlementAssetId) }}</strong>
+            <strong>{{ selectedCoverPolicy.premiumPaid }}</strong>
           </div>
           <div>
-            <span>Payout bps</span>
-            <strong>{{ selectedCoverPolicy.payoutBps }}</strong>
+            <span>Payout</span>
+            <strong>{{ selectedCoverPolicy.payoutAmount }}</strong>
+          </div>
+          <div>
+            <span>Observations</span>
+            <strong>{{ selectedCoverPolicy.observationCount }}/{{ selectedCoverPolicy.requiredObservations }}</strong>
           </div>
           <div>
             <span>Status</span>

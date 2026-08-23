@@ -1,19 +1,18 @@
+import {
+  normalizeSccpCapabilities,
+  normalizeSccpRecentMessages,
+  normalizeSccpRegistry
+} from '@iroha/iroha-js/sccp';
+import { NetworkId } from '@iroha/iroha-js/connect-browser';
 import type {
   AccountAssetPage,
   AccountTransactionPage,
-  ApiVersions,
-  BridgeFinalityBundleResponse,
-  BridgeFinalityProofResponse,
-  ConnectStatus,
-  ContractInstancesResponse,
   ExplorerMetrics,
-  NodeCapabilities,
   PipelineStatusPollResult,
+  PipelineStatusOutcome,
   PipelineStatusScope,
   PipelineTransactionKind,
-  PipelineTransactionStatusResponse,
-  SccpBurnProofResponse,
-  SccpGovernanceProofResponse
+  PipelineTransactionStatusResponse
 } from '@/types';
 import { readResponseMessage } from '@/services/norito';
 
@@ -45,64 +44,159 @@ const fetchJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
   return (await response.json()) as T;
 };
 
-const sleep = (ms: number) => new Promise((resolve) => globalThis.setTimeout(resolve, ms));
-
-const parseApiVersionHeaders = (headers: Headers): ApiVersions => {
-  const currentVersion = headers.get('x-iroha-api-version')?.trim() || undefined;
-  const supportedVersions = headers
-    .get('x-iroha-api-supported')
-    ?.split(',')
-    .map((value) => value.trim())
-    .filter(Boolean);
-
-  return {
-    current_version: currentVersion,
-    default_version: currentVersion,
-    supported_versions: supportedVersions?.length ? supportedVersions : currentVersion ? [currentVersion] : undefined
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+  signal?.throwIfAborted();
+  const timeout = globalThis.setTimeout(() => {
+    signal?.removeEventListener('abort', handleAbort);
+    resolve();
+  }, ms);
+  const handleAbort = () => {
+    globalThis.clearTimeout(timeout);
+    reject(signal?.reason ?? new DOMException('Pipeline polling was cancelled.', 'AbortError'));
   };
+  signal?.addEventListener('abort', handleAbort, { once: true });
+});
+
+export const classifyPipelineStatus = (
+  kind: PipelineTransactionKind | null,
+  acceptCommitted = false
+): PipelineStatusOutcome => {
+  if (kind === 'Rejected' || kind === 'Expired') return 'failed';
+  if (kind === 'Applied' || (acceptCommitted && kind === 'Committed')) return 'succeeded';
+  return 'pending';
 };
 
 export const isPipelineStatusComplete = (
   kind: PipelineTransactionKind,
   acceptCommitted = false
-) => kind === 'Applied' || kind === 'Rejected' || kind === 'Expired' || (acceptCommitted && kind === 'Committed');
+) => classifyPipelineStatus(kind, acceptCommitted) !== 'pending';
+
+const PIPELINE_STATUS_KINDS = new Set<PipelineTransactionKind>([
+  'Queued',
+  'Approved',
+  'Committed',
+  'Applied',
+  'Rejected',
+  'Expired'
+]);
+const PIPELINE_SCOPES = new Set<PipelineStatusScope>(['local', 'auto', 'global']);
+const PIPELINE_SOURCES = new Set<PipelineTransactionStatusResponse['resolved_from']>([
+  'cache',
+  'queue',
+  'state'
+]);
+const LOWER_HEX_32 = /^[0-9a-f]{64}$/;
+
+const decodeHashBytes = (hashHex: string) =>
+  Uint8Array.from(
+    hashHex.match(/.{2}/gu) ?? [],
+    (byte) => Number.parseInt(byte, 16)
+  );
+
+const requireRecord = (value: unknown, label: string): Record<string, unknown> => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} must be an object.`);
+  }
+  return value as Record<string, unknown>;
+};
+
+const rejectUnknownFields = (record: Record<string, unknown>, supported: Set<string>, label: string) => {
+  const unknown = Object.keys(record).filter((key) => !supported.has(key));
+  if (unknown.length > 0) {
+    throw new Error(`${label} contains unsupported fields: ${unknown.join(', ')}.`);
+  }
+};
+
+export const normalizePipelineTransactionStatus = (
+  value: unknown,
+  expectedHash: string
+): PipelineTransactionStatusResponse => {
+  if (!LOWER_HEX_32.test(expectedHash)) {
+    throw new Error('Pipeline transaction hash must be an exact lowercase 32-byte hex string.');
+  }
+  const response = requireRecord(value, 'Pipeline transaction status');
+  rejectUnknownFields(
+    response,
+    new Set(['hash', 'status', 'scope', 'resolved_from']),
+    'Pipeline transaction status'
+  );
+  if (response.hash !== expectedHash) {
+    throw new Error('Pipeline transaction status hash does not match the requested transaction.');
+  }
+
+  const status = requireRecord(response.status, 'Pipeline transaction status payload');
+  rejectUnknownFields(status, new Set(['kind', 'block_height']), 'Pipeline transaction status payload');
+  if (typeof status.kind !== 'string' || !PIPELINE_STATUS_KINDS.has(status.kind as PipelineTransactionKind)) {
+    throw new Error('Pipeline transaction status kind is unsupported.');
+  }
+  if (
+    status.block_height !== undefined &&
+    (typeof status.block_height !== 'number' ||
+      !Number.isSafeInteger(status.block_height) ||
+      status.block_height <= 0)
+  ) {
+    throw new Error('Pipeline transaction block height must be a positive safe integer.');
+  }
+  if (typeof response.scope !== 'string' || !PIPELINE_SCOPES.has(response.scope as PipelineStatusScope)) {
+    throw new Error('Pipeline transaction status scope is unsupported.');
+  }
+  if (
+    typeof response.resolved_from !== 'string' ||
+    !PIPELINE_SOURCES.has(response.resolved_from as PipelineTransactionStatusResponse['resolved_from'])
+  ) {
+    throw new Error('Pipeline transaction status source is unsupported.');
+  }
+
+  return {
+    hash: expectedHash,
+    status: {
+      kind: status.kind as PipelineTransactionKind,
+      ...(status.block_height === undefined ? {} : { block_height: status.block_height })
+    },
+    scope: response.scope as PipelineStatusScope,
+    resolved_from: response.resolved_from as PipelineTransactionStatusResponse['resolved_from']
+  };
+};
 
 export const toriiClient = {
-  async fetchApiVersions(baseUrl: string) {
-    const response = await fetch(buildUrl(baseUrl, '/v1/api/versions'), {
-      headers: {
-        Accept: 'application/json'
+  async probeEndpoint(baseUrl: string) {
+    const startedAt = Date.now();
+    const probe = async (path: string, expected: string) => {
+      const response = await fetch(buildUrl(baseUrl, path), {
+        headers: { Accept: 'text/plain' }
+      });
+      if (!response.ok) {
+        const message = await readResponseMessage(response);
+        throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
       }
-    });
-    if (!response.ok) {
-      const message = await readResponseMessage(response);
-      throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
+      const body = (await response.text()).trim();
+      if (body !== expected) {
+        throw new Error(`${path} returned ${JSON.stringify(body)} instead of ${JSON.stringify(expected)}.`);
+      }
+    };
+    const [, , genesisValue] = await Promise.all([
+      probe('/health', 'Healthy'),
+      probe('/readyz', 'Ready'),
+      fetchJson<unknown>(buildUrl(baseUrl, '/v1/explorer/blocks/1'))
+    ]);
+    const genesis = requireRecord(genesisValue, 'Explorer genesis block');
+    if (genesis.height !== 1) {
+      throw new Error('Explorer genesis block response is not bound to height 1.');
     }
-
-    const contentType = response.headers.get('content-type')?.toLowerCase() || '';
-    if (contentType.includes('application/json')) {
-      return (await response.json()) as ApiVersions;
+    if (typeof genesis.hash !== 'string' || !LOWER_HEX_32.test(genesis.hash)) {
+      throw new Error('Explorer genesis block hash must be an exact lowercase 32-byte hex string.');
     }
-
-    return parseApiVersionHeaders(response.headers);
-  },
-
-  fetchConnectStatus(baseUrl: string) {
-    return fetchJson<ConnectStatus>(buildUrl(baseUrl, '/v1/connect/status'));
-  },
-
-  fetchNodeCapabilities(baseUrl: string) {
-    return fetchJson<NodeCapabilities>(buildUrl(baseUrl, '/v1/node/capabilities'));
+    return {
+      healthy: true as const,
+      ready: true as const,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      genesisHashHex: genesis.hash,
+      networkId: NetworkId.fromBytes(decodeHashBytes(genesis.hash)).toString()
+    };
   },
 
   fetchExplorerMetrics(baseUrl: string) {
     return fetchJson<ExplorerMetrics>(buildUrl(baseUrl, '/v1/explorer/metrics'));
-  },
-
-  fetchContractInstances(baseUrl: string, dataspace: string) {
-    return fetchJson<ContractInstancesResponse>(
-      buildUrl(baseUrl, `/v1/contracts/instances/${encodePathSegment(dataspace)}`)
-    );
   },
 
   fetchAccountAssets(baseUrl: string, accountId: string, limit = 24) {
@@ -117,84 +211,39 @@ export const toriiClient = {
     );
   },
 
-  async fetchBridgeFinality(baseUrl: string, height: number) {
-    const response = await fetch(buildUrl(baseUrl, `/v1/bridge/finality/${height}`), {
-      headers: {
-        Accept: 'application/json'
-      }
-    });
-    if (response.status === 404) {
-      return null;
-    }
-    if (!response.ok) {
-      const message = await readResponseMessage(response);
-      throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
-    }
-    return (await response.json()) as BridgeFinalityProofResponse;
+  async fetchSccpCapabilities(baseUrl: string) {
+    const payload = await fetchJson<unknown>(buildUrl(baseUrl, '/v1/sccp/capabilities'));
+    return normalizeSccpCapabilities(payload);
   },
 
-  async fetchBridgeFinalityBundle(baseUrl: string, height: number) {
-    const response = await fetch(buildUrl(baseUrl, `/v1/bridge/finality/bundle/${height}`), {
-      headers: {
-        Accept: 'application/json'
-      }
-    });
-    if (response.status === 404) {
-      return null;
-    }
-    if (!response.ok) {
-      const message = await readResponseMessage(response);
-      throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
-    }
-    return (await response.json()) as BridgeFinalityBundleResponse;
+  async fetchSccpRegistry(baseUrl: string) {
+    const payload = await fetchJson<unknown>(buildUrl(baseUrl, '/v1/sccp/registry'));
+    return normalizeSccpRegistry(payload);
   },
 
-  async fetchSccpBurnProof(baseUrl: string, messageId: string) {
-    const response = await fetch(
-      buildUrl(baseUrl, `/v1/sccp/proofs/burn/${encodePathSegment(messageId)}`),
-      {
-        headers: {
-          Accept: 'application/json'
-        }
-      }
+  async fetchSccpRecentMessages(baseUrl: string, limit = 12) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      throw new Error('SCCP recent-message limit must be an integer in 1..50.');
+    }
+    const payload = await fetchJson<unknown>(
+      buildUrl(baseUrl, '/v1/sccp/messages/recent', { limit })
     );
-    if (response.status === 404) {
-      return null;
-    }
-    if (!response.ok) {
-      const message = await readResponseMessage(response);
-      throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
-    }
-    return (await response.json()) as SccpBurnProofResponse;
-  },
-
-  async fetchSccpGovernanceProof(baseUrl: string, messageId: string) {
-    const response = await fetch(
-      buildUrl(baseUrl, `/v1/sccp/proofs/governance/${encodePathSegment(messageId)}`),
-      {
-        headers: {
-          Accept: 'application/json'
-        }
-      }
-    );
-    if (response.status === 404) {
-      return null;
-    }
-    if (!response.ok) {
-      const message = await readResponseMessage(response);
-      throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
-    }
-    return (await response.json()) as SccpGovernanceProofResponse;
+    return normalizeSccpRecentMessages(payload);
   },
 
   async fetchPipelineTransactionStatus(
     baseUrl: string,
     hash: string,
-    scope: PipelineStatusScope = 'auto'
+    scope: PipelineStatusScope = 'auto',
+    signal?: AbortSignal
   ) {
+    if (!LOWER_HEX_32.test(hash)) {
+      throw new Error('Pipeline transaction hash must be an exact lowercase 32-byte hex string.');
+    }
     const response = await fetch(
       buildUrl(baseUrl, '/v1/pipeline/transactions/status', { hash, scope }),
       {
+        signal,
         headers: {
           Accept: 'application/json'
         }
@@ -207,7 +256,7 @@ export const toriiClient = {
       const message = await readResponseMessage(response);
       throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
     }
-    return (await response.json()) as PipelineTransactionStatusResponse;
+    return normalizePipelineTransactionStatus(await response.json(), hash);
   }
 };
 
@@ -220,6 +269,7 @@ export const waitForPipelineTransactionStatus = async (
     baseDelayMs?: number;
     maxDelayMs?: number;
     acceptCommitted?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<PipelineStatusPollResult> => {
   const maxAttempts = Math.max(1, options?.maxAttempts ?? 6);
@@ -230,23 +280,24 @@ export const waitForPipelineTransactionStatus = async (
   let latest: PipelineTransactionStatusResponse | null = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    latest = await toriiClient.fetchPipelineTransactionStatus(baseUrl, hash, scope);
-    if (latest && isPipelineStatusComplete(latest.content.status.kind, acceptCommitted)) {
+    options?.signal?.throwIfAborted();
+    latest = await toriiClient.fetchPipelineTransactionStatus(baseUrl, hash, scope, options?.signal);
+    if (latest && isPipelineStatusComplete(latest.status.kind, acceptCommitted)) {
       return {
         status: latest,
-        completed: true,
+        outcome: classifyPipelineStatus(latest.status.kind, acceptCommitted),
         attempts: attempt
       };
     }
     if (attempt < maxAttempts) {
       const delayMs = Math.min(baseDelayMs * 2 ** (attempt - 1), maxDelayMs);
-      await sleep(delayMs);
+      await sleep(delayMs, options?.signal);
     }
   }
 
   return {
     status: latest,
-    completed: latest ? isPipelineStatusComplete(latest.content.status.kind, acceptCommitted) : false,
+    outcome: classifyPipelineStatus(latest?.status.kind ?? null, acceptCommitted),
     attempts: maxAttempts
   };
 };

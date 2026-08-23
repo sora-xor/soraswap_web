@@ -3,6 +3,7 @@ import {
   clearAssetAliasCache,
   extractAssetDefinitionSelector,
   normalizeAssetDefinitionInput,
+  requireAssetScale,
   resolveTokenAssetDefinitionId,
   resolveTokenAssetMetadata
 } from '@/services/assets';
@@ -16,6 +17,19 @@ afterEach(() => {
 });
 
 describe('asset id resolution helpers', () => {
+  test('requires an explicit validated asset scale for amount conversion', () => {
+    expect(requireAssetScale({ scale: 6 }, 'Settlement asset')).toBe(6);
+    expect(() => requireAssetScale({ scale: null }, 'Settlement asset')).toThrow(
+      'Settlement asset does not expose a valid non-negative integer scale'
+    );
+    expect(() => requireAssetScale({ scale: '6' }, 'Settlement asset')).toThrow(
+      'Settlement asset does not expose a valid non-negative integer scale'
+    );
+    expect(() => requireAssetScale({ scale: -1 }, 'Settlement asset')).toThrow(
+      'Settlement asset does not expose a valid non-negative integer scale'
+    );
+  });
+
   test('extracts the canonical asset definition selector from an account asset id', () => {
     expect(extractAssetDefinitionSelector('xor#universal##i105authority')).toBe('xor#universal');
     expect(extractAssetDefinitionSelector('xor#universal')).toBe('xor#universal');

@@ -1,4 +1,8 @@
-import { resolveContractAddressForRole } from '@/services/registry';
+import {
+  resolveContractAddressForRole,
+  resolveContractKeyForRole,
+  type ContractRole
+} from '@/services/registry';
 import type { TradeMode } from '@/types';
 
 export interface ContractIntentSpec {
@@ -8,67 +12,73 @@ export interface ContractIntentSpec {
   payload: Record<string, unknown>;
 }
 
-interface SharedIntentInput {
-  gate: string;
-  dataspace?: string;
+export interface SignedOracleAttestationInput {
+  oraclePayload: string;
+  oracleSignature: string;
 }
 
-export interface SwapIntentInput extends SharedIntentInput {
+export interface SwapIntentInput {
   mode: TradeMode;
   authorityAccountId: string;
   payToken: string;
   receiveToken: string;
   payAssetId?: string;
   receiveAssetId?: string;
-  spotVaultAccountId?: string;
   spotBaseAssetId?: string;
   spotQuoteAssetId?: string;
   amountIn: string;
   slippage: string;
   perpsDirection: 'Long' | 'Short';
-  perpsAction?: 'open' | 'addCollateral' | 'removeCollateral' | 'closeMarked' | 'liquidateMarked';
+  perpsAction?: 'open' | 'modify' | 'addMargin' | 'removeMargin' | 'close' | 'syncFunding' | 'liquidationPass';
+  perpsMarketId?: string;
   perpsPositionId: string;
   perpsSize: string;
-  perpsMarkPrice?: string;
-  optionsAction?: 'buy' | 'exercise';
+  perpsMargin?: string;
+  perpsLeverageBps?: string;
+  perpsOracleAttestation?: SignedOracleAttestationInput;
+  perpsMaxPositions?: string;
+  optionsAction?: 'buyShout' | 'buyOutperformance' | 'exerciseOutperformance';
   optionsSeriesId: string;
-  optionsTicketId: string;
-  optionsContracts?: string;
-  optionsPayout?: string;
+  optionsPositionId: string;
+  optionsNotional?: string;
 }
 
-export interface LaunchpadCreateIntentInput extends SharedIntentInput {
+export interface LaunchpadCreateIntentInput {
   saleId: string;
   saleAssetId: string;
   paymentAssetId: string;
   treasuryAccountId: string;
   unitPrice: string;
+  softCap: string;
   hardCap: string;
+  claimStartSlot: string;
+  claimEndSlot: string;
 }
 
-export interface LaunchpadContributeIntentInput extends SharedIntentInput {
+export interface LaunchpadContributeIntentInput {
   authorityAccountId: string;
   saleId: string;
+  allocationId: string;
   paymentAmount: string;
 }
 
-export interface LaunchpadClaimIntentInput extends SharedIntentInput {
-  authorityAccountId: string;
-  allocationId: string;
-  currentSlot: string;
-}
-
-export interface LaunchpadRefundIntentInput extends SharedIntentInput {
+export interface LaunchpadClaimIntentInput {
   authorityAccountId: string;
   allocationId: string;
 }
 
-export interface LaunchpadCloseIntentInput extends SharedIntentInput {
+export interface LaunchpadRefundIntentInput {
+  authorityAccountId: string;
+  allocationId: string;
+}
+
+export interface LaunchpadCloseIntentInput {
   saleId: string;
 }
 
-export interface LaunchpadSeedIntentInput extends SharedIntentInput {
+export interface LaunchpadSeedIntentInput {
   saleId: string;
+  claimInventoryAmount: string;
 }
 
 export type DefiOperationKind =
@@ -76,9 +86,9 @@ export type DefiOperationKind =
   | 'n3x_redeem'
   | 'farm_stake'
   | 'farm_claim'
-  | 'cover_buy'
+  | 'cover_register'
   | 'cover_claim'
-  | 'cover_cancel'
+  | 'cover_expire'
   | 'automation_enqueue'
   | 'automation_configure'
   | 'automation_pause'
@@ -87,97 +97,89 @@ export type DefiOperationKind =
   | 'automation_cancel';
 
 export type DefiIntentInput =
-  | ({
+  | {
       kind: 'n3x_mint';
       authorityAccountId: string;
       usdtIn: string;
       usdcIn: string;
       kusdIn: string;
-    } & SharedIntentInput)
-  | ({
+    }
+  | {
       kind: 'n3x_redeem';
       authorityAccountId: string;
       n3xAmount: string;
-    } & SharedIntentInput)
-  | ({
+    }
+  | {
       kind: 'farm_stake';
       authorityAccountId: string;
       position: string;
       amount: string;
-    } & SharedIntentInput)
-  | ({
+    }
+  | {
       kind: 'farm_claim';
       authorityAccountId: string;
       position: string;
-    } & SharedIntentInput)
-  | ({
-      kind: 'cover_buy';
+    }
+  | {
+      kind: 'cover_register';
       authorityAccountId: string;
-      policy: string;
+      lowerBound: string;
+      upperBound: string;
+      payoutAmount: string;
+      monitoringWindowSlots: string;
+      requiredObservations: string;
       coveredNotional: string;
-    } & SharedIntentInput)
-  | ({
+      premiumPaid: string;
+    }
+  | {
       kind: 'cover_claim';
       authorityAccountId: string;
-      policy: string;
-      coveredNotional: string;
-    } & SharedIntentInput)
-  | ({
-      kind: 'cover_cancel';
+      policyId: string;
+    }
+  | {
+      kind: 'cover_expire';
       authorityAccountId: string;
-      policy: string;
-      refundBps: string;
-    } & SharedIntentInput)
-  | ({
+      policyId: string;
+    }
+  | {
       kind: 'automation_enqueue';
       authorityAccountId: string;
       job: string;
       payloadHash: string;
-    } & SharedIntentInput)
-  | ({
+    }
+  | {
       kind: 'automation_configure';
       authorityAccountId: string;
       job: string;
       nextSlot: string;
       maxRetries: string;
       retryDelaySlots: string;
-    } & SharedIntentInput)
-  | ({
+    }
+  | {
       kind: 'automation_pause';
       authorityAccountId: string;
       job: string;
-    } & SharedIntentInput)
-  | ({
+    }
+  | {
       kind: 'automation_resume';
       authorityAccountId: string;
       job: string;
-      currentSlot: string;
-    } & SharedIntentInput)
-  | ({
+    }
+  | {
       kind: 'automation_retry';
       authorityAccountId: string;
       job: string;
-      currentSlot: string;
-    } & SharedIntentInput)
-  | ({
+    }
+  | {
       kind: 'automation_cancel';
       authorityAccountId: string;
       job: string;
-    } & SharedIntentInput);
-
-const resolveContractBinding = (contractKey: string) => {
-  const role = Object.entries(ROLE_BY_CONTRACT_KEY).find(([, key]) => key === contractKey)?.[0];
-  if (!role) {
-    return {
-      contractKey,
-      contractAddress: null
     };
-  }
-  return {
-    contractKey,
-    contractAddress: resolveContractAddressForRole(role as keyof typeof ROLE_BY_CONTRACT_KEY)
-  };
-};
+
+const resolveContractBinding = (role: ContractRole) => ({
+  contractKey: resolveContractKeyForRole(role),
+  contractAddress: resolveContractAddressForRole(role)
+});
 
 const requireNonEmptyString = (label: string, value: string) => {
   const trimmed = value.trim();
@@ -203,6 +205,17 @@ const requirePositiveIntegerString = (label: string, value: string) => {
   return normalized;
 };
 
+const requirePositiveDecimalString = (label: string, value: string) => {
+  const normalized = requireNonEmptyString(label, value);
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(normalized)) {
+    throw new Error(`${label} must be a plain decimal number.`);
+  }
+  if (!/[1-9]/.test(normalized)) {
+    throw new Error(`${label} must be greater than zero.`);
+  }
+  return normalized;
+};
+
 const requireNonNegativeIntegerString = (label: string, value: string) => {
   const normalized = requireIntegerString(label, value);
   if (BigInt(normalized) < 0n) {
@@ -211,98 +224,136 @@ const requireNonNegativeIntegerString = (label: string, value: string) => {
   return normalized;
 };
 
+const HEX_BYTES_PATTERN = /^(?:0[xX])?[0-9a-fA-F]+$/;
+
+const requireHexBytes = (label: string, value: string) => {
+  const raw = requireNonEmptyString(label, value);
+  if (!HEX_BYTES_PATTERN.test(raw)) {
+    throw new Error(`${label} must be hex bytes.`);
+  }
+  const hex = raw.startsWith('0x') || raw.startsWith('0X') ? raw.slice(2) : raw;
+  if (hex.length === 0 || hex.length % 2 !== 0) {
+    throw new Error(`${label} must contain an even number of hex digits.`);
+  }
+  return `0x${hex.toLowerCase()}`;
+};
+
+const requireSignedOracleFields = (prefix: string, attestation?: SignedOracleAttestationInput) => ({
+  oracle_payload: requireHexBytes(`${prefix} payload`, attestation?.oraclePayload || ''),
+  oracle_signature: requireHexBytes(`${prefix} signature`, attestation?.oracleSignature || '')
+});
+
 export const buildSwapIntent = (input: SwapIntentInput): ContractIntentSpec => {
   switch (input.mode) {
     case 'Spot': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.spotPool);
+      const { contractKey, contractAddress } = resolveContractBinding('spotRouter');
+      const inputAssetId = requireNonEmptyString('Input asset', input.payAssetId || '');
+      const baseAssetId = requireNonEmptyString('Live DLMM base asset', input.spotBaseAssetId || '');
       return {
         contractKey,
         contractAddress,
-        entrypoint: 'swap_exact_in_with_assets',
+        entrypoint: 'route_swap',
         payload: {
-          trader: requireNonEmptyString('Authority account', input.authorityAccountId),
-          input_asset: requireNonEmptyString('Input asset', input.payAssetId || ''),
-          vault: requireNonEmptyString('Live DLMM vault', input.spotVaultAccountId || ''),
-          base_asset: requireNonEmptyString('Live DLMM base asset', input.spotBaseAssetId || ''),
-          quote_asset: requireNonEmptyString('Live DLMM quote asset', input.spotQuoteAssetId || ''),
           amount_in: requirePositiveIntegerString('Amount in', input.amountIn),
+          input_is_base: inputAssetId === baseAssetId ? 1 : 0,
           min_out: requirePositiveIntegerString('Minimum output', input.slippage)
         }
       };
     }
     case 'Perps': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.perpsEngine);
+      const { contractKey, contractAddress } = resolveContractBinding('perpsEngine');
       const action = input.perpsAction || 'open';
-      const position = requireNonEmptyString('Position id', input.perpsPositionId);
+      const signedOracle = () => requireSignedOracleFields('Perps oracle', input.perpsOracleAttestation);
+      const positionId = () => requirePositiveIntegerString('Position id', input.perpsPositionId);
+      const marketId = () => requirePositiveIntegerString('Market id', input.perpsMarketId || '');
       return {
         contractKey,
         contractAddress,
         entrypoint:
-          action === 'addCollateral'
-            ? 'add_collateral'
-            : action === 'removeCollateral'
-              ? 'remove_collateral'
-              : action === 'closeMarked'
-                ? 'close_position_marked'
-                : action === 'liquidateMarked'
-                  ? 'liquidate_position_marked'
-                  : 'open_position',
+          action === 'modify'
+            ? 'modify_position'
+            : action === 'addMargin'
+              ? 'add_margin'
+              : action === 'removeMargin'
+                ? 'remove_margin'
+                : action === 'close'
+                  ? 'close_position'
+                  : action === 'syncFunding'
+                    ? 'sync_funding'
+                    : action === 'liquidationPass'
+                      ? 'run_liquidation_pass'
+                      : 'open_position',
         payload:
-          action === 'addCollateral'
+          action === 'modify'
             ? {
-                trader: requireNonEmptyString('Authority account', input.authorityAccountId),
-                position,
-                amount: requirePositiveIntegerString('Collateral amount', input.amountIn)
+                position_id: positionId(),
+                size_delta: input.perpsDirection === 'Short'
+                  ? (-BigInt(requirePositiveIntegerString('Size delta', input.perpsSize))).toString()
+                  : requirePositiveIntegerString('Size delta', input.perpsSize),
+                margin_delta: requireIntegerString('Margin delta', input.perpsMargin || input.amountIn),
+                requested_leverage_bps: requirePositiveIntegerString('Requested leverage bps', input.perpsLeverageBps || ''),
+                ...signedOracle()
               }
-            : action === 'removeCollateral'
+            : action === 'addMargin'
               ? {
-                  trader: requireNonEmptyString('Authority account', input.authorityAccountId),
-                  position,
-                  amount: requirePositiveIntegerString('Collateral amount', input.amountIn)
+                  position_id: positionId(),
+                  amount: requirePositiveIntegerString('Margin amount', input.perpsMargin || input.amountIn)
                 }
-              : action === 'closeMarked'
+              : action === 'removeMargin'
                 ? {
-                    trader: requireNonEmptyString('Authority account', input.authorityAccountId),
-                    position,
-                    mark_price: requirePositiveIntegerString('Mark price', input.perpsMarkPrice || '')
+                    position_id: positionId(),
+                    amount: requirePositiveIntegerString('Margin amount', input.perpsMargin || input.amountIn),
+                    ...signedOracle()
                   }
-                : action === 'liquidateMarked'
+                : action === 'close'
                   ? {
-                      liquidator: requireNonEmptyString('Authority account', input.authorityAccountId),
-                      position,
-                      mark_price: requirePositiveIntegerString('Mark price', input.perpsMarkPrice || '')
+                      position_id: positionId(),
+                      ...signedOracle()
                     }
-                  : (() => {
-                      const size = requirePositiveIntegerString('Position size', input.perpsSize);
-                      const signedSize = input.perpsDirection === 'Short' ? (-BigInt(size)).toString() : size;
-                      return {
-                        trader: requireNonEmptyString('Authority account', input.authorityAccountId),
-                        position,
-                        size: signedSize,
-                        collateral: requirePositiveIntegerString('Collateral', input.amountIn)
-                      };
-                    })()
+                  : action === 'syncFunding'
+                    ? {
+                        market_id: marketId(),
+                        ...signedOracle()
+                      }
+                    : action === 'liquidationPass'
+                      ? {
+                          market_id: marketId(),
+                          max_positions: requirePositiveIntegerString('Max positions', input.perpsMaxPositions || ''),
+                          ...signedOracle()
+                        }
+                      : (() => {
+                          const size = requirePositiveIntegerString('Position size', input.perpsSize);
+                          const signedSize = input.perpsDirection === 'Short' ? (-BigInt(size)).toString() : size;
+                          return {
+                            market_id: marketId(),
+                            size: signedSize,
+                            margin: requirePositiveIntegerString('Margin', input.perpsMargin || input.amountIn),
+                            requested_leverage_bps: requirePositiveIntegerString('Requested leverage bps', input.perpsLeverageBps || ''),
+                            ...signedOracle()
+                          };
+                        })()
       };
     }
     case 'Options': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.optionsSeriesManager);
-      const action = input.optionsAction || 'buy';
+      const { contractKey, contractAddress } = resolveContractBinding('optionsFactory');
+      const action = input.optionsAction || 'buyShout';
       return {
         contractKey,
         contractAddress,
-        entrypoint: action === 'exercise' ? 'exercise' : 'buy_option_sized',
+        entrypoint:
+          action === 'buyOutperformance'
+            ? 'buy_outperformance'
+            : action === 'exerciseOutperformance'
+              ? 'exercise_outperformance_position'
+              : 'buy_shout',
         payload:
-          action === 'exercise'
+          action === 'exerciseOutperformance'
             ? {
-                buyer: requireNonEmptyString('Authority account', input.authorityAccountId),
-                ticket: requireNonEmptyString('Ticket id', input.optionsTicketId),
-                payout: requireNonNegativeIntegerString('Payout', input.optionsPayout || '')
+                position_id: requirePositiveIntegerString('Position id', input.optionsPositionId)
               }
             : {
-                buyer: requireNonEmptyString('Authority account', input.authorityAccountId),
-                series: requireNonEmptyString('Series id', input.optionsSeriesId),
-                ticket: requireNonEmptyString('Ticket id', input.optionsTicketId),
-                contracts: requirePositiveIntegerString('Contracts', input.optionsContracts || '1')
+                series_id: requirePositiveIntegerString('Series id', input.optionsSeriesId),
+                notional: requirePositiveIntegerString('Notional', input.optionsNotional || input.amountIn)
               }
       };
     }
@@ -310,7 +361,17 @@ export const buildSwapIntent = (input: SwapIntentInput): ContractIntentSpec => {
 };
 
 export const buildLaunchpadCreateIntent = (input: LaunchpadCreateIntentInput): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const { contractKey, contractAddress } = resolveContractBinding('launchpadSaleFactory');
+  const softCap = requirePositiveIntegerString('Soft cap', input.softCap);
+  const hardCap = requirePositiveIntegerString('Hard cap', input.hardCap);
+  if (BigInt(hardCap) < BigInt(softCap)) {
+    throw new Error('Hard cap must be greater than or equal to soft cap.');
+  }
+  const claimStartSlot = requireNonNegativeIntegerString('Claim start slot', input.claimStartSlot);
+  const claimEndSlot = requireNonNegativeIntegerString('Claim end slot', input.claimEndSlot);
+  if (BigInt(claimEndSlot) <= BigInt(claimStartSlot)) {
+    throw new Error('Claim end slot must be greater than claim start slot.');
+  }
   return {
     contractKey,
     contractAddress,
@@ -320,8 +381,11 @@ export const buildLaunchpadCreateIntent = (input: LaunchpadCreateIntentInput): C
       sale_asset: requireNonEmptyString('Sale asset', input.saleAssetId),
       payment_asset: requireNonEmptyString('Payment asset', input.paymentAssetId),
       treasury: requireNonEmptyString('Treasury account', input.treasuryAccountId),
-      unit_price: requirePositiveIntegerString('Unit price', input.unitPrice),
-      hard_cap: requirePositiveIntegerString('Hard cap', input.hardCap)
+      unit_price: requirePositiveDecimalString('Unit price', input.unitPrice),
+      soft_cap: softCap,
+      hard_cap: hardCap,
+      claim_start_slot: claimStartSlot,
+      claim_end_slot: claimEndSlot
     }
   };
 };
@@ -329,48 +393,45 @@ export const buildLaunchpadCreateIntent = (input: LaunchpadCreateIntentInput): C
 export const buildLaunchpadContributeIntent = (
   input: LaunchpadContributeIntentInput
 ): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const { contractKey, contractAddress } = resolveContractBinding('launchpadSaleFactory');
   return {
     contractKey,
     contractAddress,
-    entrypoint: 'contribute',
+    entrypoint: 'contribute_recorded',
     payload: {
-      buyer: requireNonEmptyString('Authority account', input.authorityAccountId),
       sale: requireNonEmptyString('Sale id', input.saleId),
+      allocation: requireNonEmptyString('Allocation id', input.allocationId),
       payment_amount: requirePositiveIntegerString('Payment amount', input.paymentAmount)
     }
   };
 };
 
 export const buildLaunchpadClaimIntent = (input: LaunchpadClaimIntentInput): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const { contractKey, contractAddress } = resolveContractBinding('launchpadSaleFactory');
   return {
     contractKey,
     contractAddress,
     entrypoint: 'claim_allocation',
     payload: {
-      buyer: requireNonEmptyString('Authority account', input.authorityAccountId),
-      allocation: requireNonEmptyString('Allocation id', input.allocationId),
-      current_slot: requireNonNegativeIntegerString('Current slot', input.currentSlot)
+      allocation: requireNonEmptyString('Allocation id', input.allocationId)
     }
   };
 };
 
 export const buildLaunchpadRefundIntent = (input: LaunchpadRefundIntentInput): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const { contractKey, contractAddress } = resolveContractBinding('launchpadSaleFactory');
   return {
     contractKey,
     contractAddress,
     entrypoint: 'refund_allocation',
     payload: {
-      buyer: requireNonEmptyString('Authority account', input.authorityAccountId),
       allocation: requireNonEmptyString('Allocation id', input.allocationId)
     }
   };
 };
 
 export const buildLaunchpadCloseIntent = (input: LaunchpadCloseIntentInput): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const { contractKey, contractAddress } = resolveContractBinding('launchpadSaleFactory');
   return {
     contractKey,
     contractAddress,
@@ -382,13 +443,14 @@ export const buildLaunchpadCloseIntent = (input: LaunchpadCloseIntentInput): Con
 };
 
 export const buildLaunchpadSeedIntent = (input: LaunchpadSeedIntentInput): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const { contractKey, contractAddress } = resolveContractBinding('launchpadSaleFactory');
   return {
     contractKey,
     contractAddress,
-    entrypoint: 'seed_liquidity',
+    entrypoint: 'finalize_sale_activation',
     payload: {
-      sale: requireNonEmptyString('Sale id', input.saleId)
+      sale: requireNonEmptyString('Sale id', input.saleId),
+      claim_inventory_amount: requireNonNegativeIntegerString('Claim inventory amount', input.claimInventoryAmount)
     }
   };
 };
@@ -396,13 +458,12 @@ export const buildLaunchpadSeedIntent = (input: LaunchpadSeedIntentInput): Contr
 export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
   switch (input.kind) {
     case 'n3x_mint': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.n3xHub);
+      const { contractKey, contractAddress } = resolveContractBinding('n3xHub');
       return {
         contractKey,
         contractAddress,
         entrypoint: 'deposit_and_mint',
         payload: {
-          user: input.authorityAccountId,
           usdt_in: requireNonNegativeIntegerString('USDT in', input.usdtIn),
           usdc_in: requireNonNegativeIntegerString('USDC in', input.usdcIn),
           kusd_in: requireNonNegativeIntegerString('KUSD in', input.kusdIn)
@@ -410,96 +471,92 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'n3x_redeem': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.n3xHub);
+      const { contractKey, contractAddress } = resolveContractBinding('n3xHub');
       return {
         contractKey,
         contractAddress,
         entrypoint: 'burn_and_redeem',
         payload: {
-          user: input.authorityAccountId,
           n3x_amount: requirePositiveIntegerString('n3x amount', input.n3xAmount)
         }
       };
     }
     case 'farm_stake': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.farm);
+      const { contractKey, contractAddress } = resolveContractBinding('farm');
       return {
         contractKey,
         contractAddress,
         entrypoint: 'stake',
         payload: {
-          staker: input.authorityAccountId,
           position: input.position,
           amount: requirePositiveIntegerString('Amount', input.amount)
         }
       };
     }
     case 'farm_claim': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.farm);
+      const { contractKey, contractAddress } = resolveContractBinding('farm');
       return {
         contractKey,
         contractAddress,
         entrypoint: 'claim',
         payload: {
-          staker: input.authorityAccountId,
           position: input.position
         }
       };
     }
-    case 'cover_buy': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.coverPolicyManager);
+    case 'cover_register': {
+      const { contractKey, contractAddress } = resolveContractBinding('coverPolicyManager');
       return {
         contractKey,
         contractAddress,
-        entrypoint: 'buy_policy_sized',
+        entrypoint: 'register_policy',
         payload: {
-          buyer: input.authorityAccountId,
-          policy: requireNonEmptyString('Policy id', input.policy),
-          covered_notional: requirePositiveIntegerString('Covered notional', input.coveredNotional)
+          lower_bound: requireIntegerString('Lower bound', input.lowerBound),
+          upper_bound: requireIntegerString('Upper bound', input.upperBound),
+          payout_amount: requirePositiveIntegerString('Payout amount', input.payoutAmount),
+          monitoring_window_slots: requirePositiveIntegerString('Monitoring window slots', input.monitoringWindowSlots),
+          required_observations: requirePositiveIntegerString('Required observations', input.requiredObservations),
+          covered_notional: requirePositiveIntegerString('Covered notional', input.coveredNotional),
+          premium_paid: requirePositiveIntegerString('Premium paid', input.premiumPaid)
         }
       };
     }
     case 'cover_claim': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.coverPolicyManager);
+      const { contractKey, contractAddress } = resolveContractBinding('coverPolicyManager');
       return {
         contractKey,
         contractAddress,
-        entrypoint: 'settle_claim',
+        entrypoint: 'route_claim',
         payload: {
-          claimant: input.authorityAccountId,
-          policy: requireNonEmptyString('Policy id', input.policy),
-          covered_notional: requirePositiveIntegerString('Covered notional', input.coveredNotional)
+          policy_id: requirePositiveIntegerString('Policy id', input.policyId)
         }
       };
     }
-    case 'cover_cancel': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.coverPolicyManager);
+    case 'cover_expire': {
+      const { contractKey, contractAddress } = resolveContractBinding('coverPolicyManager');
       return {
         contractKey,
         contractAddress,
-        entrypoint: 'cancel_policy',
+        entrypoint: 'expire_policy',
         payload: {
-          buyer: input.authorityAccountId,
-          policy: requireNonEmptyString('Policy id', input.policy),
-          refund_bps: requireNonNegativeIntegerString('Refund bps', input.refundBps)
+          policy_id: requirePositiveIntegerString('Policy id', input.policyId)
         }
       };
     }
     case 'automation_enqueue': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAddress } = resolveContractBinding('automationQueue');
       return {
         contractKey,
         contractAddress,
         entrypoint: 'enqueue',
         payload: {
           job: requireNonEmptyString('Job id', input.job),
-          owner: input.authorityAccountId,
           payload_hash: requirePositiveIntegerString('Payload hash', input.payloadHash)
         }
       };
     }
     case 'automation_configure': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAddress } = resolveContractBinding('automationQueue');
       return {
         contractKey,
         contractAddress,
@@ -513,7 +570,7 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'automation_pause': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAddress } = resolveContractBinding('automationQueue');
       return {
         contractKey,
         contractAddress,
@@ -524,31 +581,29 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'automation_resume': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAddress } = resolveContractBinding('automationQueue');
       return {
         contractKey,
         contractAddress,
         entrypoint: 'resume_job',
         payload: {
-          job: requireNonEmptyString('Job id', input.job),
-          current_slot: requireNonNegativeIntegerString('Current slot', input.currentSlot)
+          job: requireNonEmptyString('Job id', input.job)
         }
       };
     }
     case 'automation_retry': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAddress } = resolveContractBinding('automationQueue');
       return {
         contractKey,
         contractAddress,
-        entrypoint: 'retry_at',
+        entrypoint: 'retry',
         payload: {
-          job: requireNonEmptyString('Job id', input.job),
-          current_slot: requireNonNegativeIntegerString('Current slot', input.currentSlot)
+          job: requireNonEmptyString('Job id', input.job)
         }
       };
     }
     case 'automation_cancel': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAddress } = resolveContractBinding('automationQueue');
       return {
         contractKey,
         contractAddress,
@@ -560,16 +615,3 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
     }
   }
 };
-
-const ROLE_BY_CONTRACT_KEY = {
-  automationQueue: 'automation.job_queue',
-  coverPolicyManager: 'cover.policy_manager',
-  farm: 'farms.farm',
-  launchpadSaleFactory: 'launchpad.sale_factory',
-  n3xHub: 'n3x.n3x_hub',
-  optionsSeriesManager: 'options.series_manager',
-  perpsEngine: 'perps.perps_engine',
-  referralRegistry: 'referral.registry',
-  spotPool: 'dlmm.dlmm_pool',
-  spotRouter: 'dlmm.dlmm_router'
-} as const;

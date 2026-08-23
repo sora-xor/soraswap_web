@@ -1,89 +1,77 @@
 import {
-  buildConnectTokenProtocol as buildConnectTokenProtocolBase,
-  buildConnectWebSocketUrl as buildConnectWebSocketUrlBase,
   createConnectSessionPreview,
-  openConnectWebSocket as openConnectWebSocketBase,
+  NetworkId,
   registerConnectSession as registerConnectSessionBase,
-  resolveConnectLaunchUriForProtocol as resolveConnectLaunchUriForProtocolBase,
-  rewriteConnectUriProtocol as rewriteConnectUriProtocolBase,
-  toBase64Url,
+  resolveConnectLaunchUriForProtocol as resolveConnectLaunchUriBase,
   toHex,
+} from '@iroha/iroha-js/connect-browser';
+import type {
+  BrowserConnectSessionPreview,
+  BrowserConnectSessionResponse,
 } from '@iroha/iroha-js/connect-browser';
 import type { ConnectPreview, ConnectSessionResponse } from '@/types';
 
-export { toBase64Url };
+type ConnectPreviewUris = Pick<ConnectPreview, 'walletUri'>;
+type ConnectSessionUris = Pick<ConnectSessionResponse, 'wallet_uri'>;
 
-const normalizeOptionalUri = (value: string | null | undefined) => {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : null;
+export interface RegisteredConnectSession {
+  preview: ConnectPreview;
+  response: ConnectSessionResponse;
+  sdkPreview: BrowserConnectSessionPreview;
+  sdkResponse: BrowserConnectSessionResponse;
+}
+
+export const shouldAllowInsecureConnectWebSocket = (baseUrl: string) => {
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol !== 'http:') return false;
+    const host = url.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  } catch {
+    return false;
+  }
 };
 
-export const buildConnectWebSocketUrl = (
-  baseUrl: string,
-  sid: string,
-  role: 'app' | 'wallet'
-) => buildConnectWebSocketUrlBase(baseUrl, sid, role);
+const toAppPreview = (preview: BrowserConnectSessionPreview): ConnectPreview => ({
+  sid: preview.sidBase64Url,
+  publicKeyHex: toHex(preview.appKeyPair.publicKey),
+  walletUri: preview.walletUri,
+  wsUrl: preview.wsUrl,
+  createdAt: preview.createdAt,
+});
 
-export const createConnectPreview = (chainId: string, node?: string): ConnectPreview => {
-  const preview = createConnectSessionPreview({
-    chainId,
+const toAppSessionResponse = (
+  response: BrowserConnectSessionResponse
+): ConnectSessionResponse => ({
+  sid: response.sid,
+  wallet_uri: response.wallet_uri,
+});
+
+export const createRegisteredConnectSession = async (
+  toriiUrl: string,
+  networkIdLiteral: string,
+  node?: string
+): Promise<RegisteredConnectSession> => {
+  const sdkPreview = createConnectSessionPreview({
+    networkId: NetworkId.parse(networkIdLiteral),
     node: node || null,
   });
-
+  const sdkResponse = await registerConnectSessionBase(toriiUrl, sdkPreview, {
+    node: node || null,
+  });
   return {
-    sid: preview.sidBase64Url,
-    sidBytesHex: toHex(preview.sidBytes),
-    nonceHex: toHex(preview.nonce),
-    privateKeyHex: toHex(preview.appKeyPair.privateKey),
-    publicKeyHex: toHex(preview.appKeyPair.publicKey),
-    walletUri: preview.walletUri,
-    appUri: preview.appUri,
-    wsUrl: preview.wsUrl,
-    createdAt: preview.createdAt,
+    preview: toAppPreview(sdkPreview),
+    response: toAppSessionResponse(sdkResponse),
+    sdkPreview,
+    sdkResponse,
   };
 };
 
-export const registerConnectSession = async (
-  toriiUrl: string,
-  sid: string,
-  node?: string
-) =>
-  (await registerConnectSessionBase(toriiUrl, sid, {
-    node: node || null,
-  })) as ConnectSessionResponse;
-
-export const buildConnectTokenProtocol = (token: string) => buildConnectTokenProtocolBase(token);
-
-export const resolveConnectLaunchUri = (
-  role: 'wallet' | 'app',
-  preview: Pick<ConnectPreview, 'walletUri' | 'appUri'> | null,
-  session: Pick<ConnectSessionResponse, 'wallet_uri' | 'app_uri'> | null
-) => {
-  const canonical =
-    role === 'wallet'
-      ? normalizeOptionalUri(session?.wallet_uri)
-      : normalizeOptionalUri(session?.app_uri);
-  if (canonical) return canonical;
-  return role === 'wallet'
-    ? normalizeOptionalUri(preview?.walletUri) || ''
-    : normalizeOptionalUri(preview?.appUri) || '';
-};
-
-export const rewriteConnectUriProtocol = (
-  uri: string,
-  protocol = 'irohaconnect'
-) => rewriteConnectUriProtocolBase(uri, protocol);
-
-export const resolveConnectLaunchUriForProtocol = (
-  role: 'wallet' | 'app',
-  preview: Pick<ConnectPreview, 'walletUri' | 'appUri'> | null,
-  session: Pick<ConnectSessionResponse, 'wallet_uri' | 'app_uri'> | null,
-  protocol = 'irohaconnect'
-) => resolveConnectLaunchUriForProtocolBase(role, preview, session, protocol);
-
-export const openConnectWebSocket = (
-  baseUrl: string,
-  sid: string,
-  token: string,
-  role: 'app' | 'wallet'
-) => openConnectWebSocketBase(baseUrl, sid, token, role);
+export const resolveWalletConnectLaunchUri = (
+  preview: ConnectPreviewUris | null,
+  session: ConnectSessionUris | null
+) => resolveConnectLaunchUriBase(
+  'wallet',
+  preview,
+  session
+);

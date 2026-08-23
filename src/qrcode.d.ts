@@ -1,5 +1,5 @@
 declare module 'qrcode' {
-  export interface QRCodeToStringOptions {
+  export interface QRCodeRenderOptions {
     type?: string;
     width?: number;
     margin?: number;
@@ -10,8 +10,10 @@ declare module 'qrcode' {
     };
   }
 
+  export function toDataURL(text: string, options?: QRCodeRenderOptions): Promise<string>;
+
   export interface QRCodeModule {
-    toString(text: string, options?: QRCodeToStringOptions): Promise<string>;
+    toDataURL: typeof toDataURL;
   }
 
   const QRCode: QRCodeModule;

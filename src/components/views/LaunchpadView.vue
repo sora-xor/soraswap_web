@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import ExecutionInspector from '@/components/ExecutionInspector.vue';
 import { formatBaseUnits, scaleDecimalToBaseUnits } from '@/services/amounts';
+import { CONTRACT_CALL_SIGNING_DOMAIN } from '@/services/connectSignature';
 import {
+  requireAssetScale,
   resolveAssetDefinitionMetadata,
   type AssetDefinitionMetadata
 } from '@/services/assets';
-import { prepareContractCallDraft } from '@/services/contracts';
+import { createAuthorityFeePayment, prepareContractCallDraft } from '@/services/contracts';
 import { formatNumber } from '@/services/format';
+import { createLatestRequestGate } from '@/services/latestRequest';
 import {
   buildLaunchpadClaimIntent,
   buildLaunchpadCloseIntent,
@@ -20,17 +23,24 @@ import {
   loadLaunchpadAllocations,
   loadLaunchpadSales
 } from '@/services/liveSoraswap';
-import { resolveContractAddressForRole } from '@/services/registry';
+import {
+  calculateLaunchpadVestedAmount,
+  isLaunchpadAllocationClaimable,
+  isLaunchpadAllocationRefundable,
+  isLaunchpadSaleOwner,
+  resolveLaunchpadActions,
+  type LaunchpadAction
+} from '@/services/launchpadLifecycle';
+import { getContractRoleRegistryStatus } from '@/services/registry';
 import { toriiClient } from '@/services/torii';
 import type {
   ContractCallDraftRequest,
   ContractCallResponse,
   ContractCallSubmitResult,
   LiveLaunchpadAllocation,
-  LiveLaunchpadSale
+  LiveLaunchpadSale,
+  PipelineStatusOutcome
 } from '@/types';
-
-type LaunchpadAction = 'contribute' | 'claim' | 'refund' | 'close' | 'seed';
 
 const props = defineProps<{
   route: {
@@ -39,13 +49,14 @@ const props = defineProps<{
   };
   writeGateReason: string;
   toriiUrl: string;
-  dataspace: string;
+  networkId: string | null;
   authorityAccountId: string | null;
   connectReady: boolean;
   submitDraftViaConnect: (input: {
     request: ContractCallDraftRequest;
     draft: ContractCallResponse;
     domainTag: string;
+    signal: AbortSignal;
   }) => Promise<ContractCallSubmitResult>;
 }>();
 
@@ -59,12 +70,29 @@ const createSaleAssetId = ref('sindex#soraswap.launchpad');
 const createPaymentAssetId = ref('xor#universal');
 const createTreasuryAccountId = ref('');
 const createUnitPrice = ref('1');
+const createSoftCap = ref('1000');
 const createHardCap = ref('120000');
+const createClaimStartSlot = ref('0');
+const createClaimEndSlot = ref('0');
+const contributeAllocationId = ref('');
 const contributeAmount = ref('1000');
+const seedClaimInventoryAmount = ref('0');
+const selectedAllocationId = ref('');
 const detailAction = ref<LaunchpadAction>('contribute');
 
 const launchpadContractKey = 'launchpad.sale_factory';
-const launchpadContractAddress = computed(() => resolveContractAddressForRole('launchpadSaleFactory'));
+const launchpadRegistryStatus = computed(() =>
+  getContractRoleRegistryStatus('launchpadSaleFactory', props.networkId)
+);
+const launchpadContractAddress = computed(() =>
+  launchpadRegistryStatus.value.ready ? launchpadRegistryStatus.value.contractAddress : null
+);
+const launchpadExecutionContextKey = computed(() => JSON.stringify([
+  props.toriiUrl,
+  props.networkId,
+  props.authorityAccountId?.trim() || null,
+  launchpadContractAddress.value
+]));
 
 const salesBusy = ref(false);
 const salesError = ref<string | null>(null);
@@ -87,10 +115,21 @@ const submitError = ref<string | null>(null);
 const submitResponseJson = ref('');
 const submitPipelineJson = ref('');
 const submitPipelineNote = ref('');
+const submitPipelineOutcome = ref<PipelineStatusOutcome | null>(null);
 
 let assetRequestId = 0;
+let saleRequestId = 0;
+let allocationRequestId = 0;
+const intentRequests = createLatestRequestGate();
+const draftRequests = createLatestRequestGate();
+const submitRequests = createLatestRequestGate();
 
 const resetExecutionState = (clearIntent = false) => {
+  intentRequests.invalidate();
+  draftRequests.invalidate();
+  submitRequests.invalidate();
+  draftBusy.value = false;
+  submitBusy.value = false;
   draftError.value = null;
   draftResponseJson.value = '';
   draftRequest.value = null;
@@ -99,6 +138,7 @@ const resetExecutionState = (clearIntent = false) => {
   submitResponseJson.value = '';
   submitPipelineJson.value = '';
   submitPipelineNote.value = '';
+  submitPipelineOutcome.value = null;
   reviewItems.value = [];
   if (clearIntent) {
     createIntent.value = '';
@@ -149,14 +189,24 @@ const claimWindowLabel = (sale: LiveLaunchpadSale) => {
   }
   return `Closed ${slotOffsetLabel(claimEnd)}`;
 };
-const saleReadinessLabel = (sale: LiveLaunchpadSale, allocation?: LiveLaunchpadAllocation | null) => {
+const saleReadinessLabel = (
+  sale: LiveLaunchpadSale,
+  allocation?: LiveLaunchpadAllocation | null,
+  hasAccountAllocation = Boolean(allocation)
+) => {
   if (!sale.closed) return 'Contribution window open';
-  if (!sale.successful) return allocation ? 'Refund available' : 'Sale closed without refund position';
-  if (!sale.seeded) return 'Seed inventory next';
-  if (allocation) {
-    return 'Claim path active';
+  if (!sale.successful) {
+    if (allocation?.refunded) return 'Refund completed';
+    if (allocation && isLaunchpadAllocationRefundable(sale, allocation)) return 'Refund available';
+    return hasAccountAllocation ? 'No refundable allocation selected' : 'Sale closed without refund position';
   }
-  return 'Sale seeded';
+  if (!sale.seeded) return 'Owner activation required';
+  if (allocation) {
+    if (isLaunchpadAllocationClaimable(sale, allocation, currentSlot.value)) return 'Claim available';
+    if (allocation.claimedAmount === allocation.saleAmount) return 'Allocation fully claimed';
+    return 'No vested amount available to claim';
+  }
+  return hasAccountAllocation ? 'Choose an allocation' : 'Sale seeded';
 };
 
 const ensureAssetMetadata = async (assetIds: string[]) => {
@@ -198,32 +248,51 @@ const formatAssetQuantity = (amount: string, assetId: string, digits = 4) => {
 };
 
 const loadSales = async () => {
+  const requestId = ++saleRequestId;
+  const baseUrl = props.toriiUrl;
+  const registryStatus = launchpadRegistryStatus.value;
   salesBusy.value = true;
   salesError.value = null;
   try {
-    const nextSales = await loadLaunchpadSales(props.toriiUrl);
+    if (!registryStatus.ready) {
+      sales.value = [];
+      salesError.value = registryStatus.reason;
+      return;
+    }
+    const nextSales = await loadLaunchpadSales(baseUrl);
+    if (requestId !== saleRequestId) return;
     sales.value = nextSales;
     await ensureAssetMetadata(nextSales.flatMap((sale) => [sale.saleAssetId, sale.paymentAssetId]));
   } catch (caught) {
-    salesError.value = caught instanceof Error ? caught.message : String(caught);
+    if (requestId === saleRequestId) {
+      salesError.value = caught instanceof Error ? caught.message : String(caught);
+    }
   } finally {
-    salesBusy.value = false;
+    if (requestId === saleRequestId) salesBusy.value = false;
   }
 };
 
 const loadAllocations = async () => {
+  const requestId = allocationRequestId + 1;
+  allocationRequestId = requestId;
+  const baseUrl = props.toriiUrl;
+  const buyerAccountId = props.authorityAccountId;
   allocationsBusy.value = true;
   allocationsError.value = null;
   try {
-    if (!props.authorityAccountId) {
-      allocations.value = [];
+    if (!buyerAccountId) return;
+    if (!launchpadRegistryStatus.value.ready) {
+      allocationsError.value = launchpadRegistryStatus.value.reason;
       return;
     }
-    allocations.value = await loadLaunchpadAllocations(props.toriiUrl, props.authorityAccountId);
+    const nextAllocations = await loadLaunchpadAllocations(baseUrl, buyerAccountId);
+    if (requestId === allocationRequestId) allocations.value = nextAllocations;
   } catch (caught) {
-    allocationsError.value = caught instanceof Error ? caught.message : String(caught);
+    if (requestId === allocationRequestId) {
+      allocationsError.value = caught instanceof Error ? caught.message : String(caught);
+    }
   } finally {
-    allocationsBusy.value = false;
+    if (requestId === allocationRequestId) allocationsBusy.value = false;
   }
 };
 
@@ -231,13 +300,21 @@ const loadCurrentSlot = async () => {
   try {
     const metrics = await toriiClient.fetchExplorerMetrics(props.toriiUrl);
     currentSlot.value = metrics.blockHeight || null;
+    if (
+      currentSlot.value !== null &&
+      createClaimStartSlot.value === '0' &&
+      createClaimEndSlot.value === '0'
+    ) {
+      createClaimStartSlot.value = String(currentSlot.value + 100);
+      createClaimEndSlot.value = String(currentSlot.value + 1_000);
+    }
   } catch {
     currentSlot.value = null;
   }
 };
 
 watch(
-  () => props.toriiUrl,
+  () => [props.toriiUrl, props.networkId] as const,
   async () => {
     await Promise.all([loadSales(), loadCurrentSlot()]);
   },
@@ -245,8 +322,10 @@ watch(
 );
 
 watch(
-  () => props.authorityAccountId,
+  () => [props.toriiUrl, props.networkId, props.authorityAccountId] as const,
   () => {
+    allocations.value = [];
+    selectedAllocationId.value = '';
     loadAllocations();
   },
   { immediate: true }
@@ -262,53 +341,85 @@ watch(
     createPaymentAssetId.value,
     createTreasuryAccountId.value,
     createUnitPrice.value,
+    createSoftCap.value,
     createHardCap.value,
+    createClaimStartSlot.value,
+    createClaimEndSlot.value,
+    selectedAllocationId.value,
+    contributeAllocationId.value,
     contributeAmount.value,
-    props.authorityAccountId
+    seedClaimInventoryAmount.value,
+    props.authorityAccountId,
+    launchpadExecutionContextKey.value
   ],
   () => {
     resetExecutionState(true);
-  }
+  },
+  { flush: 'sync' }
 );
 
+onBeforeUnmount(() => {
+  intentRequests.invalidate();
+  draftRequests.invalidate();
+  submitRequests.invalidate();
+});
+
 const selected = computed(() => sales.value.find((sale) => sale.id === props.route.id) || null);
+const saleAllocations = computed(() =>
+  allocations.value.filter((allocation) => allocation.saleId === selected.value?.id)
+);
+
+watch(
+  [selected, saleAllocations],
+  () => {
+    const options = saleAllocations.value;
+    if (options.length === 1) {
+      selectedAllocationId.value = options[0].id;
+      return;
+    }
+    if (!options.some((allocation) => allocation.id === selectedAllocationId.value)) {
+      selectedAllocationId.value = '';
+    }
+  },
+  { immediate: true }
+);
+
 const selectedAllocation = computed(
-  () => allocations.value.find((allocation) => allocation.saleId === selected.value?.id) || null
+  () => saleAllocations.value.find((allocation) => allocation.id === selectedAllocationId.value) || null
+);
+const selectedVestedAmount = computed(() => {
+  if (!selected.value || !selectedAllocation.value) return null;
+  return calculateLaunchpadVestedAmount(selected.value, selectedAllocation.value, currentSlot.value);
+});
+const selectedSaleOwnedByAuthority = computed(() =>
+  selected.value ? isLaunchpadSaleOwner(selected.value, props.authorityAccountId) : false
 );
 
 const availableActions = computed<LaunchpadAction[]>(() => {
   const sale = selected.value;
   if (!sale) return [];
-  const actions: LaunchpadAction[] = [];
-  if (!sale.closed) {
-    actions.push('contribute', 'close');
-  }
-  if (selectedAllocation.value && sale.closed && sale.successful) {
-    actions.push('claim');
-  }
-  if (selectedAllocation.value && sale.closed && !sale.successful) {
-    actions.push('refund');
-  }
-  if (sale.closed && sale.successful && !sale.seeded) {
-    actions.push('seed');
-  }
-  return [...new Set(actions)];
+  return resolveLaunchpadActions(
+    sale,
+    selectedAllocation.value,
+    currentSlot.value,
+    props.authorityAccountId
+  );
 });
 
 watch(
   [selected, selectedAllocation, availableActions],
   () => {
     if (!availableActions.value.length) return;
-    if (!availableActions.value.includes(detailAction.value)) {
-      detailAction.value = availableActions.value[0];
-      return;
-    }
-    if (selectedAllocation.value && selected.value?.closed && selected.value.successful) {
+    if (availableActions.value.includes('claim')) {
       detailAction.value = 'claim';
       return;
     }
-    if (selectedAllocation.value && selected.value?.closed && !selected.value.successful) {
+    if (availableActions.value.includes('refund')) {
       detailAction.value = 'refund';
+      return;
+    }
+    if (!availableActions.value.includes(detailAction.value)) {
+      detailAction.value = availableActions.value[0];
     }
   },
   { immediate: true }
@@ -332,9 +443,23 @@ const currentSummary = computed(() => {
   return 'The list now comes from live launchpad state instead of a static campaign catalog.';
 });
 
+const allocationSelectionRequired = computed(
+  () =>
+    props.route.mode === 'detail' &&
+    Boolean(selected.value?.closed && (!selected.value.successful || selected.value.seeded)) &&
+    saleAllocations.value.length > 1 &&
+    !selectedAllocation.value
+);
+const detailActionAvailable = computed(
+  () => props.route.mode !== 'detail' || availableActions.value.includes(detailAction.value)
+);
+
 const executionState = computed(() => {
   if (props.route.mode === 'list') return 'Choose a sale or create one';
+  if (!launchpadRegistryStatus.value.ready) return 'Contract unavailable';
   if (!props.authorityAccountId) return 'Account needed';
+  if (allocationSelectionRequired.value) return 'Allocation selection needed';
+  if (!detailActionAvailable.value) return 'No executable action';
   if (!draftResponse.value) return 'Draft not prepared';
   if (!props.connectReady) return 'Wallet session needed';
   return 'Ready to sign';
@@ -344,8 +469,20 @@ const nextActionHint = computed(() => {
   if (props.route.mode === 'list') {
     return 'Browse a live sale, open the create flow, or connect an account to load your allocations.';
   }
+  if (!launchpadRegistryStatus.value.ready) {
+    return launchpadRegistryStatus.value.reason || 'Launchpad is unavailable on the selected network.';
+  }
   if (!props.authorityAccountId) {
-    return 'Open the wallet drawer to connect a session or choose a watch account before preparing a sale action.';
+    return 'Connect a wallet or choose a watch account before preparing a sale action.';
+  }
+  if (allocationSelectionRequired.value) {
+    return 'Choose the allocation you want to claim or refund; no position is selected implicitly.';
+  }
+  if (!detailActionAvailable.value) {
+    if (selected.value && !selectedSaleOwnedByAuthority.value && selected.value.closed && !selected.value.seeded) {
+      return 'Activation is restricted to the account that created this sale.';
+    }
+    return 'The live sale and allocation state do not currently permit an action for this account.';
   }
   if (!draftResponse.value) {
     return 'Review the sale state and prepare the next contract-call draft.';
@@ -370,44 +507,85 @@ const launchpadInspectorEntries = computed(() => [
 
 const primaryActionLabel = computed(() => {
   if (props.route.mode === 'list') return 'Choose a sale';
+  if (!launchpadRegistryStatus.value.ready) return 'Launchpad unavailable';
   if (!props.authorityAccountId) return 'Connect wallet or watch account';
+  if (allocationSelectionRequired.value) return 'Choose an allocation';
+  if (!detailActionAvailable.value) return 'No executable action';
   if (!draftResponse.value) return draftBusy.value ? 'Preparing draft…' : 'Prepare draft';
   if (!props.connectReady) return 'Open wallet session';
   return submitBusy.value ? 'Submitting…' : 'Sign and submit';
 });
+const executionActionDisabled = computed(
+  () =>
+    draftBusy.value ||
+    submitBusy.value ||
+    !launchpadRegistryStatus.value.ready ||
+    !detailActionAvailable.value
+);
 
-const buildCreateIntent = async () => {
+type ExecutionRequestGuard = () => boolean;
+
+const assertCurrentExecutionRequest = (isCurrent: ExecutionRequestGuard) => {
+  if (!isCurrent()) {
+    throw new DOMException('The launchpad operation changed while its request was being prepared.', 'AbortError');
+  }
+};
+
+const buildCreateIntent = async (isCurrent: ExecutionRequestGuard) => {
+  assertCurrentExecutionRequest(isCurrent);
+  const claimStartSlot = createClaimStartSlot.value.trim();
+  if (!/^\d+$/.test(claimStartSlot)) {
+    throw new Error('Claim start slot must be a non-negative integer.');
+  }
+  if (currentSlot.value === null) {
+    throw new Error('The current Torii slot is unavailable, so a future claim window cannot be verified.');
+  }
+  if (BigInt(claimStartSlot) <= BigInt(currentSlot.value)) {
+    throw new Error(`Claim start slot must be greater than the current slot ${currentSlot.value}.`);
+  }
   const [saleAssetMeta, paymentAssetMeta] = await Promise.all([
     resolveAssetDefinitionMetadata(props.toriiUrl, createSaleAssetId.value, 'Sale asset'),
     resolveAssetDefinitionMetadata(props.toriiUrl, createPaymentAssetId.value, 'Payment asset')
   ]);
-  const paymentScale = paymentAssetMeta.scale ?? 0;
-  const unitPrice = scaleDecimalToBaseUnits(createUnitPrice.value, paymentScale, 'Unit price');
+  assertCurrentExecutionRequest(isCurrent);
+  const paymentScale = requireAssetScale(paymentAssetMeta, 'Payment asset');
+  const unitPrice = createUnitPrice.value.trim();
+  const softCap = scaleDecimalToBaseUnits(createSoftCap.value, paymentScale, 'Soft cap');
   const hardCap = scaleDecimalToBaseUnits(createHardCap.value, paymentScale, 'Hard cap');
   const intent = buildLaunchpadCreateIntent({
     saleId: createSaleId.value,
-    dataspace: props.dataspace,
     saleAssetId: saleAssetMeta.id,
     paymentAssetId: paymentAssetMeta.id,
     treasuryAccountId: createTreasuryAccountId.value,
     unitPrice,
+    softCap,
     hardCap,
-    gate: props.writeGateReason
+    claimStartSlot,
+    claimEndSlot: createClaimEndSlot.value
   });
   reviewItems.value = [
     { label: 'Sale asset', value: saleAssetMeta.alias || saleAssetMeta.id },
     { label: 'Payment asset', value: paymentAssetMeta.alias || paymentAssetMeta.id },
     { label: 'Unit price', value: `${createUnitPrice.value} -> ${unitPrice}` },
-    { label: 'Hard cap', value: `${createHardCap.value} -> ${hardCap}` }
+    { label: 'Soft cap', value: `${createSoftCap.value} -> ${softCap}` },
+    { label: 'Hard cap', value: `${createHardCap.value} -> ${hardCap}` },
+    { label: 'Claim slots', value: `${createClaimStartSlot.value} - ${createClaimEndSlot.value}` }
   ];
   createIntent.value = JSON.stringify(intent.payload, null, 2);
   return intent;
 };
 
-const buildDetailIntent = async () => {
+const buildDetailIntent = async (isCurrent: ExecutionRequestGuard) => {
+  assertCurrentExecutionRequest(isCurrent);
   const sale = selected.value;
   if (!sale) {
     throw new Error('Choose a live sale before preparing a launchpad draft.');
+  }
+  if (!availableActions.value.includes(detailAction.value)) {
+    if (allocationSelectionRequired.value) {
+      throw new Error('Choose an allocation explicitly before preparing a claim or refund.');
+    }
+    throw new Error('The selected action is not permitted by the current sale and allocation state.');
   }
 
   switch (detailAction.value) {
@@ -416,17 +594,18 @@ const buildDetailIntent = async () => {
         throw new Error('Choose an account before preparing a contribution.');
       }
       const paymentMeta = await resolveAssetDefinitionMetadata(props.toriiUrl, sale.paymentAssetId, 'Payment asset');
-      const paymentScale = paymentMeta.scale ?? 0;
+      assertCurrentExecutionRequest(isCurrent);
+      const paymentScale = requireAssetScale(paymentMeta, 'Payment asset');
       const paymentAmount = scaleDecimalToBaseUnits(contributeAmount.value, paymentScale, 'Payment amount');
       const intent = buildLaunchpadContributeIntent({
         authorityAccountId: props.authorityAccountId,
-        dataspace: props.dataspace,
         saleId: sale.id,
-        paymentAmount,
-        gate: props.writeGateReason
+        allocationId: contributeAllocationId.value,
+        paymentAmount
       });
       reviewItems.value = [
         { label: 'Sale', value: sale.id },
+        { label: 'Allocation', value: contributeAllocationId.value.trim() },
         { label: 'Status', value: saleStage(sale) },
         { label: 'Payment amount', value: `${contributeAmount.value} -> ${paymentAmount}` }
       ];
@@ -440,20 +619,22 @@ const buildDetailIntent = async () => {
       if (!selectedAllocation.value) {
         throw new Error('No allocation was found for this sale on the selected account.');
       }
-      if (currentSlot.value === null) {
-        throw new Error('The current chain slot is not readable from this endpoint yet.');
+      if (!isLaunchpadAllocationClaimable(sale, selectedAllocation.value, currentSlot.value)) {
+        throw new Error('This allocation has no newly vested amount available to claim.');
       }
+      const vestedAmount = selectedVestedAmount.value;
+      if (vestedAmount === null) {
+        throw new Error('The current vesting state could not be verified.');
+      }
+      const claimableAmount = (BigInt(vestedAmount) - BigInt(selectedAllocation.value.claimedAmount)).toString();
       const intent = buildLaunchpadClaimIntent({
         authorityAccountId: props.authorityAccountId,
-        allocationId: selectedAllocation.value.id,
-        currentSlot: String(currentSlot.value),
-        dataspace: props.dataspace,
-        gate: props.writeGateReason
+        allocationId: selectedAllocation.value.id
       });
       reviewItems.value = [
         { label: 'Allocation', value: selectedAllocation.value.id },
-        { label: 'Claimable sale amount', value: formatAssetQuantity(selectedAllocation.value.saleAmount, sale.saleAssetId) },
-        { label: 'Current slot', value: String(currentSlot.value) }
+        { label: 'Vested total', value: formatAssetQuantity(vestedAmount, sale.saleAssetId) },
+        { label: 'Claimable now', value: formatAssetQuantity(claimableAmount, sale.saleAssetId) }
       ];
       createIntent.value = JSON.stringify(intent.payload, null, 2);
       return intent;
@@ -465,11 +646,12 @@ const buildDetailIntent = async () => {
       if (!selectedAllocation.value) {
         throw new Error('No allocation was found for this sale on the selected account.');
       }
+      if (!isLaunchpadAllocationRefundable(sale, selectedAllocation.value)) {
+        throw new Error('This allocation is not refundable in the current sale state.');
+      }
       const intent = buildLaunchpadRefundIntent({
         authorityAccountId: props.authorityAccountId,
-        allocationId: selectedAllocation.value.id,
-        dataspace: props.dataspace,
-        gate: props.writeGateReason
+        allocationId: selectedAllocation.value.id
       });
       reviewItems.value = [
         { label: 'Allocation', value: selectedAllocation.value.id },
@@ -482,10 +664,11 @@ const buildDetailIntent = async () => {
       return intent;
     }
     case 'close': {
+      if (!selectedSaleOwnedByAuthority.value) {
+        throw new Error('Only the account that created this sale can close it.');
+      }
       const intent = buildLaunchpadCloseIntent({
-        saleId: sale.id,
-        dataspace: props.dataspace,
-        gate: props.writeGateReason
+        saleId: sale.id
       });
       reviewItems.value = [
         { label: 'Sale', value: sale.id },
@@ -494,15 +677,25 @@ const buildDetailIntent = async () => {
       createIntent.value = JSON.stringify(intent.payload, null, 2);
       return intent;
     }
-    case 'seed': {
+    case 'finalize': {
+      if (!selectedSaleOwnedByAuthority.value) {
+        throw new Error('Only the account that created this sale can finalize its activation.');
+      }
+      const saleAssetMeta = await resolveAssetDefinitionMetadata(props.toriiUrl, sale.saleAssetId, 'Sale asset');
+      assertCurrentExecutionRequest(isCurrent);
+      const claimInventoryAmount = scaleDecimalToBaseUnits(
+        seedClaimInventoryAmount.value,
+        requireAssetScale(saleAssetMeta, 'Sale asset'),
+        'Claim inventory amount',
+        { allowZero: true }
+      );
       const intent = buildLaunchpadSeedIntent({
         saleId: sale.id,
-        dataspace: props.dataspace,
-        gate: props.writeGateReason
+        claimInventoryAmount
       });
       reviewItems.value = [
         { label: 'Sale', value: sale.id },
-        { label: 'Claim inventory', value: formatAssetQuantity(sale.claimInventory, sale.saleAssetId) }
+        { label: 'Claim inventory amount', value: `${seedClaimInventoryAmount.value} -> ${claimInventoryAmount}` }
       ];
       createIntent.value = JSON.stringify(intent.payload, null, 2);
       return intent;
@@ -510,27 +703,42 @@ const buildDetailIntent = async () => {
   }
 };
 
-const buildIntent = async () => {
+const buildIntent = async (isCurrent: ExecutionRequestGuard) => {
+  assertCurrentExecutionRequest(isCurrent);
   if (props.route.mode === 'create') {
-    return buildCreateIntent();
+    return buildCreateIntent(isCurrent);
   }
   if (props.route.mode === 'detail') {
-    return buildDetailIntent();
+    return buildDetailIntent(isCurrent);
   }
   throw new Error('Choose a sale or switch to create before preparing a launchpad draft.');
 };
 
 const previewPayload = async () => {
+  const request = intentRequests.begin();
+  const contextKey = launchpadExecutionContextKey.value;
+  const isCurrent = () => request.isCurrent() && launchpadExecutionContextKey.value === contextKey;
   draftError.value = null;
   try {
-    await buildIntent();
+    await buildIntent(isCurrent);
   } catch (caught) {
+    if (!isCurrent()) return;
     draftError.value = caught instanceof Error ? caught.message : String(caught);
   }
 };
 
 const prepareDraft = async () => {
+  intentRequests.invalidate();
+  submitRequests.invalidate();
+  const draftAttempt = draftRequests.begin();
+  const contextKey = launchpadExecutionContextKey.value;
+  const toriiUrl = props.toriiUrl;
+  const authorityAccountId = props.authorityAccountId?.trim() || null;
+  const contractAddress = launchpadContractAddress.value;
+  const isCurrent = () =>
+    draftAttempt.isCurrent() && launchpadExecutionContextKey.value === contextKey;
   draftBusy.value = true;
+  submitBusy.value = false;
   draftError.value = null;
   draftResponseJson.value = '';
   draftRequest.value = null;
@@ -539,65 +747,91 @@ const prepareDraft = async () => {
   submitResponseJson.value = '';
   submitPipelineJson.value = '';
   submitPipelineNote.value = '';
+  submitPipelineOutcome.value = null;
   try {
-    if (!props.authorityAccountId) {
-      throw new Error('Open the wallet drawer and choose an account before preparing a launchpad draft.');
+    if (!authorityAccountId) {
+      throw new Error('Connect a wallet and choose an account before preparing a launchpad draft.');
     }
-    if (!launchpadContractAddress.value) {
+    if (!contractAddress) {
       throw new Error(
         `No deployed contract address is configured for ${launchpadContractKey}. Sync the registry from a live deployment before preparing Torii drafts.`
       );
     }
-    const intent = await buildIntent();
+    const intent = await buildIntent(isCurrent);
+    if (!isCurrent()) return;
     const request: ContractCallDraftRequest = {
-      authority: props.authorityAccountId,
-      contract_address: launchpadContractAddress.value,
+      authority: authorityAccountId,
+      contract_address: contractAddress,
       entrypoint: intent.entrypoint,
       payload: intent.payload,
-      gas_limit: 5000
+      fee_payment: createAuthorityFeePayment(5000)
     };
-    const response = await prepareContractCallDraft(props.toriiUrl, request);
+    const response = await prepareContractCallDraft(toriiUrl, request, draftAttempt.signal);
+    if (!isCurrent()) return;
     draftRequest.value = request;
     draftResponse.value = response;
     draftResponseJson.value = JSON.stringify(response, null, 2);
   } catch (caught) {
+    if (!isCurrent()) return;
     draftError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    draftBusy.value = false;
+    if (isCurrent()) draftBusy.value = false;
   }
 };
 
 const submitViaConnect = async () => {
+  const request = draftRequest.value;
+  const draft = draftResponse.value;
+  const submitAttempt = submitRequests.begin();
+  const contextKey = launchpadExecutionContextKey.value;
+  const isCurrent = () =>
+    submitAttempt.isCurrent() &&
+    launchpadExecutionContextKey.value === contextKey &&
+    draftRequest.value === request &&
+    draftResponse.value === draft;
   submitBusy.value = true;
   submitError.value = null;
   submitResponseJson.value = '';
+  submitPipelineJson.value = '';
+  submitPipelineNote.value = '';
+  submitPipelineOutcome.value = null;
   try {
-    if (!draftRequest.value || !draftResponse.value) {
+    if (!request || !draft) {
       throw new Error('Prepare a draft before requesting a wallet signature.');
     }
     const response = await props.submitDraftViaConnect({
-      request: draftRequest.value,
-      draft: draftResponse.value,
-      domainTag: 'IROHA_TORII_CONTRACT_CALL'
+      request,
+      draft,
+      domainTag: CONTRACT_CALL_SIGNING_DOMAIN,
+      signal: submitAttempt.signal
     });
+    if (!isCurrent()) return;
     submitResponseJson.value = JSON.stringify(response.response, null, 2);
+    submitPipelineOutcome.value = response.pipelineOutcome;
     if (response.pipelineStatus) {
       submitPipelineJson.value = JSON.stringify(response.pipelineStatus, null, 2);
-      submitPipelineNote.value = response.pipelineCompleted
-        ? `Pipeline confirmation reached ${response.pipelineStatus.content.status.kind}.`
-        : `Latest pipeline status is ${response.pipelineStatus.content.status.kind}; waiting for Applied can continue after refresh.`;
+      submitPipelineNote.value = response.pipelineOutcome === 'failed'
+        ? `Pipeline failed with ${response.pipelineStatus.status.kind}.`
+        : response.pipelineOutcome === 'succeeded'
+          ? `Pipeline confirmation reached ${response.pipelineStatus.status.kind}.`
+          : `Latest pipeline status is ${response.pipelineStatus.status.kind}; waiting for Applied can continue after refresh.`;
     } else if (response.response.tx_hash_hex) {
       submitPipelineNote.value = 'Detached submit returned a transaction hash, but pipeline status is not visible yet.';
     }
   } catch (caught) {
+    if (!isCurrent()) return;
     submitError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    submitBusy.value = false;
+    if (isCurrent()) submitBusy.value = false;
   }
 };
 
 const handlePrimaryAction = async () => {
   if (props.route.mode === 'list') return;
+  if (!launchpadRegistryStatus.value.ready) {
+    draftError.value = launchpadRegistryStatus.value.reason || 'Launchpad is unavailable on the selected network.';
+    return;
+  }
   if (!props.authorityAccountId) {
     emit('open-connect');
     return;
@@ -658,7 +892,9 @@ const handlePrimaryAction = async () => {
           </div>
           <div>
             <span>Readiness</span>
-            <strong>{{ saleReadinessLabel(sale, allocations.find((allocation) => allocation.saleId === sale.id)) }}</strong>
+            <strong>
+              {{ saleReadinessLabel(sale, null, allocations.some((allocation) => allocation.saleId === sale.id)) }}
+            </strong>
           </div>
         </div>
         <div class="progress">
@@ -711,6 +947,10 @@ const handlePrimaryAction = async () => {
               <strong>{{ saleStage(selected) }}</strong>
             </div>
             <div>
+              <span>Sale owner</span>
+              <strong class="mono">{{ selected.ownerAccountId || '--' }}</strong>
+            </div>
+            <div>
               <span>Raised</span>
               <strong>{{ formatAssetQuantity(selected.raised, selected.paymentAssetId) }}</strong>
             </div>
@@ -732,6 +972,19 @@ const handlePrimaryAction = async () => {
             </div>
           </div>
 
+          <label v-if="saleAllocations.length" class="field">
+            <span>Your allocation</span>
+            <select v-model="selectedAllocationId" class="input mono" :disabled="saleAllocations.length === 1">
+              <option v-if="saleAllocations.length > 1" value="" disabled>Choose an allocation</option>
+              <option v-for="allocation in saleAllocations" :key="allocation.id" :value="allocation.id">
+                {{ allocation.id }}
+              </option>
+            </select>
+          </label>
+          <div v-if="allocationSelectionRequired" class="notice is-warn">
+            This account has multiple allocations for the sale. Choose the exact position to claim or refund.
+          </div>
+
           <div v-if="selectedAllocation" class="summary-list">
             <div>
               <span>Your allocation</span>
@@ -749,6 +1002,20 @@ const handlePrimaryAction = async () => {
               <span>Claimed</span>
               <strong>{{ formatAssetQuantity(selectedAllocation.claimedAmount, selected.saleAssetId) }}</strong>
             </div>
+            <div>
+              <span>Vested now</span>
+              <strong>
+                {{
+                  selectedVestedAmount === null
+                    ? '--'
+                    : formatAssetQuantity(selectedVestedAmount, selected.saleAssetId)
+                }}
+              </strong>
+            </div>
+            <div>
+              <span>Refunded</span>
+              <strong>{{ selectedAllocation.refunded ? 'yes' : 'no' }}</strong>
+            </div>
           </div>
 
           <div v-if="availableActions.length" class="subtabs">
@@ -760,13 +1027,27 @@ const handlePrimaryAction = async () => {
               type="button"
               @click="detailAction = action"
             >
-              {{ action }}
+              {{ action === 'finalize' ? 'finalize activation' : action }}
             </button>
           </div>
 
-          <label v-if="detailAction === 'contribute'" class="field">
-            <span>Payment amount</span>
-            <input v-model="contributeAmount" class="input" inputmode="decimal" />
+          <div v-else-if="authorityAccountId" class="notice is-warn">
+            {{ nextActionHint }}
+          </div>
+
+          <div v-if="detailAction === 'contribute' && detailActionAvailable" class="form-grid">
+            <label class="field">
+              <span>New allocation id</span>
+              <input v-model="contributeAllocationId" class="input mono" placeholder="alloc-alpha" />
+            </label>
+            <label class="field">
+              <span>Payment amount</span>
+              <input v-model="contributeAmount" class="input" inputmode="decimal" />
+            </label>
+          </div>
+          <label v-if="detailAction === 'finalize' && detailActionAvailable" class="field">
+            <span>Claim inventory amount</span>
+            <input v-model="seedClaimInventoryAmount" class="input" inputmode="decimal" />
           </label>
         </template>
 
@@ -801,24 +1082,44 @@ const handlePrimaryAction = async () => {
               <input v-model="createUnitPrice" class="input" inputmode="decimal" />
             </label>
             <label class="field">
+              <span>Soft cap</span>
+              <input v-model="createSoftCap" class="input" inputmode="decimal" />
+            </label>
+            <label class="field">
               <span>Hard cap</span>
               <input v-model="createHardCap" class="input" inputmode="decimal" />
+            </label>
+            <label class="field">
+              <span>Claim start slot</span>
+              <input v-model="createClaimStartSlot" class="input mono" inputmode="numeric" />
+            </label>
+            <label class="field">
+              <span>Claim end slot</span>
+              <input v-model="createClaimEndSlot" class="input mono" inputmode="numeric" />
             </label>
           </div>
         </template>
 
         <div class="action-row action-row--trade">
-          <button class="button is-ghost" type="button" @click="previewPayload">
+          <button class="button is-ghost" type="button" :disabled="!detailActionAvailable" @click="previewPayload">
             Preview payload
           </button>
-          <button class="button" type="button" :disabled="draftBusy || submitBusy" @click="handlePrimaryAction">
+          <button class="button" type="button" :disabled="executionActionDisabled" @click="handlePrimaryAction">
             {{ primaryActionLabel }}
           </button>
         </div>
 
         <div v-if="draftError" class="notice is-danger">{{ draftError }}</div>
         <div v-if="submitError" class="notice is-danger">{{ submitError }}</div>
-        <div v-if="submitPipelineNote" class="notice" :class="submitPipelineJson && submitPipelineNote.includes('reached') ? 'is-success' : 'is-warn'">
+        <div
+          v-if="submitPipelineNote"
+          class="notice"
+          :class="submitPipelineOutcome === 'failed'
+            ? 'is-danger'
+            : submitPipelineOutcome === 'succeeded'
+              ? 'is-success'
+              : 'is-warn'"
+        >
           {{ submitPipelineNote }}
         </div>
 

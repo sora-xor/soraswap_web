@@ -1,15 +1,22 @@
 import type {
   ContractCallDraftRequest,
-  ContractCallResponse,
   ContractStateQuery,
   ContractStateResponse,
   ContractViewRequest,
   ContractViewResponse,
+  CoverManagerConfig,
   DlmmMirrorState,
   DlmmPoolConfig,
+  FeePaymentIntent,
   FarmConfig
 } from '@/types';
 import { readResponseMessage } from '@/services/norito';
+import {
+  assertSignedContractCallRequest,
+  assertUnsignedContractCallRequest,
+  validateContractCallDraft,
+  validateContractCallSubmission
+} from '@/services/contractDraft';
 
 const fetchJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
   const response = await fetch(url, {
@@ -26,20 +33,58 @@ const fetchJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
   return (await response.json()) as T;
 };
 
-const postContractCall = (baseUrl: string, request: ContractCallDraftRequest) =>
-  fetchJson<ContractCallResponse>(new URL('/v1/contracts/call', `${baseUrl}/`).toString(), {
+const postContractCall = (
+  baseUrl: string,
+  request: ContractCallDraftRequest,
+  signal?: AbortSignal
+) =>
+  fetchJson<unknown>(new URL('/v1/contracts/call', `${baseUrl}/`).toString(), {
     method: 'POST',
+    signal,
     headers: {
       'Content-Type': 'application/json'
     },
     body: JSON.stringify(request)
   });
 
-export const prepareContractCallDraft = (baseUrl: string, request: ContractCallDraftRequest) =>
-  postContractCall(baseUrl, request);
+export const createAuthorityFeePayment = (gasLimit = 5000): FeePaymentIntent => {
+  if (!Number.isSafeInteger(gasLimit) || gasLimit <= 0) {
+    throw new Error('Contract call gas limit must be a positive safe integer.');
+  }
+  return {
+    payer: 'authority',
+    value: {
+      charge_limits: [],
+      gas_limit: gasLimit
+    }
+  };
+};
 
-export const submitContractCallDetached = (baseUrl: string, request: ContractCallDraftRequest) =>
-  postContractCall(baseUrl, request);
+export const prepareContractCallDraft = async (
+  baseUrl: string,
+  request: ContractCallDraftRequest,
+  signal?: AbortSignal
+) => {
+  const deployment = assertUnsignedContractCallRequest(request);
+  const response = await postContractCall(baseUrl, request, signal);
+  return validateContractCallDraft(response, request, deployment);
+};
+
+export const submitContractCallDetached = async (
+  baseUrl: string,
+  request: ContractCallDraftRequest,
+  expectedDraftPayloadDigestHex: string,
+  signal?: AbortSignal
+) => {
+  const deployment = assertSignedContractCallRequest(request, expectedDraftPayloadDigestHex);
+  const response = await postContractCall(baseUrl, request, signal);
+  return validateContractCallSubmission(
+    response,
+    request,
+    expectedDraftPayloadDigestHex,
+    deployment
+  );
+};
 
 export const viewContract = (baseUrl: string, request: ContractViewRequest) =>
   fetchJson<ContractViewResponse>(new URL('/v1/contracts/view', `${baseUrl}/`).toString(), {
@@ -231,5 +276,50 @@ export const fetchFarmConfig = async (
     rewardAssetId,
     treasuryAccountId,
     rewardRate: asFiniteNumber('reward_rate', rewardRate)
+  };
+};
+
+export const fetchCoverManagerConfig = async (
+  baseUrl: string,
+  authority: string,
+  contractAddress: string,
+  gasLimit = 5000
+): Promise<CoverManagerConfig> => {
+  const response = await viewContract(baseUrl, {
+    authority,
+    contract_address: contractAddress,
+    entrypoint: 'manager_config',
+    gas_limit: gasLimit
+  });
+
+  if (!Array.isArray(response.result) || response.result.length < 9) {
+    throw new Error('Cover manager_config returned an unexpected tuple shape.');
+  }
+
+  const [
+    settlementAssetId,
+    riskVaultContractHex,
+    initialized,
+    withdrawalOnly,
+    defaultRequiredObservations,
+    observationJobId,
+    automationCadence,
+    automationBacklogCap,
+    oracleStaleSlots
+  ] = response.result;
+  if (typeof settlementAssetId !== 'string') {
+    throw new Error('Cover manager_config returned an unexpected settlement asset identifier.');
+  }
+
+  return {
+    settlementAssetId,
+    riskVaultContractHex: typeof riskVaultContractHex === 'string' ? riskVaultContractHex : null,
+    initialized: asIntegerString('cover_initialized', initialized) !== '0',
+    withdrawalOnly: asIntegerString('cover_withdrawal_only', withdrawalOnly) !== '0',
+    defaultRequiredObservations: asIntegerString('cover_default_required_observations', defaultRequiredObservations),
+    oracleStaleSlots: asIntegerString('cover_oracle_stale_slots', oracleStaleSlots),
+    observationJobId: asIntegerString('cover_observation_job_id', observationJobId),
+    automationCadence: asIntegerString('cover_automation_cadence', automationCadence),
+    automationBacklogCap: asIntegerString('cover_automation_backlog_cap', automationBacklogCap)
   };
 };
