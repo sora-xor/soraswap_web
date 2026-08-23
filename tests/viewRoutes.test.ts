@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { buildPath, parseRoute } from '@/viewRoutes';
+import { buildPath, getRoutePathFromLocation, isHashRouting, parseRoute, resolveHashRoutingEntryPath } from '@/viewRoutes';
 
 describe('viewRoutes', () => {
   test('parses swap route with token pair', () => {
@@ -27,5 +27,30 @@ describe('viewRoutes', () => {
       })
     ).toContain('/swap/xor/usdt');
   });
-});
 
+  test('keeps SoraFS CID routes under the gateway base path', () => {
+    const globals = globalThis as { window?: Window };
+    const previous = globals.window;
+    globals.window = {
+      location: {
+        hostname: 'taira.sora.org',
+        pathname: '/sorafs/cid/bafyr6ibvmidtxi6gwbvqunahysw2srvwldiqhghauchwstntakt6yijrqu/'
+      }
+    } as unknown as Window;
+    try {
+      expect(isHashRouting()).toBe(true);
+      expect(
+        resolveHashRoutingEntryPath('/sorafs/cid/bafyr6ibvmidtxi6gwbvqunahysw2srvwldiqhghauchwstntakt6yijrqu/launchpad')
+      ).toBe('/sorafs/cid/bafyr6ibvmidtxi6gwbvqunahysw2srvwldiqhghauchwstntakt6yijrqu/');
+      expect(
+        getRoutePathFromLocation({
+          pathname: '/sorafs/cid/bafyr6ibvmidtxi6gwbvqunahysw2srvwldiqhghauchwstntakt6yijrqu/launchpad',
+          hash: ''
+        } as Location)
+      ).toBe('/launchpad');
+      expect(buildPath({ view: 'swap', swapFrom: 'XOR', swapTo: 'USDT' })).toBe('#/swap/xor/usdt');
+    } finally {
+      globals.window = previous;
+    }
+  });
+});

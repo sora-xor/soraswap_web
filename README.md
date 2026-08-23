@@ -63,6 +63,28 @@ The repo now has the same publish workflow shape as `../tonswap_web`.
 - Optional IPNS publish is enabled when an `ipfs` key named `soraswap-web` exists locally. Override that with `IPFS_IPNS_KEY_NAME=<name>`, or force the printed IPNS id with `IPFS_IPNS_KEY_ID=<peer-id>`.
 - Runtime Nexus settings still come from the More tab, so changing TAIRA vs local Torii does not require rebuilding the IPFS bundle.
 
+## SoraFS publish
+
+The repo now also has a CLI-first SoraFS flow aligned with the patched Taira gateway:
+
+- `npm run taira:package` builds the static bundle, packs it into a SoraFS CAR, and writes `site.manifest.to`, `site.manifest.json`, `site.content-cid.txt`, and `site.urls.json` under `artifacts/sorafs-taira/`.
+- `npm run taira:proposal` also generates `site.pin-proposal.json` for the current Taira epoch.
+- `npm run taira:publish` submits the manifest, waits for approval, and uploads the payload into SoraFS storage.
+- `npm run taira:probe` validates the published bundle through Torii and, once wildcard DNS/TLS is live, through the canonical CID host too.
+
+Primary browser target:
+- `https://<cid>.sorafs.taira.sora.org/`
+
+Compatibility path:
+- `https://taira.sora.org/sorafs/cid/<cid>/`
+
+Publish prerequisites:
+- `SORAFS_AUTHORITY`
+- exactly one of `SORAFS_PRIVATE_KEY` or `SORAFS_PRIVATE_KEY_FILE`
+- optional `SORAFS_SUBMITTED_EPOCH`
+
+The package summary intentionally emits the CID-host URL as the primary browser link and keeps the path gateway as a compatibility/debug URL.
+
 ## Repo relationships
 
 - `../soraswap`: Kotodama contracts, deployment scripts, parity register

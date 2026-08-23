@@ -5,6 +5,8 @@ import {
   createConnectPreview,
   registerConnectSession,
   resolveConnectLaunchUri,
+  resolveConnectLaunchUriForProtocol,
+  rewriteConnectUriProtocol,
   toBase64Url,
 } from '@/services/connect';
 
@@ -109,6 +111,28 @@ describe('connect helpers', () => {
         null
       )
     ).toBe('iroha://connect?sid=preview');
+  });
+
+  test('rewrites the canonical connect URI to the irohaconnect protocol', () => {
+    expect(
+      rewriteConnectUriProtocol('iroha://connect?sid=session&role=wallet&token=wallet-token')
+    ).toBe('irohaconnect://connect?sid=session&role=wallet&token=wallet-token');
+  });
+
+  test('resolves launch URIs using the irohaconnect protocol', () => {
+    expect(
+      resolveConnectLaunchUriForProtocol(
+        'wallet',
+        {
+          walletUri: 'iroha://connect?sid=preview',
+          appUri: 'iroha://connect?sid=preview&role=app',
+        },
+        {
+          wallet_uri: 'iroha://connect?sid=session&role=wallet&token=wallet-token',
+          app_uri: 'iroha://connect?sid=session&role=app&token=app-token',
+        }
+      )
+    ).toBe('irohaconnect://connect?sid=session&role=wallet&token=wallet-token');
   });
 
   test('encodes websocket protocol tokens for browser sockets', () => {

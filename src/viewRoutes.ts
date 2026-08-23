@@ -57,6 +57,32 @@ const normalizeHashPath = (hash: string) => {
   return cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
 };
 
+const isPathStyleGatewayPath = (segments: string[]) =>
+  segments.length >= 2 && (segments[0] === 'ipfs' || segments[0] === 'ipns');
+
+const isSorafsCidGatewayPath = (segments: string[]) =>
+  segments.length >= 3 && segments[0] === 'sorafs' && segments[1] === 'cid';
+
+const splitGatewayPath = (pathname: string) => {
+  const normalizedPath = pathname.startsWith('/') ? pathname : `/${pathname}`;
+  const segments = normalizedPath.split('/').filter(Boolean);
+  if (isPathStyleGatewayPath(segments)) {
+    const basePrefix = `/${segments[0]}/${segments[1]}`;
+    const routeSegments = segments.slice(2);
+    const routePath = routeSegments.length > 0 ? `/${routeSegments.join('/')}` : '/';
+    return { basePrefix, routePath };
+  }
+  if (isSorafsCidGatewayPath(segments)) {
+    const basePrefix = `/${segments[0]}/${segments[1]}/${segments[2]}`;
+    const routeSegments = segments.slice(3);
+    const routePath = routeSegments.length > 0 ? `/${routeSegments.join('/')}` : '/';
+    return { basePrefix, routePath };
+  }
+  return { basePrefix: '', routePath: normalizedPath || '/' };
+};
+
+const normalizePathnameRoute = (pathname: string) => normalize(splitGatewayPath(pathname).routePath);
+
 export const isHashRouting = () => {
   if (typeof window !== 'undefined' && /^#\/.+/.test(window.location.hash || '')) {
     return true;
@@ -65,11 +91,25 @@ export const isHashRouting = () => {
   if (typeof window === 'undefined') return false;
   const host = window.location.hostname || '';
   const path = window.location.pathname || '';
-  return /(?:^|\.)ipfs\./i.test(host) || /(?:^|\.)ipns\./i.test(host) || path.includes('/ipfs/') || path.includes('/ipns/');
+  return (
+    /(?:^|\.)ipfs\./i.test(host) ||
+    /(?:^|\.)ipns\./i.test(host) ||
+    path.includes('/ipfs/') ||
+    path.includes('/ipns/') ||
+    path.includes('/sorafs/cid/')
+  );
 };
 
-export const getRoutePathFromLocation = (location: Location) =>
-  isHashRouting() ? normalizeHashPath(location.hash) : location.pathname;
+export const getRoutePathFromLocation = (location: Location) => {
+  if (isHashRouting()) {
+    const rawHash = location.hash || '';
+    if (rawHash && rawHash !== '#' && rawHash !== '#/') {
+      return normalizeHashPath(rawHash);
+    }
+    return normalizePathnameRoute(location.pathname);
+  }
+  return location.pathname;
+};
 
 export const parseRoute = (pathname: string): RouteState => {
   const path = normalize(pathname);
@@ -142,6 +182,10 @@ export const basePathForView = (view: ViewType) => {
 };
 
 export const resolveHashRoutingEntryPath = (pathname: string) => {
+  const { basePrefix } = splitGatewayPath(pathname);
+  if (basePrefix) {
+    return `${basePrefix}/`;
+  }
   const path = normalize(pathname);
   const segments = path.split('/').filter(Boolean);
   if (

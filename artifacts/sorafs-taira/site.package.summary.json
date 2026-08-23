@@ -1,0 +1,23 @@
+{
+  "command": "package",
+  "torii_url": "https://taira.sora.org",
+  "torii_hostname": "taira.sora.org",
+  "cid_host_suffix": "sorafs.taira.sora.org",
+  "artifact_dir": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira",
+  "outputs": {
+    "car": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.car",
+    "chunk_plan": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.plan.json",
+    "car_summary": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.car.json",
+    "manifest": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.manifest.to",
+    "manifest_json": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.manifest.json",
+    "proof_summary": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.proof.json",
+    "urls": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.urls.json",
+    "content_cid": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.content-cid.txt"
+  },
+  "gateway": {
+    "content_cid": "bafyr6ied6472cnlzkqfskul5bti2xwlg4ueyuwnomzwyn7iiey754a7vza",
+    "cid_gateway_path": "/sorafs/cid/bafyr6ied6472cnlzkqfskul5bti2xwlg4ueyuwnomzwyn7iiey754a7vza/",
+    "cid_gateway_url": "https://taira.sora.org/sorafs/cid/bafyr6ied6472cnlzkqfskul5bti2xwlg4ueyuwnomzwyn7iiey754a7vza/",
+    "cid_host_url": "https://bafyr6ied6472cnlzkqfskul5bti2xwlg4ueyuwnomzwyn7iiey754a7vza.sorafs.taira.sora.org/"
+  }
+}

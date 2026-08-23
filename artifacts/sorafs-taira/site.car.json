@@ -1,0 +1,19 @@
+{
+  "car_cid_hex": "01551f203a1825c2af7993b5bbd426a5c3e551179f4503ca98d2641b0c351b404ceb13ff",
+  "car_digest_hex": "3a1825c2af7993b5bbd426a5c3e551179f4503ca98d2641b0c351b404ceb13ff",
+  "car_payload_digest_hex": "bd92acb3e38056b9b1d0d2312827f16f21f68ccac73db92125f1a5a11141aaf3",
+  "car_size": 531871,
+  "chunk_count": 6,
+  "chunker_handle": "sorafs.sf1@1.0.0",
+  "chunker_profile_canonical": "sorafs.sf1@1.0.0",
+  "chunker_profile_id": 1,
+  "file_count": 4,
+  "input_file_count": 4,
+  "input_kind": "directory",
+  "input_path": "/Users/takemiyamakoto/dev/soraswap_web/dist",
+  "output_car": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.car",
+  "payload_bytes": 529813,
+  "root_cids_hex": [
+    "01711f2083f73fa13579540b25517d0cd1abd966e5098a59ae666d86fd08263fde03f5c8"
+  ]
+}

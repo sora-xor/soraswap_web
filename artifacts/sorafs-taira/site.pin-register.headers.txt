@@ -1,0 +1,13 @@
+HTTP/2 200 
+server: nginx/1.29.6
+date: Sat, 04 Apr 2026 08:48:48 GMT
+content-type: application/json; charset=utf-8
+content-length: 204
+x-iroha-api-version: 1.1
+x-iroha-api-supported: 1.0, 1.1
+x-iroha-api-min-proof-version: 1.1
+x-iroha-api-sunset-unix: 1893456000
+vary: origin, access-control-request-method, access-control-request-headers
+access-control-allow-origin: *
+access-control-expose-headers: *
+

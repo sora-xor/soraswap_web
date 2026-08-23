@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import ConnectQrCard from '@/components/ui/ConnectQrCard.vue';
 import { Icons } from '@/components/ui/Icons';
-import { resolveConnectLaunchUri } from '@/services/connect';
+import { resolveConnectLaunchUri, resolveConnectLaunchUriForProtocol } from '@/services/connect';
 import type {
   AppRuntimeConfig,
   ConnectPreview,
@@ -56,7 +57,10 @@ watch(
   { deep: true }
 );
 
-const walletLaunchUri = computed(() => resolveConnectLaunchUri('wallet', props.connectPreview, props.connectResponse));
+const walletCanonicalUri = computed(() => resolveConnectLaunchUri('wallet', props.connectPreview, props.connectResponse));
+const walletLaunchUri = computed(() =>
+  resolveConnectLaunchUriForProtocol('wallet', props.connectPreview, props.connectResponse)
+);
 const appLaunchUri = computed(() => resolveConnectLaunchUri('app', props.connectPreview, props.connectResponse));
 const sessionNextStep = computed(() => {
   if (props.accountId && props.liveConnect.approvedAccountId === props.accountId) {
@@ -151,6 +155,23 @@ const useApprovedAccount = () => {
             </div>
           </div>
 
+          <ConnectQrCard
+            :value="walletLaunchUri"
+            label="Wallet connect QR"
+            description="Scan this irohaconnect launch code with the wallet on mobile, or open it directly on this device."
+          />
+
+          <div class="split-grid">
+            <label class="field">
+              <span>Launch URI</span>
+              <div class="code-block mono">{{ walletLaunchUri || '--' }}</div>
+            </label>
+            <label class="field">
+              <span>Canonical URI</span>
+              <div class="code-block mono">{{ walletCanonicalUri || '--' }}</div>
+            </label>
+          </div>
+
           <div class="action-row">
             <button class="button" type="button" :disabled="connectBusy" @click="emit('generate-connect')">
               {{ connectBusy ? 'Creating session…' : 'Start wallet session' }}
@@ -180,7 +201,15 @@ const useApprovedAccount = () => {
               :disabled="!walletLaunchUri"
               @click="copy(walletLaunchUri, 'Wallet URI')"
             >
-              Copy wallet link
+              Copy launch link
+            </button>
+            <button
+              class="button is-ghost"
+              type="button"
+              :disabled="!walletCanonicalUri"
+              @click="copy(walletCanonicalUri, 'Canonical wallet URI')"
+            >
+              Copy canonical URI
             </button>
             <button
               class="button is-ghost"

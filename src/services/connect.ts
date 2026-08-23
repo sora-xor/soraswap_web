@@ -4,6 +4,8 @@ import {
   createConnectSessionPreview,
   openConnectWebSocket as openConnectWebSocketBase,
   registerConnectSession as registerConnectSessionBase,
+  resolveConnectLaunchUriForProtocol as resolveConnectLaunchUriForProtocolBase,
+  rewriteConnectUriProtocol as rewriteConnectUriProtocolBase,
   toBase64Url,
   toHex,
 } from '@iroha/iroha-js/connect-browser';
@@ -66,6 +68,18 @@ export const resolveConnectLaunchUri = (
     ? normalizeOptionalUri(preview?.walletUri) || ''
     : normalizeOptionalUri(preview?.appUri) || '';
 };
+
+export const rewriteConnectUriProtocol = (
+  uri: string,
+  protocol = 'irohaconnect'
+) => rewriteConnectUriProtocolBase(uri, protocol);
+
+export const resolveConnectLaunchUriForProtocol = (
+  role: 'wallet' | 'app',
+  preview: Pick<ConnectPreview, 'walletUri' | 'appUri'> | null,
+  session: Pick<ConnectSessionResponse, 'wallet_uri' | 'app_uri'> | null,
+  protocol = 'irohaconnect'
+) => resolveConnectLaunchUriForProtocolBase(role, preview, session, protocol);
 
 export const openConnectWebSocket = (
   baseUrl: string,

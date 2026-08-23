@@ -1,0 +1,27 @@
+{
+  "car_digest_hex": "3a1825c2af7993b5bbd426a5c3e551179f4503ca98d2641b0c351b404ceb13ff",
+  "car_path": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.car",
+  "car_payload_bytes": 529813,
+  "car_payload_digest_hex": "bd92acb3e38056b9b1d0d2312827f16f21f68ccac73db92125f1a5a11141aaf3",
+  "car_size": 531871,
+  "chunk_count": 6,
+  "chunk_digest_sha3_hex": "2000f58d41b91472b421df51a6df8cceb62318bd1e33bf11208807230616b3a5",
+  "chunk_plan_chunk_count": 6,
+  "chunk_plan_source": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.plan.json",
+  "chunker_handle": "sorafs.sf1@1.0.0",
+  "chunker_profile_id": 1,
+  "dag_codec": 113,
+  "manifest_car_digest_hex": "3a1825c2af7993b5bbd426a5c3e551179f4503ca98d2641b0c351b404ceb13ff",
+  "manifest_digest_hex": "ea367c5fea2cabbe0d9bdc1f2b0b3b70ab4bd9945c4aaacafab7ffd69857da27",
+  "manifest_path": "/Users/takemiyamakoto/dev/soraswap_web/artifacts/sorafs-taira/site.manifest.to",
+  "payload_bytes": 529813,
+  "payload_digest_hex": "c1c06914b17454897586be463ea340c3832b1da8d0042fdbfe5e7f4d916cc2ef",
+  "pin_policy": {
+    "min_replicas": 1,
+    "retention_epoch": 0,
+    "storage_class": "hot"
+  },
+  "root_cids_hex": [
+    "01711f2083f73fa13579540b25517d0cd1abd966e5098a59ae666d86fd08263fde03f5c8"
+  ]
+}

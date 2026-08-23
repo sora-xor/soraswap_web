@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { resolveConnectLaunchUri } from '@/services/connect';
+import ConnectQrCard from '@/components/ui/ConnectQrCard.vue';
+import { resolveConnectLaunchUri, resolveConnectLaunchUriForProtocol } from '@/services/connect';
 import { getRegistrySourceLabel } from '@/services/registry';
 import type {
   AppRuntimeConfig,
@@ -89,7 +90,10 @@ const responseJson = computed(() => (props.connectResponse ? JSON.stringify(prop
 const liveFrameJson = computed(() => (props.liveConnect.lastFrame ? JSON.stringify(props.liveConnect.lastFrame, null, 2) : ''));
 const liveEnvelopeJson = computed(() => (props.liveConnect.lastEnvelope ? JSON.stringify(props.liveConnect.lastEnvelope, null, 2) : ''));
 const registrySourceLabel = getRegistrySourceLabel();
-const walletLaunchUri = computed(() => resolveConnectLaunchUri('wallet', props.connectPreview, props.connectResponse));
+const walletCanonicalUri = computed(() => resolveConnectLaunchUri('wallet', props.connectPreview, props.connectResponse));
+const walletLaunchUri = computed(() =>
+  resolveConnectLaunchUriForProtocol('wallet', props.connectPreview, props.connectResponse)
+);
 const appLaunchUri = computed(() => resolveConnectLaunchUri('app', props.connectPreview, props.connectResponse));
 
 const copy = async (value: string, label: string) => {
@@ -302,8 +306,25 @@ const openUri = (value: string) => {
         </div>
       </div>
       <div class="stack">
-        <div class="code-block mono">{{ walletLaunchUri }}</div>
-        <div class="code-block mono">{{ appLaunchUri }}</div>
+        <ConnectQrCard
+          :value="walletLaunchUri"
+          label="Wallet connect QR"
+          description="Scan this irohaconnect launch code on mobile, or open it directly when the wallet is installed on the same device."
+        />
+        <div class="split-grid">
+          <label class="field">
+            <span>Launch URI</span>
+            <div class="code-block mono">{{ walletLaunchUri || '--' }}</div>
+          </label>
+          <label class="field">
+            <span>Canonical wallet URI</span>
+            <div class="code-block mono">{{ walletCanonicalUri || '--' }}</div>
+          </label>
+        </div>
+        <label class="field">
+          <span>App URI</span>
+          <div class="code-block mono">{{ appLaunchUri || '--' }}</div>
+        </label>
         <div class="action-row">
           <button
             class="button"
@@ -319,7 +340,15 @@ const openUri = (value: string) => {
             :disabled="!walletLaunchUri"
             @click="copy(walletLaunchUri, 'Wallet URI')"
           >
-            Copy wallet URI
+            Copy launch URI
+          </button>
+          <button
+            class="button is-ghost"
+            type="button"
+            :disabled="!walletCanonicalUri"
+            @click="copy(walletCanonicalUri, 'Canonical wallet URI')"
+          >
+            Copy canonical URI
           </button>
           <button
             class="button is-ghost"

@@ -1,0 +1,74 @@
+{
+  "alias_claims": [],
+  "car_digest": "3A1825C2AF7993B5BBD426A5C3E551179F4503CA98D2641B0C351B404CEB13FF",
+  "car_size": 531871,
+  "chunking": {
+    "aliases": [
+      "sorafs.sf1@1.0.0",
+      "sorafs-sf1"
+    ],
+    "break_mask": 65535,
+    "max_size": 524288,
+    "min_size": 65536,
+    "multihash_code": 31,
+    "name": "sf1",
+    "namespace": "sorafs",
+    "profile_id": [
+      1
+    ],
+    "semver": "1.0.0",
+    "target_size": 262144
+  },
+  "content_length": 529813,
+  "dag_codec": [
+    113
+  ],
+  "governance": {
+    "council_signatures": []
+  },
+  "metadata": [],
+  "pin_policy": {
+    "min_replicas": 1,
+    "retention_epoch": 0,
+    "storage_class": "hot"
+  },
+  "root_cid": [
+    1,
+    113,
+    31,
+    32,
+    131,
+    247,
+    63,
+    161,
+    53,
+    121,
+    84,
+    11,
+    37,
+    81,
+    125,
+    12,
+    209,
+    171,
+    217,
+    102,
+    229,
+    9,
+    138,
+    89,
+    174,
+    102,
+    109,
+    134,
+    253,
+    8,
+    38,
+    63,
+    222,
+    3,
+    245,
+    200
+  ],
+  "version": 1
+}

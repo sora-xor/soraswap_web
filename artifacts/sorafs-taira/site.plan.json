@@ -1,0 +1,38 @@
+[
+  {
+    "chunk_index": 0,
+    "digest_blake3": "42971a1f505b77928bd1ffcd47be88069181cf20a936da77715f970da1c4dbb6",
+    "length": 59912,
+    "offset": 0
+  },
+  {
+    "chunk_index": 1,
+    "digest_blake3": "a96756473d8fbd868a6d49aa1076cbd33cd62fd75fd9f64a7de6960aedd1862d",
+    "length": 37332,
+    "offset": 59912
+  },
+  {
+    "chunk_index": 2,
+    "digest_blake3": "c89118508ead13a34fec972358faeadc0e75b1c6b697a9357d004af06d42776b",
+    "length": 113559,
+    "offset": 97244
+  },
+  {
+    "chunk_index": 3,
+    "digest_blake3": "716b04b2baab5b41a727e9da2c00fb037cf6d9e03fff181e6824ac945fb92272",
+    "length": 169898,
+    "offset": 210803
+  },
+  {
+    "chunk_index": 4,
+    "digest_blake3": "1ba952ac9bb3cfb8e1ecda38774984dbd9862871a43ad5cfa011c1391ba1ebdf",
+    "length": 148607,
+    "offset": 380701
+  },
+  {
+    "chunk_index": 5,
+    "digest_blake3": "50e48ad53bf4a4b3b9a1bd8cb7ff0bdaca6c0317611b9f59880ae571b2259e44",
+    "length": 505,
+    "offset": 529308
+  }
+]
