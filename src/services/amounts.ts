@@ -1,93 +1,95 @@
-const DECIMAL_PATTERN = /^(?:\d+(?:\.\d*)?|\.\d+)$/;
-const INTEGER_PATTERN = /^-?\d+$/;
+const DECIMAL_PATTERN = /^(?:\d+(?:\.\d*)?|\.\d+)$/u;
+const INTEGER_PATTERN = /^-?\d+$/u;
+const MAX_NUMERIC_MANTISSA = (1n << 511n) - 1n;
 
-const trimLeadingZeros = (value: string) => {
-  const normalized = value.replace(/^0+(?=\d)/, '');
-  return normalized === '' ? '0' : normalized;
+const requireScale = (scale: number, label: string) => {
+  if (!Number.isInteger(scale) || scale < 0 || scale > 28) {
+    throw new Error(`${label} uses an unsupported asset scale.`);
+  }
 };
 
-export const assertIntegerString = (value: string, label: string) => {
+const trimLeadingZeros = (value: string) => value.replace(/^0+(?=\d)/, '') || '0';
+
+export const canonicalizeInteger = (value: string, label: string) => {
   const trimmed = value.trim();
-  if (!trimmed) {
-    throw new Error(`${label} is required.`);
+  if (!trimmed) throw new Error(`${label} is required.`);
+  if (!INTEGER_PATTERN.test(trimmed)) throw new Error(`${label} must be an integer.`);
+  const canonical = BigInt(trimmed).toString();
+  const magnitude = canonical.startsWith('-') ? -BigInt(canonical) : BigInt(canonical);
+  if (magnitude > MAX_NUMERIC_MANTISSA) {
+    throw new Error(`${label} exceeds the current signed 512-bit numeric domain.`);
   }
-  if (!INTEGER_PATTERN.test(trimmed)) {
-    throw new Error(`${label} must be an integer.`);
-  }
-  return trimmed;
+  return canonical;
 };
 
-export const scaleDecimalToBaseUnits = (
+export const canonicalizeQuantity = (
   value: string,
   scale: number,
   label: string,
   options?: { allowZero?: boolean }
 ) => {
-  if (!Number.isInteger(scale) || scale < 0 || scale > 28) {
-    throw new Error(`${label} uses an unsupported asset scale.`);
-  }
-
+  requireScale(scale, label);
   const trimmed = value.trim();
-  if (!trimmed) {
-    throw new Error(`${label} is required.`);
-  }
-  if (trimmed.startsWith('-')) {
-    throw new Error(`${label} cannot be negative.`);
-  }
-  if (trimmed.startsWith('+')) {
-    throw new Error(`${label} must not include a sign.`);
-  }
-  if (/[eE,_]/.test(trimmed) || !DECIMAL_PATTERN.test(trimmed)) {
+  if (!trimmed) throw new Error(`${label} is required.`);
+  if (trimmed.startsWith('-')) throw new Error(`${label} cannot be negative.`);
+  if (trimmed.startsWith('+')) throw new Error(`${label} must not include a sign.`);
+  if (/[eE,_]/u.test(trimmed) || !DECIMAL_PATTERN.test(trimmed)) {
     throw new Error(`${label} must be a plain decimal number.`);
   }
 
-  const [wholeRaw, fractionRaw = ''] = trimmed.split('.');
-  const whole = trimLeadingZeros(wholeRaw === '' ? '0' : wholeRaw);
+  const [wholeRaw, fractionRaw = ''] = (trimmed.startsWith('.') ? `0${trimmed}` : trimmed).split('.');
+  const whole = trimLeadingZeros(wholeRaw);
   const fraction = fractionRaw.replace(/0+$/, '');
-
   if (fraction.length > scale) {
     throw new Error(`${label} supports up to ${scale} decimal place${scale === 1 ? '' : 's'}.`);
   }
-
-  const paddedFraction = fraction.padEnd(scale, '0');
-  const baseUnits =
-    BigInt(whole) * 10n ** BigInt(scale) +
-    BigInt(paddedFraction === '' ? '0' : paddedFraction);
-
-  if (!options?.allowZero && baseUnits <= 0n) {
+  const canonical = fraction ? `${whole}.${fraction}` : whole;
+  const mantissa = BigInt(`${whole}${fraction}`);
+  if (mantissa > MAX_NUMERIC_MANTISSA) {
+    throw new Error(`${label} exceeds the current signed 512-bit numeric domain.`);
+  }
+  if (!options?.allowZero && canonical === '0') {
     throw new Error(`${label} must be greater than zero.`);
   }
-
-  return baseUnits.toString();
+  return canonical;
 };
 
-export const formatBaseUnits = (
-  value: string | bigint,
+export const quantityToScaledInteger = (
+  value: string,
   scale: number,
-  options?: { trimTrailingZeros?: boolean }
+  label: string,
+  options?: { allowZero?: boolean }
 ) => {
-  if (!Number.isInteger(scale) || scale < 0 || scale > 28) {
-    throw new Error('Unsupported asset scale.');
+  const canonical = canonicalizeQuantity(value, scale, label, options);
+  const [whole, fraction = ''] = canonical.split('.');
+  return BigInt(`${whole}${fraction.padEnd(scale, '0')}`);
+};
+
+export const scaledIntegerToQuantity = (value: bigint, scale: number) => {
+  requireScale(scale, 'Quantity');
+  if (value < 0n) throw new Error('Quantity cannot be negative.');
+  const digits = value.toString().padStart(scale + 1, '0');
+  if (scale === 0) return digits;
+  const whole = digits.slice(0, -scale) || '0';
+  const fraction = digits.slice(-scale).replace(/0+$/, '');
+  return fraction ? `${whole}.${fraction}` : whole;
+};
+
+export const floorQuantityByRatio = (
+  value: string,
+  numerator: bigint,
+  denominator: bigint,
+  scale: number,
+  label = 'Quantity'
+) => {
+  if (numerator < 0n || denominator <= 0n) {
+    throw new Error('Quantity ratio must be non-negative with a positive denominator.');
   }
+  const scaled = quantityToScaledInteger(value, scale, label, { allowZero: true });
+  return scaledIntegerToQuantity((scaled * numerator) / denominator, scale);
+};
 
-  const normalized = typeof value === 'bigint' ? value.toString() : assertIntegerString(value, 'Amount');
-  const negative = normalized.startsWith('-');
-  const digits = (negative ? normalized.slice(1) : normalized).replace(/^0+(?=\d)/, '') || '0';
-
-  if (scale === 0) {
-    return `${negative ? '-' : ''}${digits}`;
-  }
-
-  const padded = digits.padStart(scale + 1, '0');
-  const whole = padded.slice(0, -scale) || '0';
-  let fraction = padded.slice(-scale);
-  if (options?.trimTrailingZeros !== false) {
-    fraction = fraction.replace(/0+$/, '');
-  }
-
-  if (!fraction) {
-    return `${negative ? '-' : ''}${whole}`;
-  }
-
-  return `${negative ? '-' : ''}${whole}.${fraction}`;
+export const isPositiveQuantity = (value: string) => {
+  const normalized = value.trim();
+  return /^(?:0|[1-9]\d*)(?:\.\d*[1-9])?$/u.test(normalized) && normalized !== '0';
 };

@@ -2,13 +2,18 @@
 import { computed, ref, watch } from 'vue';
 import ExecutionInspector from '@/components/ExecutionInspector.vue';
 import { SORASWAP_MODULES } from '@/data/soraswap';
-import { formatBaseUnits, scaleDecimalToBaseUnits } from '@/services/amounts';
+import { canonicalizeQuantity, isPositiveQuantity } from '@/services/amounts';
 import {
   resolveAssetDefinitionMetadata,
   resolveTokenAssetMetadata,
   type AssetDefinitionMetadata
 } from '@/services/assets';
-import { fetchCoverManagerConfig, fetchFarmConfig, prepareContractCallDraft } from '@/services/contracts';
+import {
+  authorityFeePayment,
+  fetchCoverManagerConfig,
+  fetchFarmConfig,
+  prepareContractCallDraft
+} from '@/services/contracts';
 import { formatNumber } from '@/services/format';
 import { buildDefiIntent, type DefiOperationKind } from '@/services/intents';
 import {
@@ -16,7 +21,7 @@ import {
   loadCoverPolicies,
   loadFarmPositions
 } from '@/services/liveSoraswap';
-import { resolveContractAddressForRole, summarizeModuleRegistryCoverage } from '@/services/registry';
+import { resolveContractAliasForRole, summarizeModuleRegistryCoverage } from '@/services/registry';
 import { toriiClient } from '@/services/torii';
 import type {
   ContractCallDraftRequest,
@@ -26,7 +31,8 @@ import type {
   FarmConfig,
   LiveAutomationJob,
   LiveCoverPolicy,
-  LiveFarmPosition
+  LiveFarmPosition,
+  ToriiCanonicalJsonPost
 } from '@/types';
 
 const props = defineProps<{
@@ -36,10 +42,10 @@ const props = defineProps<{
   dataspace: string;
   authorityAccountId: string | null;
   connectReady: boolean;
+  postCanonicalJson: ToriiCanonicalJsonPost;
   submitDraftViaConnect: (input: {
     request: ContractCallDraftRequest;
     draft: ContractCallResponse;
-    domainTag: string;
   }) => Promise<ContractCallSubmitResult>;
 }>();
 
@@ -151,11 +157,7 @@ const assetLabel = (assetId: string) => {
 };
 
 const formatAssetQuantity = (amount: string, assetId: string, digits = 4) => {
-  const metadata = assetMetadata.value[assetId];
-  if (metadata?.scale === null || metadata?.scale === undefined) {
-    return `${amount} ${assetLabel(assetId)}`;
-  }
-  return `${formatNumber(formatBaseUnits(amount, metadata.scale), digits)} ${assetLabel(assetId)}`;
+  return `${formatNumber(amount, digits)} ${assetLabel(assetId)}`;
 };
 
 const loadCurrentSlot = async () => {
@@ -484,10 +486,10 @@ const buildIntent = async () => {
         resolveTokenAssetMetadata(props.toriiUrl, 'USDC'),
         resolveTokenAssetMetadata(props.toriiUrl, 'KUSD')
       ]);
-      const usdtIn = scaleDecimalToBaseUnits(n3xUsdt.value, usdtMeta.scale ?? 0, 'USDT in', { allowZero: true });
-      const usdcIn = scaleDecimalToBaseUnits(n3xUsdc.value, usdcMeta.scale ?? 0, 'USDC in', { allowZero: true });
-      const kusdIn = scaleDecimalToBaseUnits(n3xKusd.value, kusdMeta.scale ?? 0, 'KUSD in', { allowZero: true });
-      if (BigInt(usdtIn) + BigInt(usdcIn) + BigInt(kusdIn) <= 0n) {
+      const usdtIn = canonicalizeQuantity(n3xUsdt.value, usdtMeta.scale ?? 28, 'USDT in', { allowZero: true });
+      const usdcIn = canonicalizeQuantity(n3xUsdc.value, usdcMeta.scale ?? 28, 'USDC in', { allowZero: true });
+      const kusdIn = canonicalizeQuantity(n3xKusd.value, kusdMeta.scale ?? 28, 'KUSD in', { allowZero: true });
+      if (![usdtIn, usdcIn, kusdIn].some(isPositiveQuantity)) {
         throw new Error('Enter at least one stable input greater than zero.');
       }
       const intent = buildDefiIntent({
@@ -509,15 +511,15 @@ const buildIntent = async () => {
     }
     case 'n3x_redeem': {
       const n3xMeta = await resolveTokenAssetMetadata(props.toriiUrl, 'N3X');
-      const n3xScaled = scaleDecimalToBaseUnits(n3xAmount.value, n3xMeta.scale ?? 0, 'n3x amount');
+      const n3xQuantity = canonicalizeQuantity(n3xAmount.value, n3xMeta.scale ?? 28, 'n3x amount');
       const intent = buildDefiIntent({
         kind: 'n3x_redeem',
         authorityAccountId,
         dataspace: props.dataspace,
-        n3xAmount: n3xScaled,
+        n3xAmount: n3xQuantity,
         gate: props.writeGateReason
       });
-      reviewItems.value = [{ label: 'n3x amount', value: `${n3xAmount.value} -> ${n3xScaled}` }];
+      reviewItems.value = [{ label: 'n3x amount', value: n3xQuantity }];
       intentJson.value = JSON.stringify(intent.payload, null, 2);
       return intent;
     }
@@ -525,13 +527,13 @@ const buildIntent = async () => {
       if (!props.authorityAccountId) {
         throw new Error('Choose an account before preparing a farm draft.');
       }
-      const farmAddress = resolveContractAddressForRole('farm');
+      const farmAddress = resolveContractAliasForRole('farm');
       if (!farmAddress) {
-        throw new Error('No deployed farm contract address is configured yet. Sync the registry from a live deployment first.');
+        throw new Error('No deployed farm contract alias is configured yet. Sync the registry from a live deployment first.');
       }
-      const config = await fetchFarmConfig(props.toriiUrl, props.authorityAccountId, farmAddress);
+      const config = await fetchFarmConfig(props.postCanonicalJson, props.authorityAccountId, farmAddress);
       const stakeMeta = await resolveAssetDefinitionMetadata(props.toriiUrl, config.stakeAssetId, 'Stake asset');
-      const stakeAmount = scaleDecimalToBaseUnits(farmAmount.value, stakeMeta.scale ?? 0, 'Stake amount');
+      const stakeAmount = canonicalizeQuantity(farmAmount.value, stakeMeta.scale ?? 28, 'Stake amount');
       farmConfig.value = config;
       await ensureAssetMetadata([config.stakeAssetId, config.rewardAssetId]);
       const intent = buildDefiIntent({
@@ -566,26 +568,25 @@ const buildIntent = async () => {
       if (!props.authorityAccountId) {
         throw new Error('Choose an account before preparing a cover draft.');
       }
-      const coverAddress = resolveContractAddressForRole('coverPolicyManager');
+      const coverAddress = resolveContractAliasForRole('coverPolicyManager');
       if (!coverAddress) {
-        throw new Error('No deployed cover policy manager address is configured yet. Sync the registry from a live deployment first.');
+        throw new Error('No canonical cover policy manager alias is configured.');
       }
-      const config = await fetchCoverManagerConfig(props.toriiUrl, props.authorityAccountId, coverAddress);
+      const config = await fetchCoverManagerConfig(
+        props.postCanonicalJson,
+        props.authorityAccountId,
+        coverAddress
+      );
       const settlementMeta = await resolveAssetDefinitionMetadata(
         props.toriiUrl,
         config.settlementAssetId,
         'Cover settlement asset'
       );
-      if (settlementMeta.scale === null) {
-        throw new Error('The live cover settlement asset metadata does not expose a numeric scale yet.');
-      }
-      const settlementScale = settlementMeta.scale;
+      const settlementScale = settlementMeta.scale ?? 28;
       const settlementLabel = settlementMeta.alias || settlementMeta.name || config.settlementAssetId;
-      const payoutAmount = scaleDecimalToBaseUnits(coverPayoutAmount.value, settlementScale, 'Payout amount');
-      const coveredNotional = scaleDecimalToBaseUnits(coverNotional.value, settlementScale, 'Covered notional');
-      const premiumPaid = scaleDecimalToBaseUnits(coverPremiumPaid.value, settlementScale, 'Premium paid', {
-        allowZero: true
-      });
+      const payoutAmount = canonicalizeQuantity(coverPayoutAmount.value, settlementScale, 'Payout amount');
+      const coveredNotional = canonicalizeQuantity(coverNotional.value, settlementScale, 'Covered notional');
+      const premiumPaid = canonicalizeQuantity(coverPremiumPaid.value, settlementScale, 'Premium paid');
       const intent = buildDefiIntent({
         kind: 'cover_register',
         authorityAccountId,
@@ -756,20 +757,23 @@ const prepareDraft = async () => {
     if (!props.authorityAccountId) {
       throw new Error('Open the wallet drawer and choose an account before preparing a DeFi draft.');
     }
+    if (!props.connectReady) {
+      throw new Error('Approve Iroha Connect before preparing an authenticated contract call.');
+    }
     const intent = await buildIntent();
-    if (!intent.contractAddress) {
+    if (!intent.contractAlias) {
       throw new Error(
-        `No deployed contract address is configured for ${intent.contractKey}. Sync the registry from a live deployment before preparing Torii drafts.`
+        `No canonical contract alias is configured for ${intent.contractKey}.`
       );
     }
     const request: ContractCallDraftRequest = {
       authority: props.authorityAccountId,
-      contract_address: intent.contractAddress,
+      contract_alias: intent.contractAlias,
       entrypoint: intent.entrypoint,
       payload: intent.payload,
-      gas_limit: 5000
+      fee_payment: authorityFeePayment(5000)
     };
-    const response = await prepareContractCallDraft(props.toriiUrl, request);
+    const response = await prepareContractCallDraft(props.postCanonicalJson, request);
     draftRequest.value = request;
     draftResponse.value = response;
     draftResponseJson.value = JSON.stringify(response, null, 2);
@@ -790,15 +794,14 @@ const submitViaConnect = async () => {
     }
     const response = await props.submitDraftViaConnect({
       request: draftRequest.value,
-      draft: draftResponse.value,
-      domainTag: 'IROHA_TORII_CONTRACT_CALL'
+      draft: draftResponse.value
     });
     submitResponseJson.value = JSON.stringify(response.response, null, 2);
     if (response.pipelineStatus) {
       submitPipelineJson.value = JSON.stringify(response.pipelineStatus, null, 2);
       submitPipelineNote.value = response.pipelineCompleted
-        ? `Pipeline confirmation reached ${response.pipelineStatus.content.status.kind}.`
-        : `Latest pipeline status is ${response.pipelineStatus.content.status.kind}; waiting for Applied can continue after refresh.`;
+        ? `Pipeline confirmation reached ${response.pipelineStatus.status.kind}.`
+        : `Latest pipeline status is ${response.pipelineStatus.status.kind}; waiting for Applied can continue after refresh.`;
     } else if (response.response.tx_hash_hex) {
       submitPipelineNote.value = 'Detached submit returned a transaction hash, but pipeline status is not visible yet.';
     }
@@ -858,7 +861,7 @@ const selectAutomationJob = (jobId: string) => {
       <div class="metric-grid">
         <article class="metric-card">
           <span class="metric-label">Dataspace</span>
-          <strong class="metric-value mono">{{ contracts?.dataspace || dataspace }}</strong>
+          <strong class="metric-value mono">{{ contracts?.dataspaceAlias || dataspace }}</strong>
         </article>
         <article class="metric-card">
           <span class="metric-label">Instances discovered</span>

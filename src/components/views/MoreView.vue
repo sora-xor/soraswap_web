@@ -16,8 +16,6 @@ const props = defineProps<{
   runtime: RuntimeSnapshot | null;
   runtimeError: string | null;
   accountId: string | null;
-  authorityPublicKeyHex: string;
-  effectiveAuthorityPublicKeyHex: string;
   connectPreview: ConnectPreview | null;
   connectResponse: ConnectSessionResponse | null;
   connectBusy: boolean;
@@ -33,14 +31,13 @@ const props = defineProps<{
   registryExpectedTotal: number;
   registryDiscoveredTotal: number;
   registryVerifiedTotal: number;
-  registryMissingContractAddresses: string[];
+  registryMissingContractAliases: string[];
 }>();
 
 const emit = defineEmits<{
   (e: 'generate-connect'): void;
   (e: 'set-account', value: string): void;
   (e: 'clear-account'): void;
-  (e: 'set-authority-public-key', value: string): void;
   (e: 'set-theme', value: ThemeMode): void;
   (e: 'refresh-runtime'): void;
   (e: 'save-runtime-config', value: Partial<AppRuntimeConfig>): void;
@@ -49,10 +46,10 @@ const emit = defineEmits<{
 }>();
 
 const accountInput = ref(props.accountId || '');
-const authorityPublicKeyInput = ref(props.authorityPublicKeyHex || '');
 const toriiUrlInput = ref(props.runtimeConfig.toriiUrl);
-const dataspaceInput = ref(props.runtimeConfig.dataspace);
-const chainIdInput = ref(props.runtimeConfig.connectChainId);
+const dataspaceAliasInput = ref(props.runtimeConfig.dataspaceAlias);
+const dataspaceIdInput = ref(props.runtimeConfig.dataspaceId);
+const networkIdInput = ref(props.runtimeConfig.connectNetworkId);
 const appNameInput = ref(props.runtimeConfig.connectAppName);
 const appUrlInput = ref(props.runtimeConfig.connectAppUrl);
 const refreshMsInput = ref(String(props.runtimeConfig.refreshMs));
@@ -66,18 +63,12 @@ watch(
 );
 
 watch(
-  () => props.authorityPublicKeyHex,
-  (next) => {
-    authorityPublicKeyInput.value = next || '';
-  }
-);
-
-watch(
   () => props.runtimeConfig,
   (next) => {
     toriiUrlInput.value = next.toriiUrl;
-    dataspaceInput.value = next.dataspace;
-    chainIdInput.value = next.connectChainId;
+    dataspaceAliasInput.value = next.dataspaceAlias;
+    dataspaceIdInput.value = next.dataspaceId;
+    networkIdInput.value = next.connectNetworkId;
     appNameInput.value = next.connectAppName;
     appUrlInput.value = next.connectAppUrl;
     refreshMsInput.value = String(next.refreshMs);
@@ -86,8 +77,6 @@ watch(
 );
 
 const responseJson = computed(() => (props.connectResponse ? JSON.stringify(props.connectResponse, null, 2) : ''));
-const liveFrameJson = computed(() => (props.liveConnect.lastFrame ? JSON.stringify(props.liveConnect.lastFrame, null, 2) : ''));
-const liveEnvelopeJson = computed(() => (props.liveConnect.lastEnvelope ? JSON.stringify(props.liveConnect.lastEnvelope, null, 2) : ''));
 const registrySourceLabel = getRegistrySourceLabel();
 const walletLaunchUri = computed(() => resolveConnectLaunchUri('wallet', props.connectPreview, props.connectResponse));
 const appLaunchUri = computed(() => resolveConnectLaunchUri('app', props.connectPreview, props.connectResponse));
@@ -108,8 +97,9 @@ const saveRuntimeConfig = () => {
   const refreshMs = Number.parseInt(refreshMsInput.value, 10);
   emit('save-runtime-config', {
     toriiUrl: toriiUrlInput.value,
-    dataspace: dataspaceInput.value,
-    connectChainId: chainIdInput.value,
+    dataspaceAlias: dataspaceAliasInput.value,
+    dataspaceId: dataspaceIdInput.value,
+    connectNetworkId: networkIdInput.value,
     connectAppName: appNameInput.value,
     connectAppUrl: appUrlInput.value,
     refreshMs: Number.isFinite(refreshMs) ? refreshMs : props.runtimeConfig.refreshMs
@@ -160,12 +150,16 @@ const openUri = (value: string) => {
             <input v-model="toriiUrlInput" class="input mono" placeholder="https://taira.sora.org" />
           </label>
           <label class="field">
-            <span>Dataspace</span>
-            <input v-model="dataspaceInput" class="input mono" placeholder="universal" />
+            <span>Dataspace alias</span>
+            <input v-model="dataspaceAliasInput" class="input mono" placeholder="universal" />
           </label>
           <label class="field">
-            <span>Connect chain id</span>
-            <input v-model="chainIdInput" class="input mono" placeholder="809574f5-fee7-5e69-bfcf-52451e42d50f" />
+            <span>Dataspace ID</span>
+            <input v-model="dataspaceIdInput" class="input mono" placeholder="0" />
+          </label>
+          <label class="field">
+            <span>Connect NetworkId</span>
+            <input v-model="networkIdInput" class="input mono" placeholder="hash:…#…" />
           </label>
           <label class="field">
             <span>Refresh ms</span>
@@ -190,7 +184,7 @@ const openUri = (value: string) => {
 
       <section class="panel">
         <p class="eyebrow">Watch mode</p>
-        <h3 class="panel-title">Read any account directly and prepare detached authorities</h3>
+        <h3 class="panel-title">Read any account directly</h3>
         <label class="field">
           <span>Account ID</span>
           <input
@@ -207,28 +201,9 @@ const openUri = (value: string) => {
             Clear
           </button>
         </div>
-        <label class="field">
-          <span>Authority public key override</span>
-          <input
-            v-model="authorityPublicKeyInput"
-            class="input mono"
-            placeholder="32-byte Ed25519 public key hex"
-          />
-        </label>
-        <div class="action-row">
-          <button class="button is-ghost" type="button" @click="emit('set-authority-public-key', authorityPublicKeyInput)">
-            Save public key
-          </button>
-          <button class="button is-ghost" type="button" @click="emit('set-authority-public-key', '')">
-            Clear public key
-          </button>
-        </div>
-        <div class="summary-list">
-          <div>
-            <span>Effective public key</span>
-            <strong class="mono">{{ effectiveAuthorityPublicKeyHex || '--' }}</strong>
-          </div>
-        </div>
+        <p class="panel-subtitle">
+          Transaction signing is available only after Connect returns an approval-bound Ed25519 key for the selected account.
+        </p>
       </section>
     </div>
 
@@ -265,16 +240,12 @@ const openUri = (value: string) => {
             <strong class="mono">{{ toriiUrl }}</strong>
           </div>
           <div>
-            <span>Connect enabled</span>
-            <strong>{{ runtime?.connectStatus?.enabled ? 'yes' : 'no' }}</strong>
-          </div>
-          <div>
             <span>Dataspace instances</span>
             <strong>{{ runtime?.contracts?.total ?? 0 }}</strong>
           </div>
           <div>
             <span>API version</span>
-            <strong>{{ runtime?.versions?.default_version || runtime?.versions?.current_version || '--' }}</strong>
+            <strong>{{ runtime?.version?.version || '--' }}</strong>
           </div>
         </div>
       </section>
@@ -286,7 +257,7 @@ const openUri = (value: string) => {
       <div class="summary-list">
         <div>
           <span>SID</span>
-          <strong class="mono">{{ connectPreview.sid }}</strong>
+          <strong class="mono">{{ connectPreview.sidBase64Url }}</strong>
         </div>
         <div>
           <span>WebSocket</span>
@@ -329,7 +300,7 @@ const openUri = (value: string) => {
           >
             Copy app URI
           </button>
-          <button class="button is-ghost" type="button" @click="copy(connectPreview.sid, 'SID')">Copy SID</button>
+          <button class="button is-ghost" type="button" @click="copy(connectPreview.sidBase64Url, 'SID')">Copy SID</button>
         </div>
       </div>
     </section>
@@ -339,20 +310,16 @@ const openUri = (value: string) => {
       <h3 class="panel-title">Open and approval status</h3>
       <div class="summary-list">
         <div>
-          <span>Open sent</span>
-          <strong>{{ liveConnect.openSent ? 'yes' : 'no' }}</strong>
-        </div>
-        <div>
           <span>Approved account</span>
           <strong class="mono">{{ liveConnect.approvedAccountId || '--' }}</strong>
         </div>
         <div>
-          <span>Wallet X25519 key</span>
-          <strong class="mono">{{ liveConnect.walletPublicKeyHex || '--' }}</strong>
+          <span>Approved Ed25519 signing key</span>
+          <strong class="mono">{{ liveConnect.approvedSigningPublicKeyHex || '--' }}</strong>
         </div>
         <div>
-          <span>Approval signature verified</span>
-          <strong>{{ liveConnect.approvalVerified === null ? 'pending' : liveConnect.approvalVerified ? 'yes' : 'no' }}</strong>
+          <span>Ephemeral wallet X25519 key</span>
+          <strong class="mono">{{ liveConnect.walletPublicKeyHex || '--' }}</strong>
         </div>
         <div>
           <span>Pending sign request</span>
@@ -366,16 +333,6 @@ const openUri = (value: string) => {
       <div class="code-block mono">{{ responseJson }}</div>
     </section>
 
-    <section class="panel" v-if="liveFrameJson">
-      <p class="eyebrow">Last connect frame</p>
-      <div class="code-block mono">{{ liveFrameJson }}</div>
-    </section>
-
-    <section class="panel" v-if="liveEnvelopeJson">
-      <p class="eyebrow">Last decrypted envelope</p>
-      <div class="code-block mono">{{ liveEnvelopeJson }}</div>
-    </section>
-
     <section class="panel">
       <p class="eyebrow">Registry</p>
       <h3 class="panel-title">SoraSwap deployment manifest coverage</h3>
@@ -385,7 +342,7 @@ const openUri = (value: string) => {
           <strong>{{ registrySourceLabel }}</strong>
         </div>
         <div>
-          <span>Deploy-address-backed contracts</span>
+          <span>Configured contract aliases</span>
           <strong>{{ registryExpectedTotal }}</strong>
         </div>
         <div>
@@ -393,12 +350,12 @@ const openUri = (value: string) => {
           <strong>{{ registryDiscoveredTotal }}</strong>
         </div>
         <div>
-          <span>Code-hash verified</span>
+          <span>Resolved on chain</span>
           <strong>{{ registryVerifiedTotal }}</strong>
         </div>
       </div>
-      <div v-if="registryMissingContractAddresses.length" class="code-block mono">
-        {{ registryMissingContractAddresses.join('\n') }}
+      <div v-if="registryMissingContractAliases.length" class="code-block mono">
+        {{ registryMissingContractAliases.join('\n') }}
       </div>
     </section>
   </div>

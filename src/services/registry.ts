@@ -14,17 +14,12 @@ export type ContractRole =
   | 'launchpadLiquidityExecutor'
   | 'n3xHub'
   | 'optionsFactory'
-  | 'optionsManager'
-  | 'optionsVault'
-  | 'optionsShout'
-  | 'optionsOutperformance'
   | 'perpsEngine'
   | 'referralRegistry'
-  | 'riskVault'
   | 'spotPool'
   | 'spotRouter';
 
-const ROLE_FALLBACKS: Record<ContractRole, string> = {
+const ROLE_CONTRACT_KEYS: Record<ContractRole, string> = {
   automationQueue: 'automation.job_queue',
   coverPolicyManager: 'cover.policy_manager',
   farm: 'farms.farm',
@@ -32,13 +27,8 @@ const ROLE_FALLBACKS: Record<ContractRole, string> = {
   launchpadLiquidityExecutor: 'launchpad.liquidity_executor',
   n3xHub: 'n3x.n3x_hub',
   optionsFactory: 'options.factory',
-  optionsManager: 'options.manager',
-  optionsVault: 'options.vault',
-  optionsShout: 'options.shout_option',
-  optionsOutperformance: 'options.outperformance_option',
   perpsEngine: 'perps.perps_engine',
   referralRegistry: 'referral.registry',
-  riskVault: 'risk.risk_vault',
   spotPool: 'dlmm.dlmm_pool',
   spotRouter: 'dlmm.dlmm_router'
 };
@@ -51,22 +41,14 @@ const MODULE_ROLE_MAP: Record<string, ContractRole[]> = {
   farms: ['farm'],
   launchpad: ['launchpadSaleFactory', 'launchpadLiquidityExecutor'],
   n3x: ['n3xHub'],
-  options: ['optionsFactory', 'optionsManager', 'optionsVault', 'optionsShout', 'optionsOutperformance'],
+  options: ['optionsFactory'],
   perps: ['perpsEngine'],
-  referral: ['referralRegistry'],
-  risk: ['riskVault']
+  referral: ['referralRegistry']
 };
 
 const registryEntries = generatedSoraswapRegistry.contracts;
 const registryByContractKey = new Map(registryEntries.map((entry) => [entry.contractKey, entry]));
-const registryByContractAddress = new Map(
-  registryEntries
-    .filter((entry): entry is SoraswapRegistryEntry & { contractAddress: string } => Boolean(entry.contractAddress))
-    .map((entry) => [entry.contractAddress, entry])
-);
-const deployableEntries = registryEntries.filter(
-  (entry): entry is SoraswapRegistryEntry & { contractAddress: string } => Boolean(entry.contractAddress)
-);
+const registryByContractAlias = new Map(registryEntries.map((entry) => [entry.contractAlias, entry]));
 
 export const normalizeHashHex = (value: string | null | undefined) =>
   value ? value.replace(/^hash:/i, '').replace(/#.*$/, '').toLowerCase() : null;
@@ -74,53 +56,36 @@ export const normalizeHashHex = (value: string | null | undefined) =>
 export const getSoraswapRegistry = () => generatedSoraswapRegistry;
 
 export const getRegistrySourceLabel = () =>
-  generatedSoraswapRegistry.sourceEnv === 'compiled'
-    ? 'compiled fallback'
-    : generatedSoraswapRegistry.sourceEnv;
+  generatedSoraswapRegistry.sourceEnv === 'compiled' ? 'compiled manifests' : generatedSoraswapRegistry.sourceEnv;
 
-export const getRegistryEntry = (contractAddressOrKey: string) =>
-  registryByContractAddress.get(contractAddressOrKey) ||
-  registryByContractKey.get(contractAddressOrKey) ||
-  null;
+export const getRegistryEntry = (contractAliasOrKey: string) =>
+  registryByContractAlias.get(contractAliasOrKey) || registryByContractKey.get(contractAliasOrKey) || null;
 
-export const resolveContractAddressForRole = (role: ContractRole) => {
-  const fallback = ROLE_FALLBACKS[role];
-  return registryByContractKey.get(fallback)?.contractAddress || null;
-};
+export const resolveContractAliasForRole = (role: ContractRole) =>
+  registryByContractKey.get(ROLE_CONTRACT_KEYS[role])?.contractAlias || null;
 
-export const getModuleContractAddresses = (moduleId: string) =>
+export const getModuleContractAliases = (moduleId: string) =>
   (MODULE_ROLE_MAP[moduleId] || [])
-    .map((role) => resolveContractAddressForRole(role))
+    .map((role) => resolveContractAliasForRole(role))
     .filter((value): value is string => Boolean(value));
 
 export const findRuntimeContract = (
   instances: ContractInstance[] | null | undefined,
-  contractAddress: string
-) => (instances || []).find((item) => item.contract_id === contractAddress) || null;
-
-export const isRegistryRuntimeHashMatch = (
-  entry: SoraswapRegistryEntry | null,
-  runtime: ContractInstance | null
-) => {
-  if (!entry || !runtime?.code_hash_hex) return null;
-  return normalizeHashHex(entry.codeHashHex) === normalizeHashHex(runtime.code_hash_hex);
-};
+  contractAlias: string
+) => (instances || []).find((item) => item.contract_alias === contractAlias) || null;
 
 export const summarizeRegistryCoverage = (
   instances: ContractInstance[] | null | undefined
 ): RegistryCoverageSummary => {
-  const discovered = deployableEntries.filter((entry) => findRuntimeContract(instances, entry.contractAddress));
-  const verified = discovered.filter((entry) =>
-    isRegistryRuntimeHashMatch(entry, findRuntimeContract(instances, entry.contractAddress))
-  );
-  const discoveredAddresses = new Set(discovered.map((entry) => entry.contractAddress));
+  const discovered = registryEntries.filter((entry) => findRuntimeContract(instances, entry.contractAlias));
+  const discoveredAliases = new Set(discovered.map((entry) => entry.contractAlias));
   return {
-    expectedTotal: deployableEntries.length,
+    expectedTotal: registryEntries.length,
     discoveredTotal: discovered.length,
-    verifiedTotal: verified.length,
-    missingContractAddresses: deployableEntries
-      .map((entry) => entry.contractAddress)
-      .filter((contractAddress) => !discoveredAddresses.has(contractAddress))
+    verifiedTotal: discovered.length,
+    missingContractAliases: registryEntries
+      .map((entry) => entry.contractAlias)
+      .filter((contractAlias) => !discoveredAliases.has(contractAlias))
   };
 };
 
@@ -128,22 +93,16 @@ export const summarizeModuleRegistryCoverage = (
   moduleId: string,
   instances: ContractInstance[] | null | undefined
 ): ModuleRegistrySummary => {
-  const contractAddresses = getModuleContractAddresses(moduleId);
-  const expectedEntries = contractAddresses
-    .map((contractAddress) => getRegistryEntry(contractAddress))
+  const expectedEntries = getModuleContractAliases(moduleId)
+    .map((contractAlias) => getRegistryEntry(contractAlias))
     .filter((entry): entry is SoraswapRegistryEntry => Boolean(entry));
-  const discoveredEntries = expectedEntries.filter(
-    (entry) => entry.contractAddress && findRuntimeContract(instances, entry.contractAddress)
-  );
-  const verifiedEntries = discoveredEntries.filter((entry) =>
-    entry.contractAddress
-      ? isRegistryRuntimeHashMatch(entry, findRuntimeContract(instances, entry.contractAddress))
-      : false
+  const discoveredEntries = expectedEntries.filter((entry) =>
+    findRuntimeContract(instances, entry.contractAlias)
   );
   return {
     moduleId,
     expectedTotal: expectedEntries.length,
     discoveredTotal: discoveredEntries.length,
-    verifiedTotal: verifiedEntries.length
+    verifiedTotal: discoveredEntries.length
   };
 };

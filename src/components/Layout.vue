@@ -39,11 +39,8 @@ const mobileTabs = computed(() =>
 );
 const activeItem = computed(() => navItems.find((item) => item.id === props.activeView) || navItems[0]);
 const connectLabel = computed(() => (props.accountId ? shorten(props.accountId, 10, 8) : 'Connect'));
-const apiVersionLabel = computed(
-  () => props.runtime?.versions?.default_version || props.runtime?.versions?.current_version || 'n/a'
-);
+const apiVersionLabel = computed(() => props.runtime?.version?.version || 'n/a');
 const contractsCount = computed(() => props.runtime?.contracts?.total ?? 0);
-const connectEnabled = computed(() => Boolean(props.runtime?.connectStatus?.enabled));
 const registrySourceLabel = getRegistrySourceLabel();
 const endpointHost = computed(() => {
   try {
@@ -127,12 +124,6 @@ const goToView = (view: ViewType) => emit('change-view', view);
             <strong>{{ contractsCount }}</strong>
           </div>
           <div class="status-chip">
-            <span>Connect</span>
-            <strong :class="connectEnabled ? 'text-success' : 'text-danger'">
-              {{ connectEnabled ? 'Live' : 'Offline' }}
-            </strong>
-          </div>
-          <div class="status-chip">
             <span>API</span>
             <strong class="mono">{{ apiVersionLabel }}</strong>
           </div>
@@ -190,12 +181,6 @@ const goToView = (view: ViewType) => emit('change-view', view);
           <div class="status-chip">
             <span>Contracts</span>
             <strong>{{ contractsCount }}</strong>
-          </div>
-          <div class="status-chip">
-            <span>Connect</span>
-            <strong :class="connectEnabled ? 'text-success' : 'text-danger'">
-              {{ connectEnabled ? 'Live' : 'Offline' }}
-            </strong>
           </div>
           <div class="status-chip">
             <span>API</span>

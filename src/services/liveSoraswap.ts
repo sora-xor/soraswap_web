@@ -1,4 +1,5 @@
 import { fetchContractState } from '@/services/contracts';
+import { resolveContractAliasForRole, type ContractRole } from '@/services/registry';
 import type {
   ContractStateEntry,
   LiveAutomationJob,
@@ -17,6 +18,40 @@ interface LogicalStateEntry {
 }
 
 const DEFAULT_PREFIX_LIMIT = 1000;
+const LAUNCHPAD_PREFIXES = new Set([
+  'Treasury',
+  'PaymentAsset',
+  'UnitPrice',
+  'SoftCap',
+  'HardCap',
+  'Raised',
+  'Sold',
+  'SeedInventory',
+  'SeedPaymentUsed',
+  'SeedSaleUsed',
+  'ClaimInventory',
+  'ClaimedSupply',
+  'RefundedPayment',
+  'Closed',
+  'Successful',
+  'Seeded',
+  'ClaimStartSlot',
+  'ClaimEndSlot'
+]);
+const FARM_PREFIXES = new Set(['PositionOwner', 'StakeOf', 'Accrued', 'PositionClaimed']);
+const AUTOMATION_PREFIXES = new Set(['RetryCount']);
+
+const contractRoleForPrefix = (prefix: string): ContractRole => {
+  if (prefix.startsWith('Sale') || prefix.startsWith('Allocation') || LAUNCHPAD_PREFIXES.has(prefix)) {
+    return 'launchpadSaleFactory';
+  }
+  if (prefix.startsWith('OptFactory')) return 'optionsFactory';
+  if (prefix.startsWith('Perps')) return 'perpsEngine';
+  if (prefix.startsWith('Cover')) return 'coverPolicyManager';
+  if (prefix.startsWith('Job') || AUTOMATION_PREFIXES.has(prefix)) return 'automationQueue';
+  if (FARM_PREFIXES.has(prefix)) return 'farm';
+  throw new Error(`No contract role is defined for state prefix ${prefix}.`);
+};
 
 const logicalKeySuffix = (path: string, prefix: string) => {
   const expectedPrefix = `${prefix}/`;
@@ -26,20 +61,14 @@ const logicalKeySuffix = (path: string, prefix: string) => {
   return null;
 };
 
+const CANONICAL_NUMERIC_STATE = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?$/u;
+
 const normalizeNumberLike = (value: unknown, fallback = '0') => {
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return String(value);
+  if (value === null || value === undefined) return fallback;
+  if (typeof value !== 'string' || !CANONICAL_NUMERIC_STATE.test(value)) {
+    throw new Error('Contract state numeric values must use the current canonical string encoding.');
   }
-  if (typeof value === 'bigint') {
-    return value.toString();
-  }
-  if (typeof value === 'string' && value.trim() !== '') {
-    return value.trim();
-  }
-  if (typeof value === 'boolean') {
-    return value ? '1' : '0';
-  }
-  return fallback;
+  return value;
 };
 
 const normalizeStringLike = (value: unknown) =>
@@ -51,11 +80,14 @@ const sortByKey = <T extends { id: string }>(items: T[]) =>
   [...items].sort((left, right) => left.id.localeCompare(right.id));
 
 const fetchLogicalMapEntries = async (baseUrl: string, prefix: string): Promise<LogicalStateEntry[]> => {
+  const contractAlias = resolveContractAliasForRole(contractRoleForPrefix(prefix));
+  if (!contractAlias) throw new Error(`No canonical contract alias is configured for state prefix ${prefix}.`);
   let offset = 0;
   const entries: LogicalStateEntry[] = [];
 
   while (true) {
     const response = await fetchContractState(baseUrl, {
+      contract_alias: contractAlias,
       prefix,
       offset,
       limit: DEFAULT_PREFIX_LIMIT,
@@ -83,6 +115,20 @@ const fetchLogicalMapEntries = async (baseUrl: string, prefix: string): Promise<
 
 const fetchLogicalMap = async (baseUrl: string, prefix: string) =>
   new Map((await fetchLogicalMapEntries(baseUrl, prefix)).map((entry) => [entry.key, entry.value]));
+
+const fetchLogicalSingleton = async (baseUrl: string, prefix: string) => {
+  const contractAlias = resolveContractAliasForRole(contractRoleForPrefix(prefix));
+  if (!contractAlias) throw new Error(`No canonical contract alias is configured for state ${prefix}.`);
+  const response = await fetchContractState(baseUrl, {
+    contract_alias: contractAlias,
+    prefix,
+    offset: 0,
+    limit: 1,
+    include_value: false,
+    decode: 'json'
+  });
+  return response.entries.find((entry) => entry.path === prefix)?.value_json ?? null;
+};
 
 export const loadLaunchpadSales = async (baseUrl: string): Promise<LiveLaunchpadSale[]> => {
   const [
@@ -190,10 +236,9 @@ export const loadLaunchpadAllocations = async (
 
 export const loadOptionSeries = async (baseUrl: string): Promise<LiveOptionSeries[]> => {
   const [
-    underlyingAsset,
-    quoteAsset,
-    managerStatus,
+    settlementAsset,
     factoryKind,
+    factoryStatus,
     maxNotional,
     premiumBps,
     strikeBps,
@@ -203,10 +248,9 @@ export const loadOptionSeries = async (baseUrl: string): Promise<LiveOptionSerie
     utilisationBps,
     settlementReady
   ] = await Promise.all([
-    fetchLogicalMap(baseUrl, 'OptMgrSeriesUnderlyingAsset'),
-    fetchLogicalMap(baseUrl, 'OptMgrSeriesQuoteAsset'),
-    fetchLogicalMap(baseUrl, 'OptMgrSeriesStatus'),
+    fetchLogicalSingleton(baseUrl, 'OptFactorySettlementAsset'),
     fetchLogicalMap(baseUrl, 'OptFactorySeriesKind'),
+    fetchLogicalMap(baseUrl, 'OptFactorySeriesStatus'),
     fetchLogicalMap(baseUrl, 'OptFactorySeriesMaxNotional'),
     fetchLogicalMap(baseUrl, 'OptFactorySeriesPremiumBps'),
     fetchLogicalMap(baseUrl, 'OptFactorySeriesStrikeBps'),
@@ -217,15 +261,15 @@ export const loadOptionSeries = async (baseUrl: string): Promise<LiveOptionSerie
     fetchLogicalMap(baseUrl, 'OptFactorySeriesSettlementReady')
   ]);
 
-  const seriesIds = new Set([...underlyingAsset.keys(), ...factoryKind.keys()]);
+  const seriesIds = new Set(factoryKind.keys());
   const series = Array.from(seriesIds).map((id) => {
-    const status = normalizeNumberLike(managerStatus.get(id), normalizeFlag(factoryKind.get(id)) ? '1' : '0');
+    const status = normalizeNumberLike(factoryStatus.get(id));
     const active = status === '1';
     const notional = normalizeNumberLike(openNotional.get(id));
     return {
     id,
-    underlyingAssetId: normalizeStringLike(underlyingAsset.get(id)) || '',
-      settlementAssetId: normalizeStringLike(quoteAsset.get(id)) || '',
+      underlyingAssetId: '',
+      settlementAssetId: normalizeStringLike(settlementAsset) || '',
       treasuryAccountId: null,
       kind: normalizeNumberLike(factoryKind.get(id)),
       maxNotional: normalizeNumberLike(maxNotional.get(id)),

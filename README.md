@@ -4,35 +4,33 @@ SoraSwap Web is the Vue 3 frontend for the SoraSwap DEX on Sora Nexus. It keeps 
 
 ## Current scope
 
-- Direct runtime reads from Torii: API versions, node capabilities, Connect status, contract instance discovery, account assets, and account transactions
+- Direct runtime reads from Torii: the current API version, contract-alias state discovery, account assets, account transactions, bridge finality, and transfer-only SCCP proofs
 - Browser-safe Iroha Connect session bootstrap for wallet pairing
-- Connect preview/session bootstrap now comes from the sibling `@iroha/iroha-js/connect-browser` helper, while the encrypted live channel remains app-local
-- Runtime-configurable Torii endpoint, chain id, dataspace, and poll interval with TAIRA/local presets persisted in browser storage
+- Connect preview, registration, encrypted session handling, approval, and transaction signing come from the sibling `@iroha/iroha-js/connect-browser` entry point
+- Runtime-configurable Torii endpoint, exact `NetworkId`, dataspace alias/id pair, and poll interval with TAIRA/local presets persisted in browser storage
 - Generated SoraSwap manifest registry synced from `../soraswap` so the frontend can compare runtime discovery against expected contract metadata
 - Sora-specific red/black/white UI, hash-routing support, and IPFS-friendly asset resolution
 - Capability-gated execution surfaces for Spot, Perps, Options, Launchpad, DeFi, and Crosschain
 
 ## Important status
 
-The browser write path now covers Torii draft scaffolds, encrypted live Connect signing, detached contract-call submit, and pipeline-status polling.
+The browser execution path uses SDK-managed Connect `signRaw` authorization for exact-network canonical Torii requests, including contract views, call preparation/submission, and SCCP proof preparation/submission. Prepared transaction payloads are signed separately with Connect `signTransaction`, then monitored through the current pipeline-status API. The app verifies that every returned signing prehash is the canonical marked Iroha hash of the corresponding payload before asking the wallet to sign.
 
 The frontend prefers deployment-backed contract addresses from `../soraswap/deployments/<env>/*.deploy.json`. When the current sibling deployment root has no live deploy records, registry sync falls back to compiled manifests and disables live write targeting until fresh deploy evidence exists.
-
-The remaining blocker is canonical browser-side transaction assembly. The app now prefers `SIGN_REQUEST_TX` using Torii's scaffold transaction (`transaction_scaffold_b64`, with legacy `signed_transaction_b64` fallback) and falls back to `SIGN_REQUEST_RAW` for older draft responses, but it still does not construct full transactions in-browser.
 
 ## Environment
 
 Copy `.env.example` to `.env.local` if you need build-time defaults.
 
-The More tab can override the runtime endpoint, dataspace, Connect chain id, app URL, and refresh interval without rebuilding the IPFS bundle.
+The More tab can override the runtime endpoint, dataspace, Connect `NetworkId`, app URL, and refresh interval without rebuilding the IPFS bundle.
 
 Default values:
 
 - `VITE_TORII_URL=https://taira.sora.org`
-- `VITE_SORASWAP_DATASPACE=universal`
-- `VITE_CONNECT_CHAIN_ID=809574f5-fee7-5e69-bfcf-52451e42d50f`
+- `VITE_SORASWAP_DATASPACE_ALIAS=universal`
+- `VITE_SORASWAP_DATASPACE_ID=0`
+- `VITE_CONNECT_NETWORK_ID=hash:82531CE8EAE8BFF6BEECA4698BFD13A3BC8BEC5F0EE0D23D428C97FC17AB0F3B#3E94`
 - `VITE_CONNECT_APP_NAME=SoraSwap`
-- `VITE_TORII_API_VERSION=1.1`
 
 ## Commands
 
@@ -66,12 +64,12 @@ The repo now has the same publish workflow shape as `../tonswap_web`.
 ## Repo relationships
 
 - `../soraswap`: Kotodama contracts, deployment scripts, parity register
-- `../iroha`: Torii, Connect, and SDK/runtime patches
+- `../../iroha`: Torii, Connect, and SDK/runtime source
 - `../tonswap_web`: UX shell and route-structure reference
 
 ## Registry sync
 
-`npm run sync:registry` scans the sibling `../soraswap` repo for deployment manifests.
+`npm run sync:registry` scans the sibling `../soraswap` repo for deployment manifests. The generated registry binds the textual `universal` alias separately from its canonical numeric dataspace ID `0`; current deployment records must provide both exact fields.
 
 Default resolution order:
 
@@ -91,7 +89,7 @@ The generated output is committed at `src/generated/soraswapRegistry.ts` so the 
 `npm run verify:siblings` runs the full local integration chain for the neighboring repos:
 
 - refresh the sibling `@iroha/iroha-js` browser helper dist and local file dependency
-- build the sibling `../iroha` CLI
+- build the ancestor-adjacent `../../iroha` CLI
 - compile the sibling `../soraswap` contracts
 - refresh the generated frontend registry
 - report current TAIRA readiness and deployment blockers
@@ -102,7 +100,7 @@ The generated output is committed at `src/generated/soraswapRegistry.ts` so the 
 - start `../soraswap` local Nexus
 - deploy all local SoraSwap contracts
 - execute the local `n3x.n3x_hub.quote_mint` smoke call
-- verify both detached-sign submit and scaffold re-sign submit directly against local Torii
+- verify the current prepare, payload-hash validation, local detached signature, and submit flow directly against local Torii
 - refresh the frontend registry and report local readiness
 
-`npm run doctor:local` reads the generated sibling localnet config, checks Torii health, and compares live `universal` instances against `../soraswap/deployments/local`.
+`npm run doctor:local` reads the generated sibling localnet config, checks Torii health, and resolves every deployment-backed contract alias through `/v1/contracts/state`, including exact address matching against `../soraswap/deployments/local`.

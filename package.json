@@ -25,10 +25,7 @@
     "test:unit": "vitest run"
   },
   "dependencies": {
-    "@iroha/iroha-js": "file:../iroha/javascript/iroha_js",
-    "@noble/ciphers": "^2.1.1",
-    "@noble/curves": "^1.9.7",
-    "@noble/hashes": "^1.8.0",
+    "@iroha/iroha-js": "file:../../iroha/javascript/iroha_js",
     "lucide-vue-next": "^0.552.0",
     "qrcode": "^1.5.4",
     "vue": "^3.5.13"

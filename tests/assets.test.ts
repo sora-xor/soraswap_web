@@ -8,6 +8,33 @@ import {
 } from '@/services/assets';
 
 const originalFetch = globalThis.fetch;
+const assetDefinitionFixture = (overrides: Record<string, unknown> = {}) => ({
+  alias: 'xor#universal',
+  alias_binding: {
+    alias: 'xor#universal',
+    status: 'permanent',
+    bound_at_ms: 1
+  },
+  balance_scope_policy: 'Global',
+  confidential_policy: {
+    mode: 'TransparentOnly',
+    pedersen_params_id: null,
+    pending_transition: null,
+    poseidon_params_id: null,
+    vk_set_hash: null
+  },
+  description: null,
+  id: '6TEAJqbb8oEPmLncoNiMRbLEK6tw',
+  logo: null,
+  metadata: {},
+  mintable: 'Infinitely',
+  name: 'XOR',
+  owned_by: 'i105owner',
+  owning_domain: null,
+  spec: { scale: 9 },
+  total_quantity: '1000.25',
+  ...overrides
+});
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
@@ -32,7 +59,12 @@ describe('asset id resolution helpers', () => {
       new Response(
         JSON.stringify({
           alias: 'xor#universal',
-          asset_definition_id: '6qLb5RYJbzychndCXgFa9aZzjWyx',
+          alias_binding: {
+            alias: 'xor#universal',
+            status: 'permanent',
+            bound_at_ms: 1
+          },
+          asset_definition_id: '6TEAJqbb8oEPmLncoNiMRbLEK6tw',
           asset_name: 'xor',
           source: 'world_state'
         }),
@@ -48,10 +80,10 @@ describe('asset id resolution helpers', () => {
     globalThis.fetch = fetchMock;
 
     await expect(resolveTokenAssetDefinitionId('https://taira.sora.org', 'XOR')).resolves.toBe(
-      '6qLb5RYJbzychndCXgFa9aZzjWyx'
+      '6TEAJqbb8oEPmLncoNiMRbLEK6tw'
     );
     await expect(resolveTokenAssetDefinitionId('https://taira.sora.org', 'XOR')).resolves.toBe(
-      '6qLb5RYJbzychndCXgFa9aZzjWyx'
+      '6TEAJqbb8oEPmLncoNiMRbLEK6tw'
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -72,12 +104,7 @@ describe('asset id resolution helpers', () => {
   test('resolves token metadata through asset definitions and caches the result', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(
-        JSON.stringify({
-          id: 'xor-id',
-          alias: 'xor#universal',
-          name: 'XOR',
-          spec: { scale: 2 }
-        }),
+        JSON.stringify(assetDefinitionFixture()),
         {
           status: 200,
           headers: {
@@ -91,18 +118,54 @@ describe('asset id resolution helpers', () => {
 
     await expect(resolveTokenAssetMetadata('https://taira.sora.org', 'XOR')).resolves.toEqual({
       token: 'XOR',
-      id: 'xor-id',
+      id: '6TEAJqbb8oEPmLncoNiMRbLEK6tw',
       alias: 'xor#universal',
-      scale: 2,
+      scale: 9,
       name: 'XOR'
     });
     await expect(resolveTokenAssetMetadata('https://taira.sora.org', 'XOR')).resolves.toEqual({
       token: 'XOR',
-      id: 'xor-id',
+      id: '6TEAJqbb8oEPmLncoNiMRbLEK6tw',
       alias: 'xor#universal',
-      scale: 2,
+      scale: 9,
       name: 'XOR'
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test('rejects predecessor asset-definition response fields', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify(assetDefinitionFixture({ precision: 2 })),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    await expect(resolveTokenAssetMetadata('https://taira.sora.org', 'XOR')).rejects.toThrow(
+      'does not match the exact current DTO'
+    );
+  });
+
+  test('rejects inactive aliases and a mismatched Taira XOR triple', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify(assetDefinitionFixture({
+        alias_binding: {
+          alias: 'xor#universal',
+          status: 'leased_grace',
+          bound_at_ms: 1,
+          lease_expiry_ms: 2,
+          grace_until_ms: 3
+        }
+      })), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(assetDefinitionFixture({
+        spec: { scale: 8 }
+      })), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+
+    await expect(resolveTokenAssetMetadata('https://taira.sora.org', 'XOR')).rejects.toThrow(
+      'status is not current'
+    );
+    await expect(resolveTokenAssetMetadata('https://taira.sora.org', 'XOR')).rejects.toThrow(
+      'exact permanent asset definition with scale 9'
+    );
   });
 });

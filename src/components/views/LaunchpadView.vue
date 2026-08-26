@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import ExecutionInspector from '@/components/ExecutionInspector.vue';
-import { formatBaseUnits, scaleDecimalToBaseUnits } from '@/services/amounts';
+import { canonicalizeQuantity } from '@/services/amounts';
 import {
   resolveAssetDefinitionMetadata,
   type AssetDefinitionMetadata
 } from '@/services/assets';
-import { prepareContractCallDraft } from '@/services/contracts';
+import { authorityFeePayment, prepareContractCallDraft } from '@/services/contracts';
 import { formatNumber } from '@/services/format';
 import {
   buildLaunchpadClaimIntent,
@@ -20,14 +20,15 @@ import {
   loadLaunchpadAllocations,
   loadLaunchpadSales
 } from '@/services/liveSoraswap';
-import { resolveContractAddressForRole } from '@/services/registry';
+import { resolveContractAliasForRole } from '@/services/registry';
 import { toriiClient } from '@/services/torii';
 import type {
   ContractCallDraftRequest,
   ContractCallResponse,
   ContractCallSubmitResult,
   LiveLaunchpadAllocation,
-  LiveLaunchpadSale
+  LiveLaunchpadSale,
+  ToriiCanonicalJsonPost
 } from '@/types';
 
 type LaunchpadAction = 'contribute' | 'claim' | 'refund' | 'close' | 'seed';
@@ -42,10 +43,10 @@ const props = defineProps<{
   dataspace: string;
   authorityAccountId: string | null;
   connectReady: boolean;
+  postCanonicalJson: ToriiCanonicalJsonPost;
   submitDraftViaConnect: (input: {
     request: ContractCallDraftRequest;
     draft: ContractCallResponse;
-    domainTag: string;
   }) => Promise<ContractCallSubmitResult>;
 }>();
 
@@ -59,7 +60,7 @@ const createSaleAssetId = ref('sindex#soraswap.launchpad');
 const createPaymentAssetId = ref('xor#universal');
 const createTreasuryAccountId = ref('');
 const createUnitPrice = ref('1');
-const createSoftCap = ref('0');
+const createSoftCap = ref('1000');
 const createHardCap = ref('120000');
 const createClaimStartSlot = ref('0');
 const createClaimEndSlot = ref('0');
@@ -68,7 +69,7 @@ const seedClaimInventoryAmount = ref('0');
 const detailAction = ref<LaunchpadAction>('contribute');
 
 const launchpadContractKey = 'launchpad.sale_factory';
-const launchpadContractAddress = computed(() => resolveContractAddressForRole('launchpadSaleFactory'));
+const launchpadContractAlias = computed(() => resolveContractAliasForRole('launchpadSaleFactory'));
 
 const salesBusy = ref(false);
 const salesError = ref<string | null>(null);
@@ -194,11 +195,7 @@ const assetLabel = (assetId: string) => {
 };
 
 const formatAssetQuantity = (amount: string, assetId: string, digits = 4) => {
-  const metadata = assetMetadata.value[assetId];
-  if (metadata?.scale === null || metadata?.scale === undefined) {
-    return `${amount} ${assetLabel(assetId)}`;
-  }
-  return `${formatNumber(formatBaseUnits(amount, metadata.scale), digits)} ${assetLabel(assetId)}`;
+  return `${formatNumber(amount, digits)} ${assetLabel(assetId)}`;
 };
 
 const loadSales = async () => {
@@ -389,10 +386,10 @@ const buildCreateIntent = async () => {
     resolveAssetDefinitionMetadata(props.toriiUrl, createSaleAssetId.value, 'Sale asset'),
     resolveAssetDefinitionMetadata(props.toriiUrl, createPaymentAssetId.value, 'Payment asset')
   ]);
-  const paymentScale = paymentAssetMeta.scale ?? 0;
-  const unitPrice = scaleDecimalToBaseUnits(createUnitPrice.value, paymentScale, 'Unit price');
-  const softCap = scaleDecimalToBaseUnits(createSoftCap.value, paymentScale, 'Soft cap', { allowZero: true });
-  const hardCap = scaleDecimalToBaseUnits(createHardCap.value, paymentScale, 'Hard cap');
+  const paymentScale = paymentAssetMeta.scale ?? 28;
+  const unitPrice = canonicalizeQuantity(createUnitPrice.value, 28, 'Unit price');
+  const softCap = canonicalizeQuantity(createSoftCap.value, paymentScale, 'Soft cap');
+  const hardCap = canonicalizeQuantity(createHardCap.value, paymentScale, 'Hard cap');
   const intent = buildLaunchpadCreateIntent({
     saleId: createSaleId.value,
     dataspace: props.dataspace,
@@ -430,17 +427,20 @@ const buildDetailIntent = async () => {
         throw new Error('Choose an account before preparing a contribution.');
       }
       const paymentMeta = await resolveAssetDefinitionMetadata(props.toriiUrl, sale.paymentAssetId, 'Payment asset');
-      const paymentScale = paymentMeta.scale ?? 0;
-      const paymentAmount = scaleDecimalToBaseUnits(contributeAmount.value, paymentScale, 'Payment amount');
+      const paymentScale = paymentMeta.scale ?? 28;
+      const paymentAmount = canonicalizeQuantity(contributeAmount.value, paymentScale, 'Payment amount');
+      const allocationId = `web_allocation_${globalThis.crypto?.randomUUID?.().replaceAll('-', '') || Date.now().toString(36)}`;
       const intent = buildLaunchpadContributeIntent({
         authorityAccountId: props.authorityAccountId,
         dataspace: props.dataspace,
         saleId: sale.id,
+        allocationId,
         paymentAmount,
         gate: props.writeGateReason
       });
       reviewItems.value = [
         { label: 'Sale', value: sale.id },
+        { label: 'Allocation', value: allocationId },
         { label: 'Status', value: saleStage(sale) },
         { label: 'Payment amount', value: `${contributeAmount.value} -> ${paymentAmount}` }
       ];
@@ -505,9 +505,9 @@ const buildDetailIntent = async () => {
     }
     case 'seed': {
       const saleAssetMeta = await resolveAssetDefinitionMetadata(props.toriiUrl, sale.saleAssetId, 'Sale asset');
-      const claimInventoryAmount = scaleDecimalToBaseUnits(
+      const claimInventoryAmount = canonicalizeQuantity(
         seedClaimInventoryAmount.value,
-        saleAssetMeta.scale ?? 0,
+        saleAssetMeta.scale ?? 28,
         'Claim inventory amount',
         { allowZero: true }
       );
@@ -560,20 +560,23 @@ const prepareDraft = async () => {
     if (!props.authorityAccountId) {
       throw new Error('Open the wallet drawer and choose an account before preparing a launchpad draft.');
     }
-    if (!launchpadContractAddress.value) {
+    if (!props.connectReady) {
+      throw new Error('Approve Iroha Connect before preparing an authenticated contract call.');
+    }
+    if (!launchpadContractAlias.value) {
       throw new Error(
-        `No deployed contract address is configured for ${launchpadContractKey}. Sync the registry from a live deployment before preparing Torii drafts.`
+        `No canonical contract alias is configured for ${launchpadContractKey}.`
       );
     }
     const intent = await buildIntent();
     const request: ContractCallDraftRequest = {
       authority: props.authorityAccountId,
-      contract_address: launchpadContractAddress.value,
+      contract_alias: launchpadContractAlias.value,
       entrypoint: intent.entrypoint,
       payload: intent.payload,
-      gas_limit: 5000
+      fee_payment: authorityFeePayment(5000)
     };
-    const response = await prepareContractCallDraft(props.toriiUrl, request);
+    const response = await prepareContractCallDraft(props.postCanonicalJson, request);
     draftRequest.value = request;
     draftResponse.value = response;
     draftResponseJson.value = JSON.stringify(response, null, 2);
@@ -594,15 +597,14 @@ const submitViaConnect = async () => {
     }
     const response = await props.submitDraftViaConnect({
       request: draftRequest.value,
-      draft: draftResponse.value,
-      domainTag: 'IROHA_TORII_CONTRACT_CALL'
+      draft: draftResponse.value
     });
     submitResponseJson.value = JSON.stringify(response.response, null, 2);
     if (response.pipelineStatus) {
       submitPipelineJson.value = JSON.stringify(response.pipelineStatus, null, 2);
       submitPipelineNote.value = response.pipelineCompleted
-        ? `Pipeline confirmation reached ${response.pipelineStatus.content.status.kind}.`
-        : `Latest pipeline status is ${response.pipelineStatus.content.status.kind}; waiting for Applied can continue after refresh.`;
+        ? `Pipeline confirmation reached ${response.pipelineStatus.status.kind}.`
+        : `Latest pipeline status is ${response.pipelineStatus.status.kind}; waiting for Applied can continue after refresh.`;
     } else if (response.response.tx_hash_hex) {
       submitPipelineNote.value = 'Detached submit returned a transaction hash, but pipeline status is not visible yet.';
     }

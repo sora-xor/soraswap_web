@@ -29,7 +29,7 @@ export const SORASWAP_MODULES: ModuleSpec[] = [
     contract: 'contracts/dlmm/dlmm_pool.ko',
     status: 'adapted',
     summary: 'Primary AMM venue for Spot routing and liquidity.',
-    capability: 'Router execution is wired through route_swap once a deployed router address is discovered.'
+    capability: 'Router execution is wired through route_swap once its canonical on-chain alias resolves.'
   },
   {
     id: 'perps',

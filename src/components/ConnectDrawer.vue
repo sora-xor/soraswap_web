@@ -37,7 +37,8 @@ const emit = defineEmits<{
 
 const accountInput = ref(props.accountId || '');
 const toriiUrlInput = ref(props.runtimeConfig.toriiUrl);
-const dataspaceInput = ref(props.runtimeConfig.dataspace);
+const dataspaceAliasInput = ref(props.runtimeConfig.dataspaceAlias);
+const dataspaceIdInput = ref(props.runtimeConfig.dataspaceId);
 const copyState = ref('');
 
 watch(
@@ -51,7 +52,8 @@ watch(
   () => props.runtimeConfig,
   (next) => {
     toriiUrlInput.value = next.toriiUrl;
-    dataspaceInput.value = next.dataspace;
+    dataspaceAliasInput.value = next.dataspaceAlias;
+    dataspaceIdInput.value = next.dataspaceId;
   },
   { deep: true }
 );
@@ -94,7 +96,8 @@ const openUri = (value: string) => {
 const saveNetwork = () => {
   emit('save-runtime-config', {
     toriiUrl: toriiUrlInput.value.trim(),
-    dataspace: dataspaceInput.value.trim()
+    dataspaceAlias: dataspaceAliasInput.value.trim(),
+    dataspaceId: dataspaceIdInput.value.trim()
   });
 };
 
@@ -212,7 +215,7 @@ const useApprovedAccount = () => {
               </div>
               <div>
                 <span>Session id</span>
-                <strong class="mono">{{ connectPreview?.sid || '--' }}</strong>
+                <strong class="mono">{{ connectPreview?.sidBase64Url || '--' }}</strong>
               </div>
             </div>
           </section>
@@ -268,8 +271,12 @@ const useApprovedAccount = () => {
                 <input v-model="toriiUrlInput" class="input mono" placeholder="https://taira.sora.org" />
               </label>
               <label class="field">
-                <span>Dataspace</span>
-                <input v-model="dataspaceInput" class="input mono" placeholder="universal" />
+                <span>Dataspace alias</span>
+                <input v-model="dataspaceAliasInput" class="input mono" placeholder="universal" />
+              </label>
+              <label class="field">
+                <span>Dataspace ID</span>
+                <input v-model="dataspaceIdInput" class="input mono" placeholder="0" />
               </label>
             </div>
 
@@ -279,16 +286,12 @@ const useApprovedAccount = () => {
 
             <div class="summary-list summary-list--dense">
               <div>
-                <span>Connect</span>
-                <strong>{{ runtime?.connectStatus?.enabled ? 'Live' : 'Offline' }}</strong>
-              </div>
-              <div>
                 <span>Contracts</span>
                 <strong>{{ runtime?.contracts?.total ?? 0 }}</strong>
               </div>
               <div>
                 <span>API</span>
-                <strong>{{ runtime?.versions?.default_version || runtime?.versions?.current_version || '--' }}</strong>
+                <strong>{{ runtime?.version?.version || '--' }}</strong>
               </div>
               <div>
                 <span>Endpoint</span>

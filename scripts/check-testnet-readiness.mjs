@@ -1,19 +1,20 @@
-import { access } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const repoRoot = process.cwd();
 const defaultToriiUrl = process.env.VITE_TORII_URL || 'https://taira.sora.org';
 const toriiUrl = defaultToriiUrl.replace(/\/+$/u, '');
-const dataspace = (
-  process.env.VITE_SORASWAP_DATASPACE ||
-  process.env.VITE_SORASWAP_NAMESPACE ||
+const dataspaceAlias = (
+  process.env.VITE_SORASWAP_DATASPACE_ALIAS ||
   'universal'
 ).trim();
+const dataspaceId = (process.env.VITE_SORASWAP_DATASPACE_ID || '0').trim();
 const siblingConfigPath = path.resolve(repoRoot, '../soraswap/config/testnet/taira.client.toml');
 const siblingExamplePath = path.resolve(repoRoot, '../soraswap/config/testnet/taira.client.toml.example');
+const contractsConfigPath = path.resolve(repoRoot, '../soraswap/iroha.contracts.toml');
 const irohaCliCandidates = [
   process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR, 'debug/iroha') : '',
-  path.resolve(repoRoot, '../iroha/target/debug/iroha'),
+  path.resolve(repoRoot, '../../iroha/target/debug/iroha'),
   '/tmp/iroha-codex-target/debug/iroha'
 ].filter(Boolean);
 
@@ -35,35 +36,53 @@ const firstExistingPath = async (candidates) => {
   return '';
 };
 
-const fetchJson = async (target) => {
-  const response = await fetch(target, {
-    headers: {
-      Accept: 'application/json'
-    }
-  });
-  if (!response.ok) {
-    throw new Error(`${response.status} ${response.statusText}`);
-  }
-  return response.json();
+const readContractAliases = async () => {
+  const source = await readFile(contractsConfigPath, 'utf8');
+  return source
+    .split('[[contracts]]')
+    .slice(1)
+    .map((block) => block.match(/^alias\s*=\s*"([^"]+)"/mu)?.[1]?.trim() || '')
+    .filter(Boolean)
+    .sort((left, right) => left.localeCompare(right));
+};
+
+const resolveContractAlias = async (contractAlias) => {
+  const url = new URL('/v1/contracts/state', `${toriiUrl}/`);
+  url.searchParams.set('contract_alias', contractAlias);
+  url.searchParams.set('path', 'Config');
+  url.searchParams.set('include_value', 'false');
+  url.searchParams.set('limit', '1');
+  const response = await fetch(url, { headers: { Accept: 'application/json' } });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+  const state = await response.json();
+  const resolvedAlias = String(state.contract_alias || '').trim();
+  const resolvedAddress = String(state.contract_address || '').trim();
+  return resolvedAlias === contractAlias && resolvedAddress
+    ? { contractAlias: resolvedAlias, contractAddress: resolvedAddress }
+    : null;
 };
 
 const main = async () => {
-  const [configExists, exampleExists, irohaCliPath, connectStatus, contracts] = await Promise.all([
+  const contractAliases = await readContractAliases();
+  const [configExists, exampleExists, irohaCliPath, resolvedContracts] = await Promise.all([
     exists(siblingConfigPath),
     exists(siblingExamplePath),
     firstExistingPath(irohaCliCandidates),
-    fetchJson(new URL('/v1/connect/status', `${toriiUrl}/`)),
-    fetchJson(new URL(`/v1/contracts/instances/${dataspace}`, `${toriiUrl}/`))
+    Promise.all(contractAliases.map(resolveContractAlias))
   ]);
   const irohaCliExists = Boolean(irohaCliPath);
+  const liveContracts = resolvedContracts.filter(Boolean);
+  const liveAliases = new Set(liveContracts.map((entry) => entry.contractAlias));
+  const missingAliases = contractAliases.filter((alias) => !liveAliases.has(alias));
 
   const activeClientConfig = process.env.SORASWAP_CLIENT_CONFIG || (configExists ? siblingConfigPath : '');
   const findings = [
     ['Torii URL', toriiUrl],
-    ['Dataspace', dataspace],
-    ['Connect enabled', connectStatus.enabled ? 'yes' : 'no'],
-    ['Connect sessions active', String(connectStatus.sessions_active ?? 0)],
-    ['Live contract instances', String(contracts.total ?? 0)],
+    ['Dataspace alias', dataspaceAlias],
+    ['Dataspace ID', dataspaceId],
+    ['Expected contract aliases', String(contractAliases.length)],
+    ['Resolved contract aliases', String(liveContracts.length)],
     ['Client config', activeClientConfig || 'missing'],
     ['Example config', exampleExists ? siblingExamplePath : 'missing'],
     ['iroha CLI binary', irohaCliExists ? irohaCliPath : 'missing'],
@@ -82,11 +101,11 @@ const main = async () => {
   if (!irohaCliExists) {
     process.stdout.write('Blocker: no built iroha CLI binary was found in the known cargo target directories.\n');
   }
-  if ((contracts.total ?? 0) === 0) {
-    process.stdout.write(`Blocker: ${toriiUrl} currently exposes 0 live "${dataspace}" contract instances.\n`);
-    if (toriiUrl === 'https://taira.sora.org' && dataspace === 'universal') {
-      process.stdout.write('Hint: Taira should pin `nexus.fees.fee_asset_id = "xor#universal"` and SoraSwap testnet deploys should use `iroha app contracts deploy-activate` before expecting contract-backed trading to work.\n');
-    }
+  if (contractAliases.length === 0) {
+    process.stdout.write(`Blocker: no canonical contract aliases were found in ${contractsConfigPath}.\n`);
+  }
+  if (missingAliases.length > 0) {
+    process.stdout.write(`Blocker: unresolved live contract aliases: ${missingAliases.join(', ')}.\n`);
   }
 };
 

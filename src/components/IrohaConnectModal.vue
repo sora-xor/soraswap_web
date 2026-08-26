@@ -52,8 +52,9 @@ let sakuraRemovalTimers: number[] = [];
 
 const walletLaunchUri = computed(() => resolveConnectLaunchUri('wallet', props.connectPreview, props.connectResponse));
 const appLaunchUri = computed(() => resolveConnectLaunchUri('app', props.connectPreview, props.connectResponse));
-const sessionId = computed(() => props.connectPreview?.sid || props.connectResponse?.sid || '');
+const sessionId = computed(() => props.connectPreview?.sidBase64Url || props.connectResponse?.sid || '');
 const approvedAccount = computed(() => props.liveConnect.approvedAccountId || props.accountId || '');
+const approvedSigningPublicKey = computed(() => props.liveConnect.approvedSigningPublicKeyHex || '');
 const walletPublicKey = computed(() => props.liveConnect.walletPublicKeyHex || '');
 const statusKind = computed<'idle' | 'creating' | 'waiting' | 'connected' | 'failed'>(() => {
   if (props.connectBusy) return 'creating';
@@ -316,7 +317,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="connect-session-cell">
                 <span>App public key</span>
-                <strong class="mono">{{ connectPreview?.publicKeyHex || '--' }}</strong>
+                <strong class="mono">{{ connectPreview ? Array.from(connectPreview.appKeyPair.publicKey, (byte) => byte.toString(16).padStart(2, '0')).join('') : '--' }}</strong>
               </div>
               <button class="button is-ghost" type="button" :disabled="connectBusy" @click="emit('generate-connect')">
                 <component :is="Icons.Refresh" :size="16" />
@@ -327,7 +328,8 @@ onBeforeUnmount(() => {
             <div class="connect-account-panel">
               <span>Connected account</span>
               <strong class="mono">{{ approvedAccount || 'No wallet connected' }}</strong>
-              <code v-if="walletPublicKey">{{ walletPublicKey }}</code>
+              <code v-if="approvedSigningPublicKey">Signing key: {{ approvedSigningPublicKey }}</code>
+              <code v-if="walletPublicKey">Ephemeral transport key: {{ walletPublicKey }}</code>
               <div class="connect-account-actions">
                 <button
                   class="button is-soft"

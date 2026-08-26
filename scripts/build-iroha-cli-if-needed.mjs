@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 
 const repoRoot = process.cwd();
-const irohaRoot = path.resolve(repoRoot, '../iroha');
+const irohaRoot = path.resolve(repoRoot, '../../iroha');
 const candidates = [
   process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR, 'debug/iroha') : '',
   path.resolve(irohaRoot, 'target/debug/iroha'),

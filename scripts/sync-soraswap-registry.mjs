@@ -3,8 +3,13 @@ import path from 'node:path';
 
 const repoRoot = process.cwd();
 const soraswapRoot = path.resolve(repoRoot, '../soraswap');
+const contractsConfigPath = path.join(soraswapRoot, 'iroha.contracts.toml');
 const outputPath = path.join(repoRoot, 'src/generated/soraswapRegistry.ts');
 const requestedEnv = (process.env.SORASWAP_REGISTRY_ENV || '').trim();
+const targetDataspaceAlias = 'universal';
+const targetDataspaceId = '0';
+const targetTestnetChain = 'fc56984b-2be7-431d-840e-21514d1883f0';
+const targetTestnetBlock1Hash = 'd78dd3be4dcd8150ca50b9fa0184a77e16c1042e2e4ce60bdd588c42a49e6c43';
 
 const sourceCandidates = [
   {
@@ -30,6 +35,30 @@ const sourceCandidates = [
 const defaultSourceOrder = ['testnet', 'compiled'];
 
 const normalizeHashHex = (value) => value.replace(/^hash:/i, '').replace(/#.*$/, '').toLowerCase();
+
+const contractAliasDataspace = (contractAlias) => {
+  const separator = contractAlias.indexOf('::');
+  if (separator <= 0 || separator !== contractAlias.lastIndexOf('::')) {
+    throw new Error(`Contract alias "${contractAlias}" is not canonical.`);
+  }
+  const scope = contractAlias.slice(separator + 2);
+  const dataspaceAlias = scope.split('.').at(-1) || '';
+  if (!dataspaceAlias) {
+    throw new Error(`Contract alias "${contractAlias}" has no dataspace alias.`);
+  }
+  return dataspaceAlias;
+};
+
+const readContractAliases = async () => {
+  const source = await readFile(contractsConfigPath, 'utf8');
+  const aliases = new Map();
+  for (const block of source.split('[[contracts]]').slice(1)) {
+    const name = block.match(/^name\s*=\s*"([^"]+)"/mu)?.[1];
+    const alias = block.match(/^alias\s*=\s*"([^"]+)"/mu)?.[1];
+    if (name && alias) aliases.set(name, alias);
+  }
+  return aliases;
+};
 
 const collectManifestFiles = async (rootDir, recursive) => {
   const entries = await readdir(rootDir, { withFileTypes: true }).catch(() => []);
@@ -114,6 +143,7 @@ const pickSource = async () => {
 
 const main = async () => {
   const source = await pickSource();
+  const contractAliases = await readContractAliases();
   const contracts = [];
 
   for (const filePath of source.files) {
@@ -121,14 +151,44 @@ const main = async () => {
     const manifest = JSON.parse(raw);
     const deploy = await readDeployMetadata(filePath);
     const contractKey = String(deploy?.contract_key || contractKeyFromPath(source.dir, filePath)).trim();
-    const contractAddress = deploy?.contract_address ? String(deploy.contract_address).trim() : undefined;
+    const contractAlias = String(deploy?.contract_alias || contractAliases.get(contractKey) || '').trim();
+    if (!contractAlias) {
+      throw new Error(`No canonical contract alias configured for "${contractKey}".`);
+    }
+    const aliasDataspace = contractAliasDataspace(contractAlias);
+    if (aliasDataspace !== targetDataspaceAlias) {
+      throw new Error(
+        `Contract "${contractKey}" targets dataspace alias "${aliasDataspace}"; expected "${targetDataspaceAlias}".`
+      );
+    }
+    if (deploy) {
+      if (
+        Object.hasOwn(deploy, 'dataspace') ||
+        deploy.dataspace_alias !== targetDataspaceAlias ||
+        deploy.dataspace_id !== targetDataspaceId
+      ) {
+        throw new Error(
+          `Deployment "${contractKey}" must use dataspace_alias "${targetDataspaceAlias}" and dataspace_id "${targetDataspaceId}".`
+        );
+      }
+      if (source.env === 'testnet' && deploy.environment !== 'testnet') {
+        throw new Error(`Deployment "${contractKey}" is not testnet evidence.`);
+      }
+      if (
+        source.env === 'testnet' &&
+        (deploy.chain_fingerprint?.chain !== targetTestnetChain ||
+          deploy.chain_fingerprint?.block_1_hash !== targetTestnetBlock1Hash ||
+          deploy.response?.chain_id !== targetTestnetChain)
+      ) {
+        throw new Error(`Deployment "${contractKey}" is not current Taira chain evidence.`);
+      }
+    }
     contracts.push({
       moduleId: moduleIdFromContractKey(contractKey),
       contractKey,
-      ...(contractAddress ? { contractAddress } : {}),
+      contractAlias,
       codeHashHex: normalizeHashHex(String(deploy?.code_hash_hex || manifest.code_hash)),
       abiHashHex: normalizeHashHex(String(deploy?.abi_hash_hex || manifest.abi_hash)),
-      ...(deploy?.dataspace ? { dataspace: String(deploy.dataspace).trim() } : {}),
       entrypoints: Array.isArray(manifest.entrypoints)
         ? manifest.entrypoints.map((entry) => entry.name).filter(Boolean)
         : [],
@@ -140,8 +200,10 @@ const main = async () => {
     sourceEnv: source.env,
     generatedAt: new Date().toISOString(),
     sourceRoot: path.relative(repoRoot, source.dir),
+    dataspaceAlias: targetDataspaceAlias,
+    dataspaceId: targetDataspaceId,
     contracts: contracts.sort((left, right) =>
-      (left.contractAddress || left.contractKey).localeCompare(right.contractAddress || right.contractKey)
+      left.contractAlias.localeCompare(right.contractAlias)
     )
   };
 

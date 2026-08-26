@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 
 const root = process.cwd();
-const sdkDir = resolve(root, '../iroha/javascript/iroha_js');
+const sdkDir = resolve(root, '../../iroha/javascript/iroha_js');
 
 const run = (command, args, cwd) => {
   const result = spawnSync(command, args, {

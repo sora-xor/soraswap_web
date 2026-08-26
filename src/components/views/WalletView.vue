@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { Icons } from '@/components/ui/Icons';
-import { formatBaseUnits } from '@/services/amounts';
 import {
   extractAssetDefinitionSelector,
   resolveAssetDefinitionMetadata,
@@ -28,9 +27,9 @@ const assetMetadata = ref<Record<string, AssetDefinitionMetadata | null>>({});
 let assetRequestId = 0;
 
 watch(
-  () => [props.toriiUrl, props.accountState.assets.map((asset) => asset.asset_id).join('|')],
+  () => [props.toriiUrl, props.accountState.assets.map((asset) => asset.asset).join('|')],
   async () => {
-    const selectors = [...new Set(props.accountState.assets.map((asset) => extractAssetDefinitionSelector(asset.asset_id)))];
+    const selectors = [...new Set(props.accountState.assets.map((asset) => extractAssetDefinitionSelector(asset.asset)))];
     const missing = selectors.filter((selector) => !(selector in assetMetadata.value));
     if (!missing.length) return;
 
@@ -56,16 +55,12 @@ watch(
 
 const assetRows = computed(() =>
   props.accountState.assets.map((asset) => {
-    const selector = extractAssetDefinitionSelector(asset.asset_id);
+    const selector = extractAssetDefinitionSelector(asset.asset);
     const metadata = assetMetadata.value[selector];
-    const quantity =
-      metadata?.scale === null || metadata?.scale === undefined
-        ? asset.quantity
-        : formatBaseUnits(asset.quantity, metadata.scale);
     return {
-      id: asset.asset_id,
+      id: asset.asset,
       label: metadata?.alias || metadata?.name || selector,
-      quantity
+      quantity: asset.quantity
     };
   })
 );

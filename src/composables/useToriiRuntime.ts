@@ -4,13 +4,12 @@ import type { RuntimeSnapshot } from '@/types';
 
 export const useToriiRuntime = (
   toriiUrl: MaybeRefOrGetter<string>,
-  dataspace: MaybeRefOrGetter<string>,
+  dataspaceAlias: MaybeRefOrGetter<string>,
+  dataspaceId: MaybeRefOrGetter<string>,
   refreshMs: MaybeRefOrGetter<number>
 ) => {
   const snapshot = ref<RuntimeSnapshot>({
-    versions: null,
-    connectStatus: null,
-    capabilities: null,
+    version: null,
     contracts: null,
     lastUpdatedAt: null
   });
@@ -20,20 +19,21 @@ export const useToriiRuntime = (
 
   const refresh = async () => {
     const currentToriiUrl = toValue(toriiUrl);
-    const currentDataspace = toValue(dataspace);
+    const currentDataspaceAlias = toValue(dataspaceAlias);
+    const currentDataspaceId = toValue(dataspaceId);
     try {
       loading.value = snapshot.value.lastUpdatedAt === null;
       error.value = null;
-      const [versions, connectStatus, capabilities, contracts] = await Promise.all([
-        toriiClient.fetchApiVersions(currentToriiUrl),
-        toriiClient.fetchConnectStatus(currentToriiUrl),
-        toriiClient.fetchNodeCapabilities(currentToriiUrl),
-        toriiClient.fetchContractInstances(currentToriiUrl, currentDataspace)
+      const [version, contracts] = await Promise.all([
+        toriiClient.fetchApiVersion(currentToriiUrl),
+        toriiClient.fetchContractInstances(
+          currentToriiUrl,
+          currentDataspaceAlias,
+          currentDataspaceId
+        )
       ]);
       snapshot.value = {
-        versions,
-        connectStatus,
-        capabilities,
+        version,
         contracts,
         lastUpdatedAt: Date.now()
       };
@@ -56,7 +56,7 @@ export const useToriiRuntime = (
   };
 
   watch(
-    () => [toValue(toriiUrl), toValue(dataspace)] as const,
+    () => [toValue(toriiUrl), toValue(dataspaceAlias), toValue(dataspaceId)] as const,
     () => {
       void refresh();
     },

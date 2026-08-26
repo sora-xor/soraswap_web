@@ -1,58 +1,57 @@
 import { describe, expect, test } from 'vitest';
 import {
-  getModuleContractAddresses,
+  getModuleContractAliases,
+  getSoraswapRegistry,
   getRegistryEntry,
   getRegistrySourceLabel,
   normalizeHashHex,
-  resolveContractAddressForRole,
+  resolveContractAliasForRole,
   summarizeRegistryCoverage
 } from '@/services/registry';
 
 describe('registry helpers', () => {
-  test('normalizeHashHex trims manifest prefixes and suffixes', () => {
+  test('normalizes static manifest hash metadata', () => {
     expect(normalizeHashHex('hash:B2EA5D38C9A83904#2948')).toBe('b2ea5d38c9a83904');
     expect(normalizeHashHex('B2EA5D38')).toBe('b2ea5d38');
   });
 
-  test('role resolution and module grouping are backed by the generated registry', () => {
+  test('resolves canonical aliases from the generated registry', () => {
     const spotPool = getRegistryEntry('dlmm.dlmm_pool');
     const spotRouter = getRegistryEntry('dlmm.dlmm_router');
-    const n3xHub = getRegistryEntry('n3x.n3x_hub');
+    const n3xHub = getRegistryEntry('n3x_hub::n3x.universal');
 
-    expect(spotPool?.contractKey).toBe('dlmm.dlmm_pool');
-    expect(resolveContractAddressForRole('spotRouter')).toBe(spotRouter?.contractAddress || null);
-    expect(getModuleContractAddresses('dlmm')).toEqual(
-      [spotPool?.contractAddress, spotRouter?.contractAddress].filter(Boolean)
-    );
+    expect(spotPool?.contractAlias).toBe('dlmm_pool::dlmm.universal');
+    expect(resolveContractAliasForRole('spotRouter')).toBe(spotRouter?.contractAlias);
+    expect(getModuleContractAliases('dlmm')).toEqual([
+      spotPool?.contractAlias,
+      spotRouter?.contractAlias
+    ]);
     expect(n3xHub?.contractKey).toBe('n3x.n3x_hub');
     expect(n3xHub?.entrypoints).toContain('main');
-    expect(getRegistrySourceLabel()).toMatch(/testnet|local|compiled fallback/);
+    expect(getRegistrySourceLabel()).toMatch(/testnet|local|compiled manifests/);
+    expect(getSoraswapRegistry()).toMatchObject({
+      dataspaceAlias: 'universal',
+      dataspaceId: '0'
+    });
   });
 
-  test('registry coverage tracks only deploy-address-backed contracts', () => {
-    const n3xHub = getRegistryEntry('n3x.n3x_hub');
-    const spotRouter = getRegistryEntry('dlmm.dlmm_router');
-    const launchpad = getRegistryEntry('launchpad.sale_factory');
-    const deployable = [n3xHub, spotRouter, launchpad].filter(
-      (entry): entry is NonNullable<typeof entry> & { contractAddress: string } => Boolean(entry?.contractAddress)
-    );
-
-    const discovered = deployable.slice(0, 2);
+  test('coverage tracks on-chain alias resolution', () => {
+    const entries = ['n3x.n3x_hub', 'dlmm.dlmm_router']
+      .map((key) => getRegistryEntry(key))
+      .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
     const coverage = summarizeRegistryCoverage(
-      discovered.map((entry) => ({
-        contract_id: entry.contractAddress,
-        code_hash_hex: entry.codeHashHex
+      entries.map((entry, index) => ({
+        contract_key: entry.contractKey,
+        contract_alias: entry.contractAlias,
+        contract_address: `sorac${index + 1}`
       }))
     );
 
-    expect(coverage.expectedTotal).toBeGreaterThanOrEqual(discovered.length);
-    expect(coverage.discoveredTotal).toBe(discovered.length);
-    expect(coverage.verifiedTotal).toBe(discovered.length);
-
-    if (deployable.length > discovered.length) {
-      expect(coverage.missingContractAddresses).toContain(deployable[discovered.length].contractAddress);
-    } else {
-      expect(coverage.missingContractAddresses).toEqual([]);
-    }
+    expect(coverage.discoveredTotal).toBe(entries.length);
+    expect(coverage.verifiedTotal).toBe(entries.length);
+    expect(coverage.missingContractAliases).not.toContain(entries[0]?.contractAlias);
+    expect(coverage.missingContractAliases.length).toBe(
+      coverage.expectedTotal - entries.length
+    );
   });
 });

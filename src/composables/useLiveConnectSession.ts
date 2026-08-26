@@ -1,48 +1,37 @@
-import { ed25519 } from '@noble/curves/ed25519';
-import { reactive, toValue, watch, type MaybeRefOrGetter } from 'vue';
-import { decodeSingleKeyEd25519AccountPublicKey } from '@/services/accountAddress';
-import { openConnectWebSocket } from '@/services/connect';
-import {
-  base64ToBytes,
-  buildApprovePreimage,
-  bytesToHex,
-  decodeConnectEnvelope,
-  decodeConnectFrame,
-  decryptConnectEnvelope,
-  deriveConnectDirectionKeys,
-  encodeCiphertextConnectFrame,
-  encodeOpenConnectFrame,
-  encodePongConnectFrame,
-  encryptConnectEnvelope,
-  hexToBytes
-} from '@/services/connectWire';
+import { buildCanonicalJsonRequest } from '@iroha/iroha-js/canonical-request';
 import type {
-  ConnectEnvelopePayload,
-  ConnectPermissions,
+  BrowserConnectAppSession,
+  BrowserConnectCanonicalRequestAuth
+} from '@iroha/iroha-js/connect-browser';
+import { reactive, toValue, watch, type MaybeRefOrGetter } from 'vue';
+import { assertSigningPublicKeyControlsAccount } from '@/services/accountAddress';
+import {
+  createConnectAppSession,
+  createConnectCanonicalRequestAuth,
+  SORASWAP_CONNECT_PERMISSIONS,
+  shouldAllowInsecureConnectWebSocket,
+  toHex
+} from '@/services/connect';
+import {
+  validatedTransactionPayloadBytes,
+  verifyPreparedTransactionSignature
+} from '@/services/connectSignature';
+import type {
   ConnectPreview,
   ConnectSessionResponse,
-  ConnectWalletSignature,
-  LiveConnectState
+  DetachedSignablePayload,
+  LiveConnectState,
+  ToriiCanonicalJsonPost
 } from '@/types';
-import type { ConnectWalletSignatureRequest } from '@/services/connectSignature';
-
-const DEFAULT_PERMISSIONS: ConnectPermissions = {
-  methods: ['SIGN_REQUEST_TX', 'SIGN_REQUEST_RAW'],
-  events: ['DISPLAY_REQUEST'],
-  resources: null
-};
 
 const createInitialState = (): LiveConnectState => ({
   phase: 'idle',
   socketState: 'closed',
   sessionId: null,
   approvedAccountId: null,
+  approvedSigningPublicKeyHex: null,
   walletPublicKeyHex: null,
-  openSent: false,
   pendingRequest: false,
-  approvalVerified: null,
-  lastFrame: null,
-  lastEnvelope: null,
   lastError: null,
   lastUpdatedAt: null
 });
@@ -51,353 +40,215 @@ const touch = (state: LiveConnectState) => {
   state.lastUpdatedAt = Date.now();
 };
 
-const readMessageBytes = async (value: Blob | ArrayBuffer | Uint8Array | string) => {
-  if (value instanceof ArrayBuffer) return new Uint8Array(value);
-  if (value instanceof Uint8Array) return value;
-  if (typeof Blob !== 'undefined' && value instanceof Blob) {
-    return new Uint8Array(await value.arrayBuffer());
-  }
-  if (typeof value === 'string') {
-    return new TextEncoder().encode(value);
-  }
-  throw new Error('unsupported WebSocket message type');
-};
-
-const buildSignatureRequestPayload = (
-  input: ConnectWalletSignatureRequest
-): Extract<ConnectEnvelopePayload, { type: 'sign_request_raw' | 'sign_request_tx' }> => {
-  if (input.type === 'tx') {
-    const txBytes = base64ToBytes(input.txBytesBase64);
-    return {
-      type: 'sign_request_tx',
-      txBytesHex: bytesToHex(txBytes),
-      txBytesBase64: input.txBytesBase64,
-      txBytesLength: txBytes.length
-    };
-  }
-
-  const requestBytes = base64ToBytes(input.bytesBase64);
-  return {
-    type: 'sign_request_raw',
-    domainTag: input.domainTag,
-    bytesHex: bytesToHex(requestBytes),
-    bytesBase64: input.bytesBase64,
-    bytesLength: requestBytes.length
-  };
-};
-
 export const useLiveConnectSession = (
   toriiUrl: MaybeRefOrGetter<string>,
   input: {
-    chainId: MaybeRefOrGetter<string>;
+    networkId: MaybeRefOrGetter<string>;
     appName: MaybeRefOrGetter<string>;
     appUrl: MaybeRefOrGetter<string>;
   }
 ) => {
   const state = reactive<LiveConnectState>(createInitialState());
-  let socket: WebSocket | null = null;
-  let currentPreview: ConnectPreview | null = null;
-  let nextOutgoingSeq = 1;
-  let directionKeys: { appKey: Uint8Array; walletKey: Uint8Array } | null = null;
-  let pendingSignatureRequest:
-    | {
-        resolve: (signature: ConnectWalletSignature) => void;
-        reject: (error: Error) => void;
-      }
-    | null = null;
+  let appSession: BrowserConnectAppSession | null = null;
+  let canonicalRequestAuth: BrowserConnectCanonicalRequestAuth | null = null;
+  let canonicalRequestNetworkId: ConnectPreview['networkId'] | null = null;
+  let approvedSigningPublicKey: Uint8Array | null = null;
+  let approvedAccountId: string | null = null;
+  let generation = 0;
 
-  const reset = () => {
-    Object.assign(state, createInitialState());
-  };
-
-  const rejectPendingRequest = (message: string) => {
-    if (!pendingSignatureRequest) return;
-    pendingSignatureRequest.reject(new Error(message));
-    pendingSignatureRequest = null;
-    state.pendingRequest = false;
-    touch(state);
-  };
-
-  const close = (code = 1000, reason = 'app closed connect session') => {
-    rejectPendingRequest(reason);
-    directionKeys = null;
-    if (socket) {
-      socket.close(code, reason);
-      socket = null;
-    }
-    currentPreview = null;
-    reset();
-    state.phase = 'closed';
-    touch(state);
-  };
-
-  const sendBytes = (bytes: Uint8Array) => {
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-      throw new Error('Connect socket is not open');
-    }
-    socket.send(bytes);
-  };
-
-  const takeNextOutgoingSeq = () => {
-    const seq = nextOutgoingSeq;
-    nextOutgoingSeq += 1;
-    return seq;
-  };
-
-  const verifyApproval = (
-    preview: ConnectPreview,
-    accountId: string,
-    walletPublicKeyHex: string,
-    signature: ConnectWalletSignature,
-    permissions: ConnectPermissions | null,
-    proof: { domain: string; uri: string; statement: string; issuedAt: string; nonce: string } | null
-  ) => {
-    try {
-      const accountPublicKey = decodeSingleKeyEd25519AccountPublicKey(accountId);
-      const preimage = buildApprovePreimage({
-        sid: preview.sid,
-        appPublicKeyHex: preview.publicKeyHex,
-        walletPublicKeyHex,
-        accountId,
-        permissions,
-        proof
-      });
-      return ed25519.verify(hexToBytes(signature.signatureHex), preimage, accountPublicKey);
-    } catch {
-      return null;
-    }
-  };
-
-  const handleEnvelope = (envelope: ReturnType<typeof decodeConnectEnvelope>) => {
-    state.lastEnvelope = envelope;
-    touch(state);
-
-    switch (envelope.payload.type) {
-      case 'sign_result_ok':
-        if (!pendingSignatureRequest) {
-          state.lastError = 'wallet returned an unexpected signature result';
-          return;
-        }
-        state.pendingRequest = false;
-        pendingSignatureRequest.resolve(envelope.payload.signature);
-        pendingSignatureRequest = null;
-        return;
-      case 'sign_result_err':
-        rejectPendingRequest(`${envelope.payload.code}: ${envelope.payload.message}`);
-        state.lastError = `${envelope.payload.code}: ${envelope.payload.message}`;
-        return;
-      case 'control_close':
-        rejectPendingRequest(`${envelope.payload.code}: ${envelope.payload.reason}`);
-        state.phase = 'closed';
-        state.lastError = `${envelope.payload.code}: ${envelope.payload.reason}`;
-        return;
-      case 'control_reject':
-        rejectPendingRequest(`${envelope.payload.codeId}: ${envelope.payload.reason}`);
-        state.phase = 'error';
-        state.lastError = `${envelope.payload.codeId}: ${envelope.payload.reason}`;
-        return;
-      default:
-        return;
-    }
-  };
-
-  const handleFrame = (frame: ReturnType<typeof decodeConnectFrame>) => {
-    state.lastFrame = frame;
-    touch(state);
-
-    if (frame.kind === 'ciphertext' && frame.ciphertext && currentPreview) {
-      if (!directionKeys) {
-        throw new Error('received encrypted Connect frame before approval');
-      }
-      const envelope = decryptConnectEnvelope(
-        directionKeys.walletKey,
-        currentPreview.sid,
-        frame.direction,
-        frame.seq,
-        hexToBytes(frame.ciphertext.aeadHex)
-      );
-      handleEnvelope(envelope);
-      return;
-    }
-
-    if (!frame.control) {
-      return;
-    }
-
-    if (frame.control.type === 'ping' && currentPreview) {
-      sendBytes(encodePongConnectFrame(currentPreview.sid, takeNextOutgoingSeq(), frame.control.nonce));
-      return;
-    }
-
-    if (frame.control.type === 'approve' && currentPreview) {
-      directionKeys = deriveConnectDirectionKeys(currentPreview, frame.control.walletPublicKeyHex);
-      state.phase = 'approved';
-      state.approvedAccountId = frame.control.accountId;
-      state.walletPublicKeyHex = frame.control.walletPublicKeyHex;
-      state.approvalVerified = verifyApproval(
-        currentPreview,
-        frame.control.accountId,
-        frame.control.walletPublicKeyHex,
-        frame.control.signature,
-        frame.control.permissions,
-        frame.control.proof
-      );
-      return;
-    }
-
-    if (frame.control.type === 'reject') {
-      rejectPendingRequest(`${frame.control.codeId}: ${frame.control.reason}`);
-      state.phase = 'rejected';
-      state.lastError = `${frame.control.codeId}: ${frame.control.reason}`;
-      return;
-    }
-
-    if (frame.control.type === 'close') {
-      rejectPendingRequest(`${frame.control.code}: ${frame.control.reason}`);
-      state.phase = 'closed';
-      state.lastError = `${frame.control.code}: ${frame.control.reason}`;
-    }
+  const close = (_code = 1000, reason = 'app closed connect session') => {
+    generation += 1;
+    appSession?.close(reason);
+    appSession = null;
+    canonicalRequestAuth = null;
+    canonicalRequestNetworkId = null;
+    approvedSigningPublicKey = null;
+    approvedAccountId = null;
+    Object.assign(state, createInitialState(), {
+      phase: 'closed',
+      lastUpdatedAt: Date.now()
+    });
   };
 
   const start = (preview: ConnectPreview, session: ConnectSessionResponse) => {
-    if (!session.token_app) {
-      throw new Error('Torii Connect session did not return token_app');
-    }
-
-    rejectPendingRequest('replaced by newer connect session');
-    directionKeys = null;
-    nextOutgoingSeq = 1;
-
-    if (socket) {
-      socket.close(1000, 'replaced by newer connect session');
-      socket = null;
-    }
-
-    currentPreview = preview;
-    reset();
-    state.phase = 'registered';
+    close(1000, 'replaced by newer connect session');
+    const currentGeneration = ++generation;
+    state.phase = 'opening';
     state.socketState = 'opening';
-    state.sessionId = preview.sid;
+    state.sessionId = preview.sidBase64Url;
+    state.lastError = null;
     touch(state);
 
-    const ws = openConnectWebSocket(toValue(toriiUrl), preview.sid, session.token_app, 'app');
-    socket = ws;
-    ws.binaryType = 'arraybuffer';
-
-    ws.addEventListener('open', () => {
-      if (socket !== ws || !currentPreview) return;
-      try {
-        sendBytes(
-          encodeOpenConnectFrame(currentPreview, {
-            chainId: toValue(input.chainId),
-            appName: toValue(input.appName),
-            appUrl: toValue(input.appUrl) || null,
-            permissions: DEFAULT_PERMISSIONS
-          })
-        );
-        nextOutgoingSeq = 2;
-        state.openSent = true;
-        state.phase = 'awaiting_approval';
-        state.socketState = 'open';
-        touch(state);
-      } catch (error) {
-        state.phase = 'error';
-        state.socketState = 'open';
-        state.lastError = error instanceof Error ? error.message : String(error);
-        touch(state);
-      }
+    const nextSession = createConnectAppSession({
+      baseUrl: toValue(toriiUrl),
+      preview,
+      session,
+      permissions: SORASWAP_CONNECT_PERMISSIONS,
+      appMeta: {
+        name: toValue(input.appName),
+        url: toValue(input.appUrl) || null
+      },
+      allowInsecure: shouldAllowInsecureConnectWebSocket(toValue(toriiUrl))
     });
+    appSession = nextSession;
+    canonicalRequestNetworkId = preview.networkId;
+    state.phase = 'awaiting_approval';
 
-    ws.addEventListener('message', async (event) => {
-      if (socket !== ws) return;
-      try {
-        const bytes = await readMessageBytes(event.data as Blob | ArrayBuffer | Uint8Array | string);
-        handleFrame(decodeConnectFrame(bytes));
-      } catch (error) {
-        rejectPendingRequest(error instanceof Error ? error.message : String(error));
-        state.phase = 'error';
-        state.lastError = error instanceof Error ? error.message : String(error);
-        touch(state);
-      }
-    });
-
-    ws.addEventListener('error', () => {
-      if (socket !== ws) return;
-      state.phase = state.phase === 'approved' ? state.phase : 'error';
-      state.lastError = state.lastError || 'Connect WebSocket error';
+    nextSession.socket.addEventListener('open', () => {
+      if (currentGeneration !== generation) return;
+      state.socketState = 'open';
       touch(state);
     });
-
-    ws.addEventListener('close', (event) => {
-      if (socket !== ws) return;
-      socket = null;
-      rejectPendingRequest(event.reason || 'Connect socket closed');
+    nextSession.socket.addEventListener('error', () => {
+      if (currentGeneration !== generation) return;
+      state.lastError ||= 'Connect WebSocket error';
+      if (state.phase !== 'approved') state.phase = 'error';
+      touch(state);
+    });
+    nextSession.socket.addEventListener('close', (event) => {
+      if (currentGeneration !== generation) return;
       state.socketState = 'closed';
-      if (state.phase !== 'approved' && state.phase !== 'rejected') {
-        state.phase = 'closed';
-      }
-      if (event.reason && !state.lastError) {
-        state.lastError = event.reason;
-      }
+      if (state.phase !== 'rejected' && state.phase !== 'error') state.phase = 'closed';
+      if (event.reason) state.lastError ||= event.reason;
       touch(state);
     });
+
+    void nextSession.waitForApproval().then(
+      async (approval) => {
+        if (currentGeneration !== generation) return;
+        try {
+          assertSigningPublicKeyControlsAccount(approval.accountId, approval.signingPublicKey);
+          const nextCanonicalRequestAuth = await createConnectCanonicalRequestAuth(nextSession);
+          if (currentGeneration !== generation || appSession !== nextSession) return;
+          if (nextCanonicalRequestAuth.authAccountId !== approval.accountId) {
+            throw new Error('Connect canonical-request signer is bound to a different approved account.');
+          }
+          canonicalRequestAuth = nextCanonicalRequestAuth;
+        } catch (error) {
+          approvedSigningPublicKey = null;
+          approvedAccountId = null;
+          canonicalRequestAuth = null;
+          canonicalRequestNetworkId = null;
+          appSession = null;
+          nextSession.close('wallet approval signing key did not control its account');
+          state.phase = 'error';
+          state.socketState = 'closed';
+          state.approvedAccountId = null;
+          state.approvedSigningPublicKeyHex = null;
+          state.walletPublicKeyHex = null;
+          state.lastError = error instanceof Error ? error.message : String(error);
+          touch(state);
+          return;
+        }
+        approvedSigningPublicKey = Uint8Array.from(approval.signingPublicKey);
+        approvedAccountId = approval.accountId;
+        state.phase = 'approved';
+        state.socketState = nextSession.socket.readyState === WebSocket.OPEN ? 'open' : state.socketState;
+        state.approvedAccountId = approval.accountId;
+        state.approvedSigningPublicKeyHex = toHex(approval.signingPublicKey);
+        state.walletPublicKeyHex = toHex(approval.walletPublicKey);
+        state.lastError = null;
+        touch(state);
+      },
+      (error: unknown) => {
+        if (currentGeneration !== generation) return;
+        const message = error instanceof Error ? error.message : String(error);
+        state.phase = error instanceof Error && error.name === 'ConnectApprovalRejectedError' ? 'rejected' : 'error';
+        state.lastError = message;
+        touch(state);
+      }
+    );
   };
 
   watch(
-    () => [toValue(toriiUrl), toValue(input.chainId), toValue(input.appName), toValue(input.appUrl)] as const,
+    () => [toValue(toriiUrl), toValue(input.networkId), toValue(input.appName), toValue(input.appUrl)] as const,
     () => {
-      if (!state.sessionId && state.phase === 'idle') return;
+      if (state.phase === 'idle' && !state.sessionId) return;
       close(1000, 'runtime settings changed');
     }
   );
 
-  const requestWalletSignature = async (input: ConnectWalletSignatureRequest) => {
-    if (!currentPreview || !directionKeys) {
-      throw new Error('Approve the Connect session before requesting signatures.');
-    }
-    if (state.phase !== 'approved') {
+  const signPreparedTransaction = async (draft: DetachedSignablePayload, authority: string) => {
+    if (!appSession || state.phase !== 'approved') {
       throw new Error(`Connect session is not ready for signing (${state.phase}).`);
     }
-    if (pendingSignatureRequest) {
+    if (!approvedSigningPublicKey || approvedAccountId !== authority) {
+      throw new Error(
+        `Connect approved ${approvedAccountId || 'no account'}, but this transaction is authorized by ${authority}.`
+      );
+    }
+    assertSigningPublicKeyControlsAccount(authority, approvedSigningPublicKey);
+    const signingSession = appSession;
+    const signingGeneration = generation;
+    const signingKey = Uint8Array.from(approvedSigningPublicKey);
+    if (state.pendingRequest) {
       throw new Error('another wallet signature request is already in flight');
     }
-
-    const seq = takeNextOutgoingSeq();
-    const preview = currentPreview;
-    const aead = encryptConnectEnvelope(
-      directionKeys.appKey,
-      preview.sid,
-      'app_to_wallet',
-      seq,
-      buildSignatureRequestPayload(input)
-    );
-
     state.pendingRequest = true;
     touch(state);
-
-    return await new Promise<ConnectWalletSignature>((resolve, reject) => {
-      pendingSignatureRequest = { resolve, reject };
-      try {
-        sendBytes(
-          encodeCiphertextConnectFrame({
-            sid: preview.sid,
-            direction: 'app_to_wallet',
-            seq,
-            aead
-          })
-        );
-      } catch (error) {
-        pendingSignatureRequest = null;
-        state.pendingRequest = false;
-        reject(error instanceof Error ? error : new Error(String(error)));
+    try {
+      const signature = await signingSession.signTransaction(validatedTransactionPayloadBytes(draft));
+      if (
+        signingGeneration !== generation ||
+        appSession !== signingSession ||
+        state.phase !== 'approved'
+      ) {
+        throw new Error('Connect session changed before the wallet signature could be verified.');
       }
-    });
+      return await verifyPreparedTransactionSignature(draft, signature, signingKey);
+    } finally {
+      state.pendingRequest = false;
+      touch(state);
+    }
   };
 
-  return {
-    state,
-    start,
-    close,
-    requestWalletSignature
+  const postCanonicalJson: ToriiCanonicalJsonPost = async ({ path, authority, body }) => {
+    if (!appSession || !canonicalRequestAuth || !canonicalRequestNetworkId || state.phase !== 'approved') {
+      throw new Error(`Connect session is not ready for canonical Torii authorization (${state.phase}).`);
+    }
+    if (!approvedSigningPublicKey || approvedAccountId !== authority) {
+      throw new Error(
+        `Connect approved ${approvedAccountId || 'no account'}, but this request is authorized by ${authority}.`
+      );
+    }
+    if (!path.startsWith('/') || path.startsWith('//') || path.includes('?') || path.includes('#')) {
+      throw new Error('Canonical Torii JSON POST path must be an exact root-relative path without query or fragment.');
+    }
+    assertSigningPublicKeyControlsAccount(authority, approvedSigningPublicKey);
+    const signingSession = appSession;
+    const signingAuth = canonicalRequestAuth;
+    const signingNetworkId = canonicalRequestNetworkId;
+    const signingGeneration = generation;
+    const baseUrl = toValue(toriiUrl);
+    if (state.pendingRequest) {
+      throw new Error('another wallet signature request is already in flight');
+    }
+    state.pendingRequest = true;
+    touch(state);
+    try {
+      const request = await buildCanonicalJsonRequest({
+        accountId: authority,
+        networkId: signingNetworkId,
+        method: 'POST',
+        path,
+        body,
+        sign: signingAuth.sign
+      });
+      if (
+        signingGeneration !== generation ||
+        appSession !== signingSession ||
+        canonicalRequestAuth !== signingAuth ||
+        canonicalRequestNetworkId !== signingNetworkId ||
+        state.phase !== 'approved'
+      ) {
+        throw new Error('Connect session changed before the canonical request signature could be used.');
+      }
+      return await fetch(new URL(path, `${baseUrl}/`).toString(), request);
+    } finally {
+      state.pendingRequest = false;
+      touch(state);
+    }
   };
+
+  return { state, start, close, signPreparedTransaction, postCanonicalJson };
 };
