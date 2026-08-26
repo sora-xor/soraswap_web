@@ -1,15 +1,22 @@
-import { access, readdir, readFile } from 'node:fs/promises';
+import { access } from 'node:fs/promises';
 import path from 'node:path';
+import {
+  assertDeploymentNetworkBinding,
+  probeConnectSession,
+  probeContractArtifact,
+  probeContractDraft,
+  probeToriiPublicSurface,
+  readDeploymentRecords,
+  readCanonicalClientConfig,
+  runDeploymentProbes,
+} from './readiness-probes.mjs';
 
 const repoRoot = process.cwd();
-const dataspaceAlias = (
-  process.env.VITE_SORASWAP_DATASPACE_ALIAS ||
-  'universal'
-).trim();
-const dataspaceId = (process.env.VITE_SORASWAP_DATASPACE_ID || '0').trim();
+const dataspaceAlias = 'universal';
+const dataspaceId = '0';
 const defaultClientConfigPath = path.resolve(repoRoot, '../soraswap/tmp/iroha-localnet/client.toml');
 const clientConfigPath = process.env.SORASWAP_CLIENT_CONFIG || defaultClientConfigPath;
-const localManifestDir = path.resolve(repoRoot, '../soraswap/deployments/local');
+const localDeploymentDir = path.resolve(repoRoot, '../soraswap/deployments/local');
 
 const exists = async (targetPath) => {
   try {
@@ -20,134 +27,132 @@ const exists = async (targetPath) => {
   }
 };
 
-const readToriiUrlFromConfig = async (targetPath) => {
-  const config = await readFile(targetPath, 'utf8');
-  const match = config.match(/^torii_url = "([^"]+)"/mu);
-
-  if (!match) {
-    throw new Error(`torii_url is missing from ${targetPath}`);
+const appendProbeFailures = (blockers, label, results) => {
+  for (const result of results.filter((entry) => !entry.ok)) {
+    blockers.push(`${label} ${result.deployment.contractKey}: ${result.error}`);
   }
-
-  return match[1].replace(/\/+$/u, '');
-};
-
-const listExpectedContracts = async () => {
-  if (!(await exists(localManifestDir))) {
-    return [];
-  }
-
-  const entries = await readdir(localManifestDir, { withFileTypes: true });
-  const deployFiles = entries
-    .filter((entry) => entry.isFile() && entry.name.endsWith('.deploy.json'))
-    .map((entry) => entry.name)
-    .sort((left, right) => left.localeCompare(right));
-
-  return Promise.all(
-    deployFiles.map(async (fileName) => {
-      const raw = await readFile(path.join(localManifestDir, fileName), 'utf8');
-      const deployment = JSON.parse(raw);
-      const contractKey = String(
-        deployment.contract_key || fileName.replace(/\.deploy\.json$/u, '')
-      ).trim();
-      const contractAlias = String(deployment.contract_alias || '').trim();
-      const contractAddress = String(deployment.contract_address || '').trim();
-      if (
-        !contractAlias ||
-        !contractAddress ||
-        deployment.dataspace_alias !== dataspaceAlias ||
-        deployment.dataspace_id !== dataspaceId ||
-        Object.hasOwn(deployment, 'dataspace')
-      ) {
-        throw new Error(
-          `${fileName} must contain the current contract target and exact dataspace alias/id`
-        );
-      }
-      return { contractKey, contractAlias, contractAddress };
-    })
-  );
-};
-
-const resolveContractAlias = async (toriiUrl, expected) => {
-  const url = new URL('/v1/contracts/state', `${toriiUrl}/`);
-  url.searchParams.set('contract_alias', expected.contractAlias);
-  url.searchParams.set('path', 'Config');
-  url.searchParams.set('include_value', 'false');
-  url.searchParams.set('limit', '1');
-  const response = await fetch(url, { headers: { Accept: 'application/json' } });
-  if (response.status === 404) return null;
-  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-  const state = await response.json();
-  return {
-    contractAlias: String(state.contract_alias || '').trim(),
-    contractAddress: String(state.contract_address || '').trim()
-  };
 };
 
 const main = async () => {
+  const blockers = [];
   const clientConfigExists = await exists(clientConfigPath);
-  const toriiUrl = clientConfigExists
-    ? await readToriiUrlFromConfig(clientConfigPath)
-    : (process.env.SORASWAP_TORII_URL || 'http://127.0.0.1:8080').replace(/\/+$/u, '');
-  const expectedContracts = await listExpectedContracts();
-
-  let health = 'unreachable';
-  let resolvedContracts = [];
-  let fetchError = '';
-
-  try {
-    const healthResponse = await fetch(new URL('/health', `${toriiUrl}/`));
-    health = healthResponse.ok
-      ? (await healthResponse.text()).trim()
-      : `${healthResponse.status} ${healthResponse.statusText}`;
-
-    resolvedContracts = (
-      await Promise.all(
-        expectedContracts.map(async (expected) => {
-          const resolved = await resolveContractAlias(toriiUrl, expected);
-          if (!resolved) return null;
-          return { ...expected, ...resolved };
-        })
-      )
-    ).filter(Boolean);
-  } catch (error) {
-    fetchError = error instanceof Error ? error.message : String(error);
+  let clientConfig;
+  if (clientConfigExists) {
+    try {
+      clientConfig = await readCanonicalClientConfig(clientConfigPath, {
+        expectedEnvironment: 'local',
+      });
+    } catch (error) {
+      blockers.push(`local client config is invalid: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  } else {
+    blockers.push(`local client config is missing at ${clientConfigPath}`);
   }
 
-  const resolvedByAlias = new Map(resolvedContracts.map((entry) => [entry.contractAlias, entry]));
-  const missingContracts = expectedContracts.filter(
-    (expected) => !resolvedByAlias.has(expected.contractAlias)
-  );
-  const mismatchedContracts = expectedContracts.filter((expected) => {
-    const resolved = resolvedByAlias.get(expected.contractAlias);
-    return resolved && resolved.contractAddress !== expected.contractAddress;
-  });
+  const toriiUrl = (
+    process.env.SORASWAP_TORII_URL ||
+    clientConfig?.toriiUrl ||
+    'http://127.0.0.1:8080'
+  ).replace(/\/+$/u, '');
+  const authority = clientConfig?.authority || '';
 
+  let deployments = [];
+  try {
+    deployments = await readDeploymentRecords(localDeploymentDir, {
+      expectedEnvironment: 'local',
+      expectedChainDiscriminant: clientConfig?.chainDiscriminant,
+    });
+    if (deployments.length === 0) {
+      blockers.push(`no contract deployment records were found in ${localDeploymentDir}`);
+    }
+  } catch (error) {
+    blockers.push(`local deployment records are invalid: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const wrongDataspace = deployments.filter(
+    (deployment) =>
+      deployment.dataspaceAlias !== dataspaceAlias || deployment.dataspaceId !== dataspaceId
+  );
+  if (wrongDataspace.length > 0) {
+    blockers.push(
+      `deployment records target a different dataspace: ${wrongDataspace.map((item) => item.contractKey).join(', ')}`
+    );
+  }
+
+  let surface;
+  let deploymentBinding = 'unverified';
+  let connect = 'unverified';
+  try {
+    surface = await probeToriiPublicSurface(toriiUrl);
+  } catch (error) {
+    blockers.push(`current public Torii surface is unavailable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (surface) {
+    if (clientConfig && !clientConfig.canonicalAuth.networkId.equals(surface.networkId)) {
+      blockers.push('local client NetworkId does not match the live Torii genesis block');
+    }
+    try {
+      assertDeploymentNetworkBinding(deployments, surface.genesisBlockHash);
+      deploymentBinding = 'matches live Torii';
+    } catch (error) {
+      deploymentBinding = 'mismatch';
+      blockers.push(error instanceof Error ? error.message : String(error));
+    }
+    try {
+      await probeConnectSession(toriiUrl, surface.networkId);
+      connect = 'available (session, app socket, and cleanup verified)';
+    } catch (error) {
+      connect = 'unavailable';
+      blockers.push(`public Connect session handshake failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  let artifactResults = [];
+  let draftResults = [];
+  if (surface && deployments.length > 0 && deploymentBinding === 'matches live Torii') {
+    artifactResults = await runDeploymentProbes(
+      deployments,
+      (deployment) => probeContractArtifact(toriiUrl, deployment)
+    );
+    appendProbeFailures(blockers, 'contract artifact probe failed for', artifactResults);
+
+    if (authority) {
+      draftResults = await runDeploymentProbes(
+        deployments,
+        (deployment) => probeContractDraft(toriiUrl, clientConfig.canonicalAuth, deployment)
+      );
+      appendProbeFailures(blockers, 'authenticated contract-call draft failed for', draftResults);
+    } else {
+      blockers.push('active contract addresses could not be verified because no canonical local authority was derived');
+    }
+  }
+
+  const artifactReady = artifactResults.filter((result) => result.ok).length;
+  const draftReady = draftResults.filter((result) => result.ok).length;
   process.stdout.write('SoraSwap local readiness\n');
   process.stdout.write(`Client config: ${clientConfigExists ? clientConfigPath : 'missing'}\n`);
   process.stdout.write(`Torii URL: ${toriiUrl}\n`);
   process.stdout.write(`Dataspace alias: ${dataspaceAlias}\n`);
   process.stdout.write(`Dataspace ID: ${dataspaceId}\n`);
-  process.stdout.write(`Torii health: ${health}\n`);
-  process.stdout.write(`Expected local deployments: ${expectedContracts.length}\n`);
-  process.stdout.write(`Resolved contract aliases: ${resolvedContracts.length}\n`);
-  process.stdout.write(`Live contract aliases: ${resolvedContracts.length > 0 ? resolvedContracts.map((entry) => entry.contractAlias).join(', ') : 'none'}\n`);
+  process.stdout.write(`Authority: ${authority || 'unavailable'}\n`);
+  process.stdout.write(`Torii health: ${surface?.health || 'unavailable'}\n`);
+  process.stdout.write(`Torii readiness: ${surface?.readiness || 'unavailable'}\n`);
+  process.stdout.write(`Torii API version: ${surface?.apiVersion || 'unavailable'}\n`);
+  process.stdout.write(`Live NetworkId: ${surface?.networkIdLiteral || 'unavailable'}\n`);
+  process.stdout.write(`Deployment binding: ${deploymentBinding}\n`);
+  process.stdout.write(`Connect public handshake: ${connect}\n`);
+  process.stdout.write(`Expected local deployments: ${deployments.length}\n`);
+  process.stdout.write(`Published contract artifacts: ${artifactReady}/${deployments.length}\n`);
+  process.stdout.write(`Active draft-ready contracts: ${draftReady}/${deployments.length}\n`);
   process.stdout.write('\n');
 
-  if (!clientConfigExists) {
-    process.stdout.write(`Blocker: local client config is missing at ${clientConfigPath}.\n`);
+  if (blockers.length === 0) {
+    process.stdout.write('Ready: every current public route and deployment-bound draft probe passed.\n');
+    return;
   }
-  if (fetchError) {
-    process.stdout.write(`Blocker: could not query local Torii: ${fetchError}.\n`);
+  for (const blocker of blockers) {
+    process.stdout.write(`Blocker: ${blocker}.\n`);
   }
-  if (expectedContracts.length === 0) {
-    process.stdout.write(`Blocker: no local deployment records were found in ${localManifestDir}.\n`);
-  }
-  if (missingContracts.length > 0) {
-    process.stdout.write(`Blocker: unresolved live contract aliases: ${missingContracts.map((entry) => entry.contractAlias).join(', ')}.\n`);
-  }
-  if (mismatchedContracts.length > 0) {
-    process.stdout.write(`Blocker: aliases resolved to an address other than the deployment record: ${mismatchedContracts.map((entry) => entry.contractAlias).join(', ')}.\n`);
-  }
+  process.exitCode = 1;
 };
 
 await main();

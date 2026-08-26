@@ -1,17 +1,13 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
-  buildConnectTokenProtocol,
-  buildConnectWebSocketUrl,
-  createConnectPreview,
-  registerConnectSession,
-  resolveConnectLaunchUri,
   SORASWAP_CONNECT_PERMISSIONS,
+  createRegisteredConnectSession,
+  resolveWalletConnectLaunchUri,
   shouldAllowInsecureConnectWebSocket,
-  toBase64Url
 } from '@/services/connect';
-import { TAIRA_NETWORK_ID } from '@/services/env';
 
 const originalFetch = globalThis.fetch;
+const NETWORK_ID = 'hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0';
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
@@ -19,16 +15,6 @@ afterEach(() => {
 });
 
 describe('connect helpers', () => {
-  test('encodes base64url without padding', () => {
-    expect(toBase64Url(new Uint8Array([255, 0, 254]))).toBe('_wD-');
-  });
-
-  test('builds websocket urls from torii base urls', () => {
-    expect(buildConnectWebSocketUrl('https://taira.sora.org', 'sid123', 'app')).toBe(
-      'wss://taira.sora.org/v1/connect/ws?sid=sid123&role=app'
-    );
-  });
-
   test('only allows insecure connect sockets for loopback dev endpoints', () => {
     expect(shouldAllowInsecureConnectWebSocket('http://127.0.0.1:8080')).toBe(true);
     expect(shouldAllowInsecureConnectWebSocket('http://localhost:8080')).toBe(true);
@@ -37,98 +23,101 @@ describe('connect helpers', () => {
     expect(shouldAllowInsecureConnectWebSocket('http://torii.example')).toBe(false);
   });
 
-  test('creates an SDK preview bound to the exact NetworkId', () => {
-    const preview = createConnectPreview(TAIRA_NETWORK_ID, 'https://taira.sora.org');
-
-    expect(preview.networkId.toString()).toBe(TAIRA_NETWORK_ID);
-    expect(preview.sidBase64Url).toMatch(/^[A-Za-z0-9_-]+$/);
-    expect(preview.sidBytes).toHaveLength(32);
-    expect(preview.nonce).toHaveLength(16);
-    expect(preview.appKeyPair.privateKey).toHaveLength(32);
-    expect(preview.appKeyPair.publicKey).toHaveLength(32);
-    expect(preview.walletUri).toContain(`sid=${preview.sidBase64Url}`);
-    expect(preview.walletUri).toContain('network_id=hash%3A');
-    expect(preview.wsUrl).toBe(
-      `wss://taira.sora.org/v1/connect/ws?sid=${preview.sidBase64Url}&role=app`
-    );
-  });
-
-  test('registers the complete canonical preview identity', async () => {
-    const preview = createConnectPreview(TAIRA_NETWORK_ID, 'https://taira.sora.org');
-    const tokens = {
-      app: 'a'.repeat(43),
-      wallet: 'b'.repeat(43),
-      management: 'c'.repeat(43),
-      relay: 'd'.repeat(43)
-    };
-    const connectUri = (role: 'app' | 'wallet', token: string) => {
-      const params = new URLSearchParams({
-        sid: preview.sidBase64Url,
-        network_id: preview.networkId.toString(),
-        app_pk: toBase64Url(preview.appKeyPair.publicKey),
-        nonce: toBase64Url(preview.nonce),
-        node: 'https://taira.sora.org',
-        v: '1',
-        role,
-        token,
-        relay: tokens.relay
+  test('registers one exact-network session without exposing app credentials to UI state', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as Record<string, string>;
+      const tokenApp = 'a'.repeat(43);
+      const tokenWallet = 'b'.repeat(43);
+      const tokenManagement = 'c'.repeat(43);
+      const tokenRelay = 'd'.repeat(43);
+      const uri = (role: 'app' | 'wallet', token: string) => {
+        const params = new URLSearchParams({
+          sid: request.sid,
+          network_id: request.network_id,
+          app_pk: request.app_pk,
+          nonce: request.nonce,
+          node: request.node,
+          v: '1',
+          role,
+          token,
+          relay: tokenRelay,
+        });
+        return `iroha://connect?${params.toString()}`;
+      };
+      return new Response(JSON.stringify({
+        sid: request.sid,
+        network_id: request.network_id,
+        app_pk: request.app_pk,
+        nonce: request.nonce,
+        wallet_uri: uri('wallet', tokenWallet),
+        app_uri: uri('app', tokenApp),
+        token_app: tokenApp,
+        token_wallet: tokenWallet,
+        token_management: tokenManagement,
+        token_relay: tokenRelay,
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
       });
-      return `iroha://connect?${params}`;
-    };
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          sid: preview.sidBase64Url,
-          network_id: preview.networkId.toString(),
-          app_pk: toBase64Url(preview.appKeyPair.publicKey),
-          nonce: toBase64Url(preview.nonce),
-          wallet_uri: connectUri('wallet', tokens.wallet),
-          app_uri: connectUri('app', tokens.app),
-          token_app: tokens.app,
-          token_wallet: tokens.wallet,
-          token_management: tokens.management,
-          token_relay: tokens.relay
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      )
-    );
+    });
     globalThis.fetch = fetchMock;
 
-    const response = await registerConnectSession(
+    const registered = await createRegisteredConnectSession(
       'https://taira.sora.org',
-      preview,
+      NETWORK_ID,
       'https://taira.sora.org'
     );
 
-    const request = fetchMock.mock.calls[0];
-    expect(request?.[0]?.toString()).toBe('https://taira.sora.org/v1/connect/session');
-    expect(JSON.parse(String(request?.[1]?.body))).toEqual({
-      sid: preview.sidBase64Url,
-      network_id: TAIRA_NETWORK_ID,
-      app_pk: toBase64Url(preview.appKeyPair.publicKey),
-      nonce: toBase64Url(preview.nonce),
-      node: 'https://taira.sora.org'
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]?.toString()).toBe('https://taira.sora.org/v1/connect/session');
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(body).toMatchObject({
+      network_id: NETWORK_ID,
+      node: 'https://taira.sora.org',
     });
-    expect(response.token_app).toBe(tokens.app);
+    expect(body.sid).toBe(registered.preview.sid);
+    expect(body.app_pk).toBe(registered.sdkResponse.app_pk);
+    expect(registered.preview.publicKeyHex).toHaveLength(64);
+    expect(registered.preview.walletUri).toContain(`sid=${registered.preview.sid}`);
+    expect(registered.preview.wsUrl).toBe(
+      `wss://taira.sora.org/v1/connect/ws?sid=${registered.preview.sid}&role=app`
+    );
+    expect(registered.preview).not.toHaveProperty('privateKeyHex');
+    expect(registered.response).toEqual({
+      sid: registered.preview.sid,
+      wallet_uri: expect.stringContaining('role=wallet')
+    });
+    expect(registered.response).not.toHaveProperty('token_app');
+    expect(registered.response).not.toHaveProperty('token_management');
+    expect(registered.sdkResponse.token_app).toBe('a'.repeat(43));
   });
 
-  test('prefers canonical session deeplinks', () => {
-    expect(
-      resolveConnectLaunchUri(
-        'wallet',
-        { walletUri: 'iroha://connect?sid=preview', appUri: 'iroha://connect?sid=preview-app' },
-        { wallet_uri: 'iroha://connect?sid=session', app_uri: 'iroha://connect?sid=session-app' }
+  test('rejects retired UUID chain identifiers', async () => {
+    await expect(
+      createRegisteredConnectSession(
+        'https://taira.sora.org',
+        '809574f5-fee7-5e69-bfcf-52451e42d50f'
       )
-    ).toBe('iroha://connect?sid=session');
+    ).rejects.toThrow(/NetworkId/i);
   });
 
-  test('encodes websocket protocol tokens for browser sockets', () => {
-    expect(buildConnectTokenProtocol('token-app')).toBe('iroha-connect.token.v1.dG9rZW4tYXBw');
+  test('resolves the wallet launch URI from the registered session', () => {
+    expect(
+      resolveWalletConnectLaunchUri(
+        {
+          walletUri: 'iroha://connect?sid=preview'
+        },
+        {
+          wallet_uri: 'iroha://connect?sid=session&role=wallet&token=wallet-token'
+        }
+      )
+    ).toBe('irohaconnect://connect?sid=session&role=wallet&token=wallet-token');
   });
 
-  test('requests only transaction signing and canonical Torii raw signing', () => {
+  test('requests only transaction signing and exact canonical Torii signing', () => {
     expect(SORASWAP_CONNECT_PERMISSIONS).toEqual({
       methods: ['sign_transaction', 'sign_raw'],
+      events: [],
       resources: ['iroha:torii:canonical-request:v1']
     });
   });

@@ -4,43 +4,36 @@ import type { RuntimeSnapshot } from '@/types';
 
 export const useToriiRuntime = (
   toriiUrl: MaybeRefOrGetter<string>,
-  dataspaceAlias: MaybeRefOrGetter<string>,
-  dataspaceId: MaybeRefOrGetter<string>,
   refreshMs: MaybeRefOrGetter<number>
 ) => {
   const snapshot = ref<RuntimeSnapshot>({
-    version: null,
-    contracts: null,
+    endpoint: null,
     lastUpdatedAt: null
   });
   const loading = ref(true);
   const error = ref<string | null>(null);
   let timer: number | null = null;
+  let requestGeneration = 0;
 
   const refresh = async () => {
+    const generation = ++requestGeneration;
     const currentToriiUrl = toValue(toriiUrl);
-    const currentDataspaceAlias = toValue(dataspaceAlias);
-    const currentDataspaceId = toValue(dataspaceId);
     try {
       loading.value = snapshot.value.lastUpdatedAt === null;
       error.value = null;
-      const [version, contracts] = await Promise.all([
-        toriiClient.fetchApiVersion(currentToriiUrl),
-        toriiClient.fetchContractInstances(
-          currentToriiUrl,
-          currentDataspaceAlias,
-          currentDataspaceId
-        )
-      ]);
+      const endpoint = await toriiClient.probeEndpoint(currentToriiUrl);
+      if (generation !== requestGeneration) return;
       snapshot.value = {
-        version,
-        contracts,
+        endpoint,
         lastUpdatedAt: Date.now()
       };
     } catch (caught) {
+      if (generation !== requestGeneration) return;
       error.value = caught instanceof Error ? caught.message : String(caught);
     } finally {
-      loading.value = false;
+      if (generation === requestGeneration) {
+        loading.value = false;
+      }
     }
   };
 
@@ -56,8 +49,11 @@ export const useToriiRuntime = (
   };
 
   watch(
-    () => [toValue(toriiUrl), toValue(dataspaceAlias), toValue(dataspaceId)] as const,
+    () => toValue(toriiUrl),
     () => {
+      requestGeneration += 1;
+      snapshot.value = { endpoint: null, lastUpdatedAt: null };
+      error.value = null;
       void refresh();
     },
     { immediate: true }
@@ -72,6 +68,7 @@ export const useToriiRuntime = (
   );
 
   onBeforeUnmount(() => {
+    requestGeneration += 1;
     if (timer !== null) {
       window.clearInterval(timer);
       timer = null;

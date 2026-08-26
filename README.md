@@ -1,35 +1,34 @@
 # SoraSwap Web
 
-SoraSwap Web is the Vue 3 frontend for the SoraSwap DEX on Sora Nexus. It keeps the six-tab Tonswap shell, replaces TON-specific services with direct Torii reads, and targets IPFS deployment without middleware or centralized servers.
+SoraSwap Web is the Vue 3 frontend for the SoraSwap DEX on Sora Nexus. Its first release targets the Taira testnet and the `universal` dataspace. It keeps the six-tab Tonswap shell, replaces TON-specific services with direct Torii reads, and deploys as a static SoraFS/IPFS bundle without middleware or centralized servers.
 
 ## Current scope
 
-- Direct runtime reads from Torii: the current API version, contract-alias state discovery, account assets, account transactions, bridge finality, and transfer-only SCCP proofs
+- Direct runtime reads from Torii: public endpoint health, account assets and transactions, contract state and views, pipeline status, and SCCP discovery
 - Browser-safe Iroha Connect session bootstrap for wallet pairing
-- Connect preview, registration, encrypted session handling, approval, and transaction signing come from the sibling `@iroha/iroha-js/connect-browser` entry point
-- Runtime-configurable Torii endpoint, exact `NetworkId`, dataspace alias/id pair, and poll interval with TAIRA/local presets persisted in browser storage
-- Generated SoraSwap manifest registry synced from `../soraswap` so the frontend can compare runtime discovery against expected contract metadata
+- Connect bootstrap, approval verification, exact-network canonical request authorization, and transaction signing come from the browser-safe sibling `@iroha/iroha-js` Connect client
+- Runtime-configurable Torii endpoint and poll interval with TAIRA/local presets persisted in browser storage; the endpoint NetworkId is proven from block 1
+- Deployment-evidence SoraSwap release registry with an explicit unavailable state; no network or contract identifiers are shipped when current evidence is absent
 - Sora-specific red/black/white UI, hash-routing support, and IPFS-friendly asset resolution
-- Capability-gated execution surfaces for Spot, Perps, Options, Launchpad, DeFi, and Crosschain
+- Capability-gated execution surfaces for Spot, Perps, Options, Launchpad, and DeFi, plus the current transfer-only Crosschain SCCP surface
 
 ## Important status
 
-The browser execution path uses SDK-managed Connect `signRaw` authorization for exact-network canonical Torii requests, including contract views, call preparation/submission, and SCCP proof preparation/submission. Prepared transaction payloads are signed separately with Connect `signTransaction`, then monitored through the current pipeline-status API. The app verifies that every returned signing prehash is the canonical marked Iroha hash of the corresponding payload before asking the wallet to sign.
+The browser execution path uses SDK-managed Connect `signRaw` authorization for exact-network canonical Torii requests, including contract views, call preparation/submission, and SCCP proof preparation/submission. It rejects drafts that do not match the release registry's exact address, code hash, ABI hash, dataspace, and entrypoint. Prepared transaction payloads are signed separately with Connect `signTransaction`, after the app verifies the returned signing prehash, and are monitored through the current pipeline-status API.
 
-The frontend prefers deployment-backed contract addresses from `../soraswap/deployments/<env>/*.deploy.json`. When the current sibling deployment root has no live deploy records, registry sync falls back to compiled manifests and disables live write targeting until fresh deploy evidence exists.
+Crosschain exposes only the current transfer-oriented SCCP surface. Retired governance and burn-bundle protocols are not treated as product APIs.
+
+The frontend accepts only deployment-backed contract addresses from `../soraswap/deployments/<env>/*.deploy.json`. The registry is pinned to the deployment records' genesis-derived NetworkId, so evidence from a previous testnet reset disables contract reads and writes. Registry sync fails when deployment or chain-fingerprint evidence is absent; it never turns compiled artifacts into executable targets.
 
 ## Environment
 
 Copy `.env.example` to `.env.local` if you need build-time defaults.
 
-The More tab can override the runtime endpoint, dataspace, Connect `NetworkId`, app URL, and refresh interval without rebuilding the IPFS bundle.
+The release is bound to the `universal` dataspace. The More tab can override the runtime endpoint, app URL, and refresh interval without rebuilding the IPFS bundle. The browser derives the endpoint NetworkId from Torii block 1; neither chain identity nor dataspace is user-entered.
 
 Default values:
 
 - `VITE_TORII_URL=https://taira.sora.org`
-- `VITE_SORASWAP_DATASPACE_ALIAS=universal`
-- `VITE_SORASWAP_DATASPACE_ID=0`
-- `VITE_CONNECT_NETWORK_ID=hash:82531CE8EAE8BFF6BEECA4698BFD13A3BC8BEC5F0EE0D23D428C97FC17AB0F3B#3E94`
 - `VITE_CONNECT_APP_NAME=SoraSwap`
 
 ## Commands
@@ -39,6 +38,8 @@ Default values:
 - `npm run sync:registry`
 - `npm run doctor:local`
 - `npm run doctor:testnet`
+- `npm run prepare:taira-registry`
+- `npm run verify:taira-release`
 - `npm run build:iroha-cli`
 - `npm run compile:soraswap`
 - `npm run verify:local:drafts`
@@ -49,6 +50,10 @@ Default values:
 - `npm run test`
 - `npm run build`
 - `npm run build:ipfs`
+- `npm run taira:package`
+- `npm run taira:proposal`
+- `npm run taira:publish`
+- `npm run taira:probe`
 - `npm run ipfs:publish`
 - `npm run preview`
 
@@ -59,7 +64,31 @@ The repo now has the same publish workflow shape as `../tonswap_web`.
 - `yarn ipfs:publish` or `npm run ipfs:publish` builds with `VITE_BASE=./`, adds `dist/` to IPFS, and prints the CID plus local gateway and `dweb.link` URLs.
 - The script uses your writable `~/.ipfs` repo if available. Otherwise it falls back to a repo-local `.ipfs/` directory and will start a local daemon if needed.
 - Optional IPNS publish is enabled when an `ipfs` key named `soraswap-web` exists locally. Override that with `IPFS_IPNS_KEY_NAME=<name>`, or force the printed IPNS id with `IPFS_IPNS_KEY_ID=<peer-id>`.
-- Runtime Nexus settings still come from the More tab, so changing TAIRA vs local Torii does not require rebuilding the IPFS bundle.
+- Runtime Nexus settings still come from the More tab. Reads can target any endpoint; a write reaches the wallet only after that endpoint returns an exact registry-matching unsigned draft.
+
+## SoraFS publish
+
+The repo now also has a CLI-first SoraFS flow aligned with the patched Taira gateway:
+
+- `npm run taira:package` first runs the full Taira release gate (exact ignored deployment evidence, atomic registry regeneration, live NetworkId, and Connect proof), then builds the static bundle, packs it into a SoraFS CAR, and writes `site.manifest.to`, `site.manifest.json`, `site.content-cid.txt`, and `site.urls.json` under `artifacts/sorafs-taira/`.
+- `npm run verify:taira-release` regenerates the registry from that evidence, proves that live Taira shares its genesis-derived NetworkId, and verifies the public Connect handshake is canonical.
+- `npm run taira:proposal` runs that release gate, then generates `site.pin-proposal.json` from the current manifest and chunk plan; Core derives the applicable epoch during submission.
+- `npm run taira:publish` runs the same gate, submits the manifest, waits for approval, and prepares the canonical provider payload. Direct storage ingest is retired, so the resulting `site.provider-ingest.json` records `awaiting_finalized_provider_assignment` until finalized-ledger provider assignment and ingest complete.
+- `npm run taira:probe` validates an available bundle through Torii and, once wildcard DNS/TLS is live, through the canonical CID host too. It is expected to fail while provider assignment or ingest remains pending.
+
+Primary browser target:
+
+- `https://<cid>.sorafs.taira.sora.org/`
+
+Torii diagnostic path (probe only, never emitted as the browser target):
+
+- `https://taira.sora.org/sorafs/cid/<cid>/`
+
+Publish prerequisites:
+- `SORAFS_AUTHORITY`
+- `SORAFS_PRIVATE_KEY_FILE` pointing to the signing key; inline private-key values are not accepted
+
+The release emits only the CID-host URL as its browser target. The Torii path is retained in probe metadata solely to diagnose storage and gateway availability.
 
 ## Repo relationships
 
@@ -69,24 +98,21 @@ The repo now has the same publish workflow shape as `../tonswap_web`.
 
 ## Registry sync
 
-`npm run sync:registry` scans the sibling `../soraswap` repo for deployment manifests. The generated registry binds the textual `universal` alias separately from its canonical numeric dataspace ID `0`; current deployment records must provide both exact fields.
+`npm run sync:registry` scans the sibling `../soraswap` repo for deployment manifests. The generated registry binds the textual `universal` alias separately from its canonical numeric dataspace ID `0`; current deployment records must provide both exact fields. The generator closes the current manifest and deployment-record schemas, writes the module atomically, and verifies the exact bytes it produced.
 
-Default resolution order:
-
-- `deployments/testnet/*.manifest.json` only when matching `*.deploy.json` files with canonical contract addresses exist
-- `artifacts/compiled/**/*.manifest.json`
+The default source is `deployments/testnet/*.manifest.json`, and every manifest must have matching `*.deploy.json` metadata with a canonical contract address.
 
 Explicit local resolution:
 
 - `SORASWAP_REGISTRY_ENV=local npm run sync:registry`
 
-Override the default selection with `SORASWAP_REGISTRY_ENV=testnet`, `SORASWAP_REGISTRY_ENV=local`, or `SORASWAP_REGISTRY_ENV=compiled` when you need a specific environment. The local verifier now uses `local` automatically.
+Choose `SORASWAP_REGISTRY_ENV=testnet` or `SORASWAP_REGISTRY_ENV=local`. The generator refuses compiled-only metadata. The local verifier selects `local` automatically.
 
-The generated output is committed at `src/generated/soraswapRegistry.ts` so the app can build without needing sibling-repo access at runtime.
+Operator-produced deployment evidence remains ignored. The committed `src/generated/soraswapRegistry.ts` is therefore an explicit unavailable registry with no stale NetworkId, hashes, aliases, or addresses. A Taira release requires that evidence through `npm run prepare:taira-registry`; `npm run verify:registry:testnet` then fails unless the generated module exactly matches it.
 
 ## Sibling verification
 
-`npm run verify:siblings` runs the full local integration chain for the neighboring repos:
+`npm run verify:siblings` refreshes and builds the neighboring dependencies, regenerates the testnet registry from exact deployment evidence, and runs Taira readiness checks:
 
 - refresh the sibling `@iroha/iroha-js` browser helper dist and local file dependency
 - build the ancestor-adjacent `../../iroha` CLI
@@ -99,8 +125,8 @@ The generated output is committed at `src/generated/soraswapRegistry.ts` so the 
 - stop any stale sibling localnet
 - start `../soraswap` local Nexus
 - deploy all local SoraSwap contracts
-- execute the local `n3x.n3x_hub.quote_mint` smoke call
-- verify the current prepare, payload-hash validation, local detached signature, and submit flow directly against local Torii
+- execute a no-write `n3x.n3x_hub.main` smoke call through the contract-call path
+- verify canonical request authorization, deployment binding, payload-hash validation, detached signing, submission, and pipeline finality directly against local Torii
 - refresh the frontend registry and report local readiness
 
-`npm run doctor:local` reads the generated sibling localnet config, checks Torii health, and resolves every deployment-backed contract alias through `/v1/contracts/state`, including exact address matching against `../soraswap/deployments/local`.
+`npm run doctor:local` reads the generated sibling localnet config, verifies the current public Torii and Connect surfaces, checks deployment evidence from `../soraswap/deployments/local`, and prepares authenticated address-bound drafts. It does not depend on retired instance-catalogue routes.

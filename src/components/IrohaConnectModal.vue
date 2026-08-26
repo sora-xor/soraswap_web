@@ -2,7 +2,7 @@
 import QRCode from 'qrcode';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { Icons } from '@/components/ui/Icons';
-import { resolveConnectLaunchUri } from '@/services/connect';
+import { resolveWalletConnectLaunchUri } from '@/services/connect';
 import type {
   AppRuntimeConfig,
   ConnectLivePhase,
@@ -24,7 +24,6 @@ interface SakuraPetal {
 
 const props = defineProps<{
   open: boolean;
-  accountId: string | null;
   connectPreview: ConnectPreview | null;
   connectResponse: ConnectSessionResponse | null;
   connectBusy: boolean;
@@ -50,12 +49,12 @@ let sakuraEmissionTimer: number | undefined;
 let sakuraSeedTimers: number[] = [];
 let sakuraRemovalTimers: number[] = [];
 
-const walletLaunchUri = computed(() => resolveConnectLaunchUri('wallet', props.connectPreview, props.connectResponse));
-const appLaunchUri = computed(() => resolveConnectLaunchUri('app', props.connectPreview, props.connectResponse));
-const sessionId = computed(() => props.connectPreview?.sidBase64Url || props.connectResponse?.sid || '');
-const approvedAccount = computed(() => props.liveConnect.approvedAccountId || props.accountId || '');
-const approvedSigningPublicKey = computed(() => props.liveConnect.approvedSigningPublicKeyHex || '');
-const walletPublicKey = computed(() => props.liveConnect.walletPublicKeyHex || '');
+const walletPairingUri = computed(() =>
+  props.connectResponse?.wallet_uri || props.connectPreview?.walletUri || ''
+);
+const walletLaunchUri = computed(() => resolveWalletConnectLaunchUri(props.connectPreview, props.connectResponse));
+const sessionId = computed(() => props.connectPreview?.sid || props.connectResponse?.sid || '');
+const approvedAccount = computed(() => props.liveConnect.approvedAccountId || '');
 const statusKind = computed<'idle' | 'creating' | 'waiting' | 'connected' | 'failed'>(() => {
   if (props.connectBusy) return 'creating';
   if (props.liveConnect.phase === 'approved') return 'connected';
@@ -90,7 +89,7 @@ function isWaitingPhase(phase: ConnectLivePhase) {
 }
 
 watch(
-  walletLaunchUri,
+  walletPairingUri,
   async (uri) => {
     const generation = ++qrGeneration;
     qrDataUrl.value = '';
@@ -295,9 +294,9 @@ onBeforeUnmount(() => {
                   <component :is="Icons.External" :size="16" />
                   Open wallet link
                 </a>
-                <button class="button is-soft" type="button" :disabled="!walletLaunchUri" @click="copy(walletLaunchUri, 'Wallet link')">
+                <button class="button is-soft" type="button" :disabled="!walletPairingUri" @click="copy(walletPairingUri, 'Pairing link')">
                   <component :is="Icons.Copy" :size="16" />
-                  Copy link
+                  Copy pairing link
                 </button>
               </div>
             </div>
@@ -317,7 +316,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="connect-session-cell">
                 <span>App public key</span>
-                <strong class="mono">{{ connectPreview ? Array.from(connectPreview.appKeyPair.publicKey, (byte) => byte.toString(16).padStart(2, '0')).join('') : '--' }}</strong>
+                <strong class="mono">{{ connectPreview?.publicKeyHex || '--' }}</strong>
               </div>
               <button class="button is-ghost" type="button" :disabled="connectBusy" @click="emit('generate-connect')">
                 <component :is="Icons.Refresh" :size="16" />
@@ -328,8 +327,6 @@ onBeforeUnmount(() => {
             <div class="connect-account-panel">
               <span>Connected account</span>
               <strong class="mono">{{ approvedAccount || 'No wallet connected' }}</strong>
-              <code v-if="approvedSigningPublicKey">Signing key: {{ approvedSigningPublicKey }}</code>
-              <code v-if="walletPublicKey">Ephemeral transport key: {{ walletPublicKey }}</code>
               <div class="connect-account-actions">
                 <button
                   class="button is-soft"
@@ -338,9 +335,6 @@ onBeforeUnmount(() => {
                   @click="useApprovedAccount"
                 >
                   Use approved wallet
-                </button>
-                <button class="button is-ghost" type="button" :disabled="!appLaunchUri" @click="copy(appLaunchUri, 'App link')">
-                  Copy app link
                 </button>
               </div>
             </div>

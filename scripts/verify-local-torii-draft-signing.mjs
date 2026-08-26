@@ -1,13 +1,13 @@
 import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  AccountAddress,
   ToriiClient,
-  publicKeyFromPrivate,
   signEd25519,
 } from '@iroha/iroha-js';
 import { browserTransactionPayloadHashHex } from '@iroha/iroha-js/browser';
-import { buildCanonicalJsonRequest, NetworkId } from '@iroha/iroha-js/canonical-request';
+import { buildCanonicalJsonRequest } from '@iroha/iroha-js/canonical-request';
+import { readCanonicalClientConfig } from './canonical-client-config.mjs';
+import { validateCurrentDeploymentRecord } from './deployment-record.mjs';
 
 const repoRoot = process.cwd();
 const gasLimit = Number(process.env.SORASWAP_SMOKE_GAS_LIMIT || 5000);
@@ -24,87 +24,13 @@ const exists = async (targetPath) => {
   }
 };
 
-const normalizeHex = (value, label) => {
-  const trimmed = String(value || '').trim().replace(/^0x/iu, '');
-  if (!trimmed || !/^[0-9a-f]+$/iu.test(trimmed) || trimmed.length % 2 !== 0) {
-    throw new Error(`${label} must be an even-length hex string`);
-  }
-  return trimmed.toUpperCase();
-};
-
-const decodeEd25519PublicKey = (literal) => {
-  const hex = normalizeHex(literal, 'account.public_key');
-  if (hex.length === 64) {
-    return Buffer.from(hex, 'hex');
-  }
-  if (hex.startsWith('ED0120') && hex.length === 70) {
-    return Buffer.from(hex.slice(6), 'hex');
-  }
-  throw new Error('account.public_key must be a raw 32-byte Ed25519 key or ed0120-prefixed multihash');
-};
-
-const decodeEd25519PrivateKey = (literal) => {
-  const hex = normalizeHex(literal, 'account.private_key');
-  if (hex.length === 64 || hex.length === 128) {
-    return Buffer.from(hex, 'hex');
-  }
-  if (hex.startsWith('802620') && hex.length === 70) {
-    return Buffer.from(hex.slice(6), 'hex');
-  }
-  throw new Error('account.private_key must be a raw 32/64-byte Ed25519 key or 802620-prefixed multihash');
-};
-
-const readConfigField = (config, pattern, label) => {
-  const match = config.match(pattern);
-  if (!match) {
-    throw new Error(`${label} is missing from ${clientConfigPath}`);
-  }
-  return match[1];
-};
-
 const readClientConfig = async () => {
   if (!(await exists(clientConfigPath))) {
     throw new Error(`local client config is missing at ${clientConfigPath}`);
   }
-
-  const config = await readFile(clientConfigPath, 'utf8');
-  const toriiUrl = readConfigField(config, /^torii_url = "([^"]+)"/mu, 'torii_url').replace(/\/+$/u, '');
-  const networkId = NetworkId.parse(
-    readConfigField(config, /^network_id = "([^"]+)"/mu, 'network_id')
-  );
-  const chainDiscriminant = Number(
-    readConfigField(
-      config,
-      /^\[account\][\s\S]*?^chain_discriminant\s*=\s*(\d+)/mu,
-      'account.chain_discriminant'
-    )
-  );
-  if (!Number.isSafeInteger(chainDiscriminant) || chainDiscriminant < 0 || chainDiscriminant > 65_535) {
-    throw new Error('account.chain_discriminant must be a u16 integer');
-  }
-  const publicKey = decodeEd25519PublicKey(
-    readConfigField(config, /^\[account\][\s\S]*?^public_key *= "([^"]+)"/mu, 'account.public_key')
-  );
-  const privateKey = decodeEd25519PrivateKey(
-    readConfigField(config, /^\[account\][\s\S]*?^private_key = "([^"]+)"/mu, 'account.private_key')
-  );
-
-  const derivedPublicKey = publicKeyFromPrivate(privateKey);
-  if (!derivedPublicKey.equals(publicKey)) {
-    throw new Error('account.private_key does not match account.public_key in the local client config');
-  }
-
-  const authority = AccountAddress.fromAccount({
-    publicKey,
-  }).toI105(chainDiscriminant);
-
-  return {
-    authority,
-    publicKey,
-    privateKey,
-    networkId,
-    toriiUrl,
-  };
+  return readCanonicalClientConfig(clientConfigPath, {
+    expectedEnvironment: 'local',
+  });
 };
 
 const fetchJson = async (target, init) => {
@@ -120,6 +46,17 @@ const fetchJson = async (target, init) => {
     throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
   }
   return response.json();
+};
+
+const probeToriiStatus = async (baseUrl) => {
+  const response = await fetch(new URL('/status', `${baseUrl}/`), {
+    headers: { Accept: 'application/x-norito' },
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`${response.status} ${response.statusText}`);
+  }
+  await response.body?.cancel();
 };
 
 const postContractCall = async ({ baseUrl, networkId, authority, privateKey, body }) => {
@@ -144,44 +81,73 @@ const resolveLocalContractDeployment = async (contractKey) => {
   }
 
   const raw = await readFile(deploymentPath, 'utf8');
-  const deployment = JSON.parse(raw);
-  const contractAlias = String(deployment.contract_alias || '').trim();
-  const contractAddress = String(deployment.contract_address || '').trim();
-  const dataspace = String(deployment.dataspace || '').trim();
-  if (!contractAlias || !contractAddress || !dataspace) {
-    throw new Error(`${deploymentPath} must contain contract_alias, contract_address, and dataspace`);
-  }
-  return { contractAlias, contractAddress, dataspace };
+  return validateCurrentDeploymentRecord(JSON.parse(raw), {
+    label: `Local deployment ${deploymentPath}`,
+    expectedEnvironment: 'local',
+    expectedContractKey: contractKey,
+  });
 };
 
-const authorityFeePayment = () => ({
+const assertDraftDeploymentBinding = (draft, deployment) => {
+  if (draft.ok !== true || draft.submitted !== false) {
+    throw new Error('expected a successful unsigned contract-call draft response');
+  }
+  if (draft.dataspace !== deployment.dataspaceAlias) {
+    throw new Error(
+      `draft dataspace ${JSON.stringify(draft.dataspace)} does not match deployment alias ${JSON.stringify(deployment.dataspaceAlias)}`
+    );
+  }
+  if (draft.contract_address !== deployment.contractAddress) {
+    throw new Error(
+      `draft contract_address ${JSON.stringify(draft.contract_address)} does not match deployment ${JSON.stringify(deployment.contractAddress)}`
+    );
+  }
+  if (draft.code_hash_hex !== deployment.codeHashHex) {
+    throw new Error(
+      `draft code_hash_hex ${JSON.stringify(draft.code_hash_hex)} does not match deployment ${JSON.stringify(deployment.codeHashHex)}`
+    );
+  }
+  if (draft.abi_hash_hex !== deployment.abiHashHex) {
+    throw new Error(
+      `draft abi_hash_hex ${JSON.stringify(draft.abi_hash_hex)} does not match deployment ${JSON.stringify(deployment.abiHashHex)}`
+    );
+  }
+
+  const receipt = draft.operation_receipt;
+  if (!receipt || typeof receipt !== 'object') {
+    throw new Error('unsigned draft did not include operation_receipt');
+  }
+  if (
+    receipt.dataspace !== deployment.dataspaceAlias
+    || receipt.entrypoint !== 'main'
+    || receipt.contract_address !== deployment.contractAddress
+    || receipt.code_hash_hex !== deployment.codeHashHex
+    || receipt.abi_hash_hex !== deployment.abiHashHex
+  ) {
+    throw new Error('unsigned draft operation_receipt does not repeat the exact deployment binding');
+  }
+};
+
+const createAuthorityFeePayment = (chargeLimits = []) => ({
   payer: 'authority',
   value: {
-    charge_limits: [],
+    charge_limits: chargeLimits,
     gas_limit: gasLimit,
   },
 });
 
-const buildQuoteMintRequest = (authority, contractAddress, creationTimeMs) => ({
+const buildSmokeRequest = (authority, contractAddress, creationTimeMs, transactionTtlMs, feePayment) => ({
   authority,
   contract_address: contractAddress,
-  entrypoint: 'quote_mint',
-  payload: {
-    usdt_in: 1,
-    usdc_in: 2,
-    kusd_in: 3,
-  },
-  fee_payment: authorityFeePayment(),
+  entrypoint: 'main',
+  payload: {},
+  fee_payment: feePayment || createAuthorityFeePayment(),
   ...(creationTimeMs ? { creation_time_ms: creationTimeMs } : {}),
+  ...(transactionTtlMs ? { transaction_ttl_ms: transactionTtlMs } : {}),
 });
 
 const validateDraft = (draft, deployment) => {
-  if (draft.ok !== true || draft.submitted !== false) {
-    throw new Error('expected a successful authenticated contract-call draft');
-  }
-  if (draft.contract_address !== deployment.contractAddress || draft.entrypoint !== 'quote_mint') {
-    throw new Error('contract-call draft is not bound to the requested contract and entrypoint');
-  }
+  assertDraftDeploymentBinding(draft, deployment);
   const transactionPayloadB64 = String(draft.transaction_payload_b64 || '');
   const signingMessageB64 = String(draft.signing_message_b64 || '');
   const transactionPayload = Buffer.from(transactionPayloadB64, 'base64');
@@ -197,7 +163,11 @@ const validateDraft = (draft, deployment) => {
   if (signingMessage.toString('hex') !== browserTransactionPayloadHashHex(transactionPayload)) {
     throw new Error('contract-call signing message is not the exact transaction-payload hash');
   }
-  return { signingMessage };
+  const quotedFeePayment = draft.operation_receipt?.fee_payment;
+  if (!quotedFeePayment) {
+    throw new Error('contract-call draft did not expose operation_receipt.fee_payment');
+  }
+  return { signingMessage, quotedFeePayment };
 };
 
 const ensureApplied = async (client, hashHex, label) => {
@@ -231,13 +201,14 @@ const main = async () => {
       `alias ${hubDeployment.contractAlias} does not resolve to ${hubDeployment.contractAddress} on ${toriiUrl}`
     );
   }
+  await probeToriiStatus(toriiUrl);
 
   const detachedDraft = await postContractCall({
     baseUrl: toriiUrl,
     networkId,
     authority,
     privateKey,
-    body: buildQuoteMintRequest(authority, hubDeployment.contractAddress),
+    body: buildSmokeRequest(authority, hubDeployment.contractAddress),
   });
   const validatedDraft = validateDraft(detachedDraft, hubDeployment);
   const detachedSignature = signEd25519(
@@ -250,12 +221,14 @@ const main = async () => {
     authority,
     privateKey,
     body: {
-      ...buildQuoteMintRequest(
+      ...buildSmokeRequest(
         authority,
         hubDeployment.contractAddress,
-        detachedDraft.creation_time_ms
+        detachedDraft.creation_time_ms,
+        detachedDraft.transaction_ttl_ms,
+        validatedDraft.quotedFeePayment
       ),
-      public_key_hex: publicKey.toString('hex').toUpperCase(),
+      public_key_hex: publicKey.toString('hex'),
       signature_b64: detachedSignature.toString('base64'),
     },
   });
@@ -268,9 +241,12 @@ const main = async () => {
   process.stdout.write(`Client config: ${clientConfigPath}\n`);
   process.stdout.write(`Torii URL: ${toriiUrl}\n`);
   process.stdout.write(`Authority: ${authority}\n`);
-  process.stdout.write(`Dataspace: ${hubDeployment.dataspace}\n`);
+  process.stdout.write(`Dataspace alias: ${hubDeployment.dataspaceAlias}\n`);
+  process.stdout.write(`Dataspace ID: ${hubDeployment.dataspaceId}\n`);
   process.stdout.write(`n3x contract alias: ${hubDeployment.contractAlias}\n`);
   process.stdout.write(`n3x contract address: ${hubDeployment.contractAddress}\n`);
+  process.stdout.write(`n3x code hash: ${hubDeployment.codeHashHex}\n`);
+  process.stdout.write(`n3x ABI hash: ${hubDeployment.abiHashHex}\n`);
   process.stdout.write(`Detached submit hash: ${detachedSubmit.tx_hash_hex}\n`);
   process.stdout.write(`Detached submit status: ${detachedStatus}\n`);
 };

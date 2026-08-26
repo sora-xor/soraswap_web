@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
   clearAssetAliasCache,
-  extractAssetDefinitionSelector,
   normalizeAssetDefinitionInput,
+  requireAssetScale,
+  resolveAssetDefinitionMetadata,
   resolveTokenAssetDefinitionId,
   resolveTokenAssetMetadata
 } from '@/services/assets';
@@ -43,9 +44,17 @@ afterEach(() => {
 });
 
 describe('asset id resolution helpers', () => {
-  test('extracts the canonical asset definition selector from an account asset id', () => {
-    expect(extractAssetDefinitionSelector('xor#universal##i105authority')).toBe('xor#universal');
-    expect(extractAssetDefinitionSelector('xor#universal')).toBe('xor#universal');
+  test('requires an explicit validated asset scale for amount conversion', () => {
+    expect(requireAssetScale({ scale: 6 }, 'Settlement asset')).toBe(6);
+    expect(() => requireAssetScale({ scale: null }, 'Settlement asset')).toThrow(
+      'Settlement asset does not expose a valid non-negative integer scale'
+    );
+    expect(() => requireAssetScale({ scale: '6' }, 'Settlement asset')).toThrow(
+      'Settlement asset does not expose a valid non-negative integer scale'
+    );
+    expect(() => requireAssetScale({ scale: -1 }, 'Settlement asset')).toThrow(
+      'Settlement asset does not expose a valid non-negative integer scale'
+    );
   });
 
   test('returns canonical asset ids unchanged', async () => {
@@ -86,6 +95,57 @@ describe('asset id resolution helpers', () => {
       '6TEAJqbb8oEPmLncoNiMRbLEK6tw'
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test('accepts grace-period aliases but rejects expired aliases as selectors', async () => {
+    const aliasResponse = (alias: string, status: 'leased_grace' | 'expired_pending_cleanup') => ({
+      alias,
+      alias_binding: {
+        alias,
+        status,
+        bound_at_ms: 1,
+        lease_expiry_ms: 2,
+        grace_until_ms: 3
+      },
+      asset_definition_id: '6qLb5RYJbzychndCXgFa9aZzjWyx',
+      asset_name: 'sale'
+    });
+    globalThis.fetch = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(
+        JSON.stringify(aliasResponse('sale#universal', 'leased_grace')),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      ))
+      .mockResolvedValueOnce(new Response(
+        JSON.stringify(aliasResponse('expired#universal', 'expired_pending_cleanup')),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      ));
+
+    await expect(
+      normalizeAssetDefinitionInput('https://taira.sora.org', 'sale#universal')
+    ).resolves.toBe('6qLb5RYJbzychndCXgFa9aZzjWyx');
+    await expect(
+      normalizeAssetDefinitionInput('https://taira.sora.org', 'expired#universal')
+    ).rejects.toThrow('not currently resolvable');
+  });
+
+  test('accepts expired-pending-cleanup binding metadata when queried by stable id', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(
+      JSON.stringify(assetDefinitionFixture({
+        alias_binding: {
+          alias: 'xor#universal',
+          status: 'expired_pending_cleanup',
+          bound_at_ms: 1,
+          lease_expiry_ms: 2,
+          grace_until_ms: 3
+        }
+      })),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    ));
+
+    await expect(resolveAssetDefinitionMetadata(
+      'https://taira.sora.org',
+      '6TEAJqbb8oEPmLncoNiMRbLEK6tw'
+    )).resolves.toMatchObject({ id: '6TEAJqbb8oEPmLncoNiMRbLEK6tw' });
   });
 
   test('surfaces a clear alias-not-found error', async () => {
@@ -146,12 +206,12 @@ describe('asset id resolution helpers', () => {
     );
   });
 
-  test('rejects inactive aliases and a mismatched Taira XOR triple', async () => {
+  test('rejects expired alias selectors and a mismatched Taira XOR triple', async () => {
     globalThis.fetch = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response(JSON.stringify(assetDefinitionFixture({
         alias_binding: {
           alias: 'xor#universal',
-          status: 'leased_grace',
+          status: 'expired_pending_cleanup',
           bound_at_ms: 1,
           lease_expiry_ms: 2,
           grace_until_ms: 3
@@ -162,7 +222,7 @@ describe('asset id resolution helpers', () => {
       })), { status: 200, headers: { 'Content-Type': 'application/json' } }));
 
     await expect(resolveTokenAssetMetadata('https://taira.sora.org', 'XOR')).rejects.toThrow(
-      'status is not current'
+      'not currently resolvable'
     );
     await expect(resolveTokenAssetMetadata('https://taira.sora.org', 'XOR')).rejects.toThrow(
       'exact permanent asset definition with scale 9'

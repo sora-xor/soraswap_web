@@ -7,10 +7,6 @@ import type {
   SccpProofRequest,
   ToriiPipelineTransactionStatus
 } from '@iroha/iroha-js';
-import type {
-  BrowserConnectSessionPreview,
-  BrowserConnectSessionResponse
-} from '@iroha/iroha-js/connect-browser';
 
 export type ViewType = 'wallet' | 'defi' | 'swap' | 'launchpad' | 'crosschain' | 'more';
 export type TradeMode = 'Spot' | 'Perps' | 'Options';
@@ -22,9 +18,6 @@ export type BridgeLookupKind = 'message' | 'proof_request' | 'finality';
 
 export interface AppRuntimeConfig {
   toriiUrl: string;
-  dataspaceAlias: string;
-  dataspaceId: string;
-  connectNetworkId: string;
   connectAppName: string;
   connectAppUrl: string;
   refreshMs: number;
@@ -34,7 +27,7 @@ export interface RuntimePreset {
   id: RuntimePresetId;
   label: string;
   description: string;
-  config: Pick<AppRuntimeConfig, 'toriiUrl' | 'dataspaceAlias' | 'dataspaceId' | 'connectNetworkId'>;
+  config: Pick<AppRuntimeConfig, 'toriiUrl'>;
 }
 
 export interface RouteState {
@@ -71,7 +64,7 @@ export interface BridgeFinalityProofBlockHeader {
   da_proof_policies_hash: string | null;
   da_commitments_hash: string | null;
   da_pin_intents_hash: string | null;
-  npos_effects_hash?: string;
+  npos_effects_hash: string | null;
   sccp_commitment_root: string | null;
   creation_time_ms: number;
   view_change_index: number;
@@ -82,21 +75,125 @@ export interface BridgeFinalityProofBlockHeader {
     conf_rules_version: number | null;
     zk_policy_hash: number[] | null;
   } | null;
-  execution_context_hash?: string;
+  execution_context_hash: string | null;
+}
+
+export interface BridgeFinalityConsensusMode {
+  mode: 'npos' | 'permissioned';
+  details: null;
+}
+
+export interface BridgeFinalityValidatorPower {
+  validator: string;
+  power: 1;
+}
+
+export interface BridgeFinalityDualQuorum {
+  min_signers: number;
+  total_power: number;
+}
+
+export interface BridgeFinalityDataAvailabilityLayout {
+  encoding: {
+    encoding: 'reed_solomon16';
+    details: null;
+  };
+  chunk_size_bytes: number;
+  data_shards: number;
+  parity_shards: number;
+  max_payload_size_bytes: number;
+  max_chunk_count: number;
+}
+
+export interface BridgeFinalityBlockSubject {
+  parent_block_hash: string | null;
+  block_hash: string;
+  payload_hash: string;
+}
+
+export interface BridgeFinalityConsensusRound {
+  context_id: [string];
+  height: number;
+  view: number;
+}
+
+export interface BridgeFinalityExecutionCommitment {
+  parent_state_root: string;
+  post_state_root: string;
+  ordinary_writes_root: string;
+  topup_anchor_root: string | null;
+  topup_anchor_count: number;
+  native_amx_application_manifest_version: 1;
+  native_amx_application_manifest_root: string;
+  native_amx_application_manifest_count: number;
+  lane_finality_manifest: {
+    root: string;
+    leaf_count: number;
+  } | null;
+  merge_carrier: {
+    version: 1;
+    entry_hash: string;
+  } | null;
+  executed_block_wire_len: number;
+  executed_block_wire_hash: string;
+}
+
+export interface BridgeFinalityCommitQuorumCertificate {
+  round: BridgeFinalityConsensusRound;
+  proposal_round: BridgeFinalityConsensusRound;
+  phase: {
+    phase: 'commit';
+    details: null;
+  };
+  subject: BridgeFinalityBlockSubject;
+  execution_commitment: BridgeFinalityExecutionCommitment;
+  signers: number[];
+  aggregate_signature: number[];
+}
+
+export interface BridgeFinalityNextEpochSnapshot {
+  epoch: number;
+  epoch_end_height: number;
+  mode: BridgeFinalityConsensusMode;
+  roster: BridgeFinalityValidatorPower[];
+  validator_set_pops: number[][];
+  quorum: BridgeFinalityDualQuorum;
+  leader_seed: number[];
+}
+
+export interface BridgeFinalitySnapshotBootstrapAnchor {
+  snapshot_height: number;
+  snapshot_block_hash: string;
+  snapshot_block_creation_time_ms: number;
+  snapshot_state_hash: string;
+}
+
+export interface BridgeFinalityHeightContext {
+  network_id: string;
+  protocol_version: 4;
+  height: number;
+  epoch: number;
+  epoch_end_height: number;
+  next_epoch_snapshot: BridgeFinalityNextEpochSnapshot | null;
+  mode: BridgeFinalityConsensusMode;
+  parent_commit_qc: BridgeFinalityCommitQuorumCertificate | null;
+  snapshot_bootstrap: BridgeFinalitySnapshotBootstrapAnchor | null;
+  roster: BridgeFinalityValidatorPower[];
+  quorum: BridgeFinalityDualQuorum;
+  nexus_amx_context_hash: string;
+  execution_policy_hash: string;
+  da_layout: BridgeFinalityDataAvailabilityLayout;
+  leader_seed: number[];
 }
 
 export interface BridgeFinalityArtifactResponse {
   format_version: 4;
   protocol_version: 4;
   height: number;
-  height_context: Record<string, unknown>;
-  subject: {
-    block_hash: string;
-    parent_block_hash?: string;
-    payload_hash: string;
-  };
+  height_context: BridgeFinalityHeightContext;
+  subject: BridgeFinalityBlockSubject;
   block_hash: string;
-  commit_qc: Record<string, unknown>;
+  commit_qc: BridgeFinalityCommitQuorumCertificate;
   validator_set_pops: number[][];
 }
 
@@ -121,58 +218,55 @@ export type SccpProofRequestResponse = SccpProofRequest;
 export type BridgeProofSubmitRequest = SccpBridgeProofSubmitPayload;
 export type BridgeProofSubmitResponse = SccpBridgeSubmitResponse;
 
-export interface ContractInstance {
-  contract_key: string;
-  contract_alias: string;
-  contract_address: string;
-}
-
-export type RegistrySourceEnv = 'testnet' | 'local' | 'compiled';
+export type RegistrySourceEnv = 'testnet' | 'local';
 
 export interface SoraswapRegistryEntry {
   moduleId: string;
   contractKey: string;
   contractAlias: string;
+  contractAddress: string;
+  dataspaceAlias: string;
+  dataspaceId: string;
   codeHashHex: string;
   abiHashHex: string;
   entrypoints: string[];
   sourcePath: string;
 }
 
-export interface SoraswapContractRegistry {
+export interface ReadySoraswapContractRegistry {
+  status: 'ready';
   sourceEnv: RegistrySourceEnv;
+  networkId: string;
   generatedAt: string;
   sourceRoot: string;
-  dataspaceAlias: string;
-  dataspaceId: string;
   contracts: SoraswapRegistryEntry[];
 }
 
+export interface UnavailableSoraswapContractRegistry {
+  status: 'unavailable';
+  sourceEnv: RegistrySourceEnv;
+  reason: 'current-deployment-evidence-required';
+  contracts: [];
+}
+
+export type SoraswapContractRegistry =
+  | ReadySoraswapContractRegistry
+  | UnavailableSoraswapContractRegistry;
+
 export interface RegistryCoverageSummary {
-  expectedTotal: number;
-  discoveredTotal: number;
-  verifiedTotal: number;
-  missingContractAliases: string[];
+  status: SoraswapContractRegistry['status'];
+  networkId: string | null;
+  networkMatches: boolean;
+  manifestTotal: number;
+  configuredRoleTotal: number;
+  missingContractKeys: string[];
 }
 
 export interface ModuleRegistrySummary {
   moduleId: string;
-  expectedTotal: number;
-  discoveredTotal: number;
-  verifiedTotal: number;
-}
-
-export interface ContractInstancesResponse {
-  dataspaceAlias: string;
-  dataspaceId: string;
-  instances: ContractInstance[];
-  total: number;
-  offset: number;
-  limit: number;
-}
-
-export interface ApiVersion {
-  version: string;
+  networkMatches: boolean;
+  requiredRoleTotal: number;
+  configuredRoleTotal: number;
 }
 
 export interface AccountAssetItem {
@@ -212,8 +306,13 @@ export interface AccountTransactionPage {
 }
 
 export interface RuntimeSnapshot {
-  version: ApiVersion | null;
-  contracts: ContractInstancesResponse | null;
+  endpoint: {
+    healthy: true;
+    ready: true;
+    latencyMs: number;
+    genesisHashHex: string;
+    networkId: string;
+  } | null;
   lastUpdatedAt: number | null;
 }
 
@@ -226,8 +325,19 @@ export interface WatchAccountState {
   lastLoadedAt: number | null;
 }
 
-export type ConnectPreview = BrowserConnectSessionPreview;
-export type ConnectSessionResponse = BrowserConnectSessionResponse;
+export interface ConnectPreview {
+  sid: string;
+  publicKeyHex: string;
+  walletUri: string;
+  wsUrl: string;
+  createdAt: number;
+}
+
+export interface ConnectSessionResponse {
+  sid: string;
+  wallet_uri: string;
+}
+
 export type ConnectSocketState = 'closed' | 'opening' | 'open';
 export type ConnectLivePhase =
   | 'idle'
@@ -244,8 +354,7 @@ export interface LiveConnectState {
   socketState: ConnectSocketState;
   sessionId: string | null;
   approvedAccountId: string | null;
-  approvedSigningPublicKeyHex: string | null;
-  walletPublicKeyHex: string | null;
+  signingPublicKeyHex: string | null;
   pendingRequest: boolean;
   lastError: string | null;
   lastUpdatedAt: number | null;
@@ -266,14 +375,18 @@ export interface ModuleSpec {
   capability: string;
 }
 
+export type FeePaymentIntent = NoritoFeePaymentIntent;
+
 export interface ContractCallDraftRequest {
   authority: string;
-  contract_alias: string;
+  contract_address: string;
   entrypoint: string;
   payload?: Record<string, unknown> | null;
   creation_time_ms?: number;
   transaction_ttl_ms?: number;
   fee_payment: NoritoFeePaymentIntent;
+  public_key_hex?: string;
+  signature_b64?: string;
 }
 
 export interface ContractCallSubmitRequest extends ContractCallDraftRequest {
@@ -284,14 +397,14 @@ export interface ContractCallSubmitRequest extends ContractCallDraftRequest {
 
 export interface ContractViewRequest {
   authority: string;
-  contract_alias: string;
+  contract_address: string;
   entrypoint: string;
   payload?: Record<string, unknown> | null;
   gas_limit: number;
 }
 
 export interface ContractStateQuery {
-  contract_alias: string;
+  contract_address: string;
   path?: string;
   paths?: string;
   prefix?: string;
@@ -302,6 +415,15 @@ export interface ContractStateQuery {
 }
 
 export type ContractCallResponse = IrohaContractCallResponse;
+
+export interface ContractCallSubmissionResponse extends ContractCallResponse {
+  submitted: true;
+  tx_hash_hex: string;
+  pipeline_status: PipelineTransactionStatusResponse;
+  entrypoint_hash_hex: string;
+  transaction_payload_b64: null;
+  signing_message_b64: null;
+}
 
 export interface DetachedSignablePayload {
   transaction_payload_b64?: string | null;
@@ -398,9 +520,10 @@ export interface CoverManagerConfig {
 
 export interface LiveLaunchpadSale {
   id: string;
+  ownerAccountId: string;
   saleAssetId: string;
   paymentAssetId: string;
-  treasuryAccountId: string | null;
+  treasuryAccountId: string;
   unitPrice: string;
   softCap: string;
   hardCap: string;
@@ -431,9 +554,7 @@ export interface LiveLaunchpadAllocation {
 
 export interface LiveOptionSeries {
   id: string;
-  underlyingAssetId: string;
   settlementAssetId: string;
-  treasuryAccountId: string | null;
   kind: string;
   maxNotional: string;
   openNotional: string;
@@ -441,15 +562,10 @@ export interface LiveOptionSeries {
   collateralMultiplierBps: string;
   status: string;
   settlementReady: boolean;
-  strikePrice: string;
-  premium: string;
+  strikeBps: string;
+  premiumBps: string;
   expirySlot: string;
   active: boolean;
-  ticketsIssued: string;
-  ticketsExercised: string;
-  ticketsVoided: string;
-  collateralInventory: string;
-  collateralReserved: string;
 }
 
 export interface LiveOptionTicket {
@@ -460,13 +576,13 @@ export interface LiveOptionTicket {
   status: string;
   active: boolean;
   premiumPaid: string;
-  contracts: string;
   notional: string;
-  collateralReserved: string;
   collateralLocked: string;
-  payoutPaid: string;
   recordedPayout: string;
   settlementReady: boolean;
+  lastOracleMarkBps: string;
+  lastOracleSlot: string;
+  lastAttestationHash: string;
 }
 
 export interface LivePerpsPosition {
@@ -474,7 +590,6 @@ export interface LivePerpsPosition {
   ownerAccountId: string;
   marketId: string;
   size: string;
-  collateral: string;
   margin: string;
   entryPrice: string;
   markPrice: string;
@@ -497,27 +612,20 @@ export interface LiveFarmPosition {
 
 export interface LiveCoverPolicy {
   id: string;
-  settlementAssetId: string;
-  vaultAccountId: string | null;
-  ownerAccountId: string | null;
+  ownerAccountId: string;
   lowerBound: string;
   upperBound: string;
   payoutAmount: string;
-  durationSlots: string;
   monitoringWindowSlots: string;
   requiredObservations: string;
-  payoutBps: string;
-  premium: string;
-  notional: string;
   coveredNotional: string;
   premiumPaid: string;
   registrationSlot: string;
   breachElapsed: string;
   observationCount: string;
-  lastObservationSlot: string;
+  lastOracleSlot: string;
   lastObservedPrice: string;
   claimPayout: string;
-  claimCount: string;
   status: string;
   active: boolean;
   expired: boolean;
@@ -577,24 +685,25 @@ export interface AssetDefinitionResponse {
   alias_binding?: AssetAliasBinding;
 }
 
-export type PipelineStatusScope = 'local' | 'global';
+export type PipelineStatusScope = ToriiPipelineTransactionStatus['scope'];
 export type PipelineTransactionKind = 'Queued' | 'Approved' | 'Committed' | 'Applied' | 'Rejected' | 'Expired';
+export type PipelineStatusOutcome = 'pending' | 'succeeded' | 'failed';
 export type PipelineTransactionStatusResponse = ToriiPipelineTransactionStatus;
 
 export interface PipelineStatusPollResult {
   status: PipelineTransactionStatusResponse | null;
-  completed: boolean;
+  outcome: PipelineStatusOutcome;
   attempts: number;
 }
 
 export interface ContractCallSubmitResult {
   response: ContractCallResponse;
   pipelineStatus: PipelineTransactionStatusResponse | null;
-  pipelineCompleted: boolean;
+  pipelineOutcome: PipelineStatusOutcome;
 }
 
 export interface BridgeProofSubmitResult {
   response: BridgeProofSubmitResponse;
   pipelineStatus: PipelineTransactionStatusResponse | null;
-  pipelineCompleted: boolean;
+  pipelineOutcome: PipelineStatusOutcome;
 }

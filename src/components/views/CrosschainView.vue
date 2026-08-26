@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { BRIDGE_DOMAINS, bridgeDomainLabel, normalizeBridgeHeight, normalizeBridgeMessageId, readBridgeLookupHistory, rememberBridgeLookup } from '@/services/bridge';
 import { shorten } from '@/services/format';
 import { toriiClient } from '@/services/torii';
@@ -40,6 +40,9 @@ const finalityError = ref<string | null>(null);
 const submitBusy = ref(false);
 const submitError = ref<string | null>(null);
 const submitResult = ref<BridgeProofSubmitResult | null>(null);
+let lookupGeneration = 0;
+let finalityGeneration = 0;
+let submitGeneration = 0;
 
 const transfer = computed<Record<string, unknown> | null>(() => {
   const payload = messageBundle.value?.payload;
@@ -61,6 +64,7 @@ const pushHistory = (record: BridgeLookupRecord) => {
 };
 
 const lookupMessage = async () => {
+  const generation = ++lookupGeneration;
   lookupBusy.value = true;
   lookupError.value = null;
   messageBundle.value = null;
@@ -72,6 +76,7 @@ const lookupMessage = async () => {
       toriiClient.fetchSccpMessageBundle(props.toriiUrl, messageId),
       toriiClient.fetchSccpProofRequest(props.toriiUrl, messageId)
     ]);
+    if (generation !== lookupGeneration) return;
     if (!nextBundle || !nextRequest) {
       throw new Error(`No complete SCCP transfer proof material was found for ${messageId}.`);
     }
@@ -96,13 +101,15 @@ const lookupMessage = async () => {
       lookedUpAt: Date.now()
     });
   } catch (caught) {
+    if (generation !== lookupGeneration) return;
     lookupError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    lookupBusy.value = false;
+    if (generation === lookupGeneration) lookupBusy.value = false;
   }
 };
 
 const lookupFinality = async () => {
+  const generation = ++finalityGeneration;
   finalityBusy.value = true;
   finalityError.value = null;
   finalityProof.value = null;
@@ -113,6 +120,7 @@ const lookupFinality = async () => {
       toriiClient.fetchBridgeFinality(props.toriiUrl, height),
       toriiClient.fetchBridgeFinalityBundle(props.toriiUrl, height)
     ]);
+    if (generation !== finalityGeneration) return;
     if (!nextProof || !nextBundle) throw new Error(`No bridge finality proof was found at height ${height}.`);
     finalityProof.value = nextProof;
     finalityBundle.value = nextBundle;
@@ -125,13 +133,15 @@ const lookupFinality = async () => {
       lookedUpAt: Date.now()
     });
   } catch (caught) {
+    if (generation !== finalityGeneration) return;
     finalityError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    finalityBusy.value = false;
+    if (generation === finalityGeneration) finalityBusy.value = false;
   }
 };
 
 const submitDestinationProof = async () => {
+  const generation = ++submitGeneration;
   submitBusy.value = true;
   submitError.value = null;
   submitResult.value = null;
@@ -144,13 +154,16 @@ const submitDestinationProof = async () => {
     }
     if (!props.authorityAccountId) throw new Error('Choose the submitting Sora authority account.');
     if (!props.connectReady) throw new Error('Approve Iroha Connect before submitting the proof.');
-    submitResult.value = await props.submitBridgeProofViaConnect({
+    const result = await props.submitBridgeProofViaConnect({
       destinationProofBase64: destinationProofBase64.value.trim()
     });
+    if (generation !== submitGeneration) return;
+    submitResult.value = result;
   } catch (caught) {
+    if (generation !== submitGeneration) return;
     submitError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    submitBusy.value = false;
+    if (generation === submitGeneration) submitBusy.value = false;
   }
 };
 
@@ -163,6 +176,42 @@ const useHistory = (record: BridgeLookupRecord) => {
   messageIdInput.value = record.value;
   void lookupMessage();
 };
+
+watch(
+  () => props.toriiUrl,
+  () => {
+    lookupGeneration += 1;
+    finalityGeneration += 1;
+    submitGeneration += 1;
+    lookupBusy.value = false;
+    finalityBusy.value = false;
+    submitBusy.value = false;
+    lookupError.value = null;
+    finalityError.value = null;
+    submitError.value = null;
+    messageBundle.value = null;
+    proofRequest.value = null;
+    finalityProof.value = null;
+    finalityBundle.value = null;
+    submitResult.value = null;
+  }
+);
+
+watch(
+  () => props.authorityAccountId,
+  () => {
+    submitGeneration += 1;
+    submitBusy.value = false;
+    submitError.value = null;
+    submitResult.value = null;
+  }
+);
+
+onBeforeUnmount(() => {
+  lookupGeneration += 1;
+  finalityGeneration += 1;
+  submitGeneration += 1;
+});
 </script>
 
 <template>

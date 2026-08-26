@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import ExecutionInspector from '@/components/ExecutionInspector.vue';
 import { Icons } from '@/components/ui/Icons';
 import { DEFAULT_SWAP_TOKENS, TOKEN_ASSET_ALIASES, TOKEN_SYMBOLS } from '@/data/soraswap';
 import {
-  extractAssetDefinitionSelector,
   resolveAssetDefinitionMetadata,
   resolveTokenAssetMetadata,
   type TokenAssetMetadata
@@ -17,20 +16,24 @@ import {
   quantityToScaledInteger
 } from '@/services/amounts';
 import {
-  authorityFeePayment,
+  createAuthorityFeePayment,
   fetchDlmmMirrorState,
   fetchDlmmPoolConfig,
   prepareContractCallDraft,
   quoteDlmmActiveBin
 } from '@/services/contracts';
 import { formatNumber } from '@/services/format';
-import { buildSwapIntent } from '@/services/intents';
+import { buildSwapIntent, type PerpsSwapIntentInput } from '@/services/intents';
+import { createLatestRequestGate } from '@/services/latestRequest';
 import {
   loadOptionSeries,
   loadOptionTickets,
   loadPerpsPositions
 } from '@/services/liveSoraswap';
-import { resolveContractAliasForRole } from '@/services/registry';
+import {
+  getContractRoleRegistryStatus,
+  type ContractRole
+} from '@/services/registry';
 import type {
   AccountAssetItem,
   ContractCallDraftRequest,
@@ -41,6 +44,7 @@ import type {
   LiveOptionSeries,
   LiveOptionTicket,
   LivePerpsPosition,
+  PipelineStatusOutcome,
   ToriiCanonicalJsonPost,
   TradeMode
 } from '@/types';
@@ -52,8 +56,7 @@ type RecentPair = { from: TokenSymbol; to: TokenSymbol };
 interface TokenBalanceDetail {
   token: TokenSymbol;
   metadata: TokenAssetMetadata | null;
-  rawQuantity: string;
-  displayQuantity: string;
+  quantity: string;
   formattedQuantity: string;
   sortableQuantity: number;
   scale: number | null;
@@ -90,16 +93,16 @@ const props = defineProps<{
   payToken?: string;
   receiveToken?: string;
   writeGateReason: string;
-  contractsTotal: number;
   toriiUrl: string;
-  dataspace: string;
+  networkId: string | null;
   authorityAccountId: string | null;
   connectReady: boolean;
-  postCanonicalJson: ToriiCanonicalJsonPost;
   walletAssets: AccountAssetItem[];
+  postCanonicalJson: ToriiCanonicalJsonPost;
   submitDraftViaConnect: (input: {
     request: ContractCallDraftRequest;
     draft: ContractCallResponse;
+    signal: AbortSignal;
   }) => Promise<ContractCallSubmitResult>;
 }>();
 
@@ -107,6 +110,19 @@ const emit = defineEmits<{
   (e: 'update-route', payload: { swapFrom: string; swapTo: string; replace?: boolean }): void;
   (e: 'open-connect'): void;
 }>();
+
+const TRADE_MODE_ROLE: Record<TradeMode, ContractRole> = {
+  Spot: 'spotRouter',
+  Perps: 'perpsEngine',
+  Options: 'optionsFactory'
+};
+const getModeRegistryStatus = (tradeMode: TradeMode) => {
+  if (tradeMode === 'Spot') {
+    const poolStatus = getContractRoleRegistryStatus('spotPool', props.networkId);
+    if (!poolStatus.ready) return poolStatus;
+  }
+  return getContractRoleRegistryStatus(TRADE_MODE_ROLE[tradeMode], props.networkId);
+};
 
 const tokens = [...TOKEN_SYMBOLS] as TokenSymbol[];
 const tokenAliasSymbols = tokens.filter((token) => Boolean(TOKEN_ASSET_ALIASES[token]));
@@ -124,6 +140,7 @@ const resolveStoredMode = () => {
 const payToken = ref<TokenSymbol>(resolveToken(props.payToken, DEFAULT_SWAP_TOKENS.pay));
 const receiveToken = ref<TokenSymbol>(resolveToken(props.receiveToken, DEFAULT_SWAP_TOKENS.receive));
 const mode = ref<TradeMode>(resolveStoredMode());
+const activeMutationStatus = computed(() => getModeRegistryStatus(mode.value));
 const amountIn = ref('100');
 const slippage = ref('0.50');
 const perpsDirection = ref<'Long' | 'Short'>('Long');
@@ -158,6 +175,7 @@ const submitError = ref<string | null>(null);
 const submitResponseJson = ref('');
 const submitPipelineJson = ref('');
 const submitPipelineNote = ref('');
+const submitPipelineOutcome = ref<PipelineStatusOutcome | null>(null);
 const tokenMetadataLoaded = ref(false);
 const tokenMetadata = ref<Record<string, TokenAssetMetadata | null>>(
   Object.fromEntries(tokens.map((token) => [token, null]))
@@ -170,12 +188,88 @@ const spotQuoteError = ref<string | null>(null);
 const livePerpsPositions = ref<LivePerpsPosition[]>([]);
 const livePerpsError = ref<string | null>(null);
 const liveOptionSeries = ref<LiveOptionSeries[]>([]);
-const liveOptionsError = ref<string | null>(null);
+const optionSeriesError = ref<string | null>(null);
+const optionTicketsError = ref<string | null>(null);
+const liveOptionsError = computed(() => optionSeriesError.value || optionTicketsError.value);
 const liveOptionTickets = ref<LiveOptionTicket[]>([]);
 
 let tokenMetadataRequestId = 0;
 let spotPoolRequestId = 0;
 let spotQuoteRequestId = 0;
+let optionSeriesRequestId = 0;
+let optionTicketsRequestId = 0;
+let perpsPositionsRequestId = 0;
+const intentRequests = createLatestRequestGate();
+const draftRequests = createLatestRequestGate();
+const submitRequests = createLatestRequestGate();
+
+const createRemoteStateKey = (...parts: Array<string | null>) => JSON.stringify(parts);
+const approvedAuthorityAccountId = computed(() => props.authorityAccountId?.trim() || null);
+const configuredContractAddress = (role: ContractRole) => {
+  const status = getContractRoleRegistryStatus(role, props.networkId);
+  return status.ready ? status.contractAddress : null;
+};
+
+const spotPoolLoadContext = computed(() => {
+  const contractAddress = configuredContractAddress('spotPool');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, approvedAuthorityAccountId.value, contractAddress),
+    toriiUrl: props.toriiUrl,
+    authorityAccountId: approvedAuthorityAccountId.value,
+    contractAddress
+  };
+});
+
+const optionSeriesLoadContext = computed(() => {
+  const factoryContractAddress = configuredContractAddress('optionsFactory');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, factoryContractAddress),
+    toriiUrl: props.toriiUrl,
+    factoryContractAddress
+  };
+});
+
+const optionTicketsLoadContext = computed(() => {
+  const contractAddress = configuredContractAddress('optionsFactory');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, approvedAuthorityAccountId.value, contractAddress),
+    toriiUrl: props.toriiUrl,
+    authorityAccountId: approvedAuthorityAccountId.value,
+    contractAddress
+  };
+});
+
+const perpsPositionsLoadContext = computed(() => {
+  const contractAddress = configuredContractAddress('perpsEngine');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, approvedAuthorityAccountId.value, contractAddress),
+    toriiUrl: props.toriiUrl,
+    authorityAccountId: approvedAuthorityAccountId.value,
+    contractAddress
+  };
+});
+
+const spotQuoteLoadContext = computed(() => {
+  const contractAddress = configuredContractAddress('spotRouter');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, approvedAuthorityAccountId.value, contractAddress),
+    toriiUrl: props.toriiUrl,
+    authorityAccountId: approvedAuthorityAccountId.value,
+    contractAddress
+  };
+});
+
+const executionContextKey = computed(() =>
+  createRemoteStateKey(
+    props.toriiUrl,
+    props.networkId,
+    approvedAuthorityAccountId.value,
+    configuredContractAddress('spotPool'),
+    configuredContractAddress('spotRouter'),
+    configuredContractAddress('perpsEngine'),
+    configuredContractAddress('optionsFactory')
+  )
+);
 
 const selectAlternateToken = (selected: TokenSymbol, source: readonly TokenSymbol[]) =>
   source.find((token) => token !== selected) || selected;
@@ -191,6 +285,7 @@ watch(
     tokenMetadataLoaded.value = false;
 
     const nextMetadata = Object.fromEntries(tokens.map((token) => [token, null])) as Record<string, TokenAssetMetadata | null>;
+    tokenMetadata.value = nextMetadata;
     await Promise.all(
       tokenAliasSymbols.map(async (token) => {
         try {
@@ -209,34 +304,30 @@ watch(
 );
 
 watch(
-  [() => props.toriiUrl, () => props.authorityAccountId, () => props.connectReady],
-  async ([, authorityAccountId, connectReady]) => {
+  () => spotPoolLoadContext.value.key,
+  async () => {
+    const context = spotPoolLoadContext.value;
     const requestId = spotPoolRequestId + 1;
     spotPoolRequestId = requestId;
     spotPoolConfig.value = null;
     spotMirrorState.value = null;
     spotPoolConfigError.value = null;
 
-    if (!authorityAccountId || !connectReady) {
-      return;
-    }
-
-    const spotPoolContractAlias = resolveContractAliasForRole('spotPool');
-    if (!spotPoolContractAlias) {
-      spotPoolConfigError.value = 'No canonical spot pool alias is configured for this runtime.';
+    if (!context.authorityAccountId || !context.contractAddress) {
       return;
     }
 
     try {
       const config = await fetchDlmmPoolConfig(
         props.postCanonicalJson,
-        authorityAccountId,
-        spotPoolContractAlias
+        context.authorityAccountId,
+        context.contractAddress
       );
+      if (requestId !== spotPoolRequestId) return;
       const mirrorState = await fetchDlmmMirrorState(
         props.postCanonicalJson,
-        authorityAccountId,
-        spotPoolContractAlias
+        context.authorityAccountId,
+        context.contractAddress
       );
       if (requestId !== spotPoolRequestId) return;
       spotPoolConfig.value = config;
@@ -251,34 +342,88 @@ watch(
 );
 
 watch(
-  () => props.toriiUrl,
-  async (nextToriiUrl) => {
+  () => optionSeriesLoadContext.value.key,
+  async () => {
+    const context = optionSeriesLoadContext.value;
+    const requestId = optionSeriesRequestId + 1;
+    optionSeriesRequestId = requestId;
+    liveOptionSeries.value = [];
+    optionSeriesError.value = null;
+    optionsSeriesId.value = '';
+
+    if (!context.factoryContractAddress) {
+      return;
+    }
+
     try {
-      liveOptionSeries.value = await loadOptionSeries(nextToriiUrl);
+      const series = await loadOptionSeries(context.toriiUrl, context.factoryContractAddress);
+      if (requestId !== optionSeriesRequestId) return;
+      liveOptionSeries.value = series;
     } catch (caught) {
-      liveOptionsError.value = caught instanceof Error ? caught.message : String(caught);
+      if (requestId !== optionSeriesRequestId) return;
+      optionSeriesError.value = caught instanceof Error ? caught.message : String(caught);
     }
   },
   { immediate: true }
 );
 
 watch(
-  [() => props.toriiUrl, () => props.authorityAccountId],
-  async ([nextToriiUrl, authorityAccountId]) => {
-    if (!authorityAccountId) {
-      livePerpsPositions.value = [];
-      liveOptionTickets.value = [];
+  () => optionTicketsLoadContext.value.key,
+  async () => {
+    const context = optionTicketsLoadContext.value;
+    const requestId = optionTicketsRequestId + 1;
+    optionTicketsRequestId = requestId;
+    liveOptionTickets.value = [];
+    optionTicketsError.value = null;
+    optionsTicketId.value = '';
+    if (optionsAction.value.startsWith('exercise')) {
+      optionsSeriesId.value = '';
+    }
+
+    if (!context.authorityAccountId || !context.contractAddress) {
       return;
     }
+
     try {
-      const [positions, tickets] = await Promise.all([
-        loadPerpsPositions(nextToriiUrl, authorityAccountId),
-        loadOptionTickets(nextToriiUrl, authorityAccountId)
-      ]);
-      livePerpsPositions.value = positions;
+      const tickets = await loadOptionTickets(
+        context.toriiUrl,
+        context.contractAddress,
+        context.authorityAccountId
+      );
+      if (requestId !== optionTicketsRequestId) return;
       liveOptionTickets.value = tickets;
-      livePerpsError.value = null;
     } catch (caught) {
+      if (requestId !== optionTicketsRequestId) return;
+      optionTicketsError.value = caught instanceof Error ? caught.message : String(caught);
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  () => perpsPositionsLoadContext.value.key,
+  async () => {
+    const context = perpsPositionsLoadContext.value;
+    const requestId = perpsPositionsRequestId + 1;
+    perpsPositionsRequestId = requestId;
+    livePerpsPositions.value = [];
+    livePerpsError.value = null;
+    perpsPositionId.value = '';
+
+    if (!context.authorityAccountId || !context.contractAddress) {
+      return;
+    }
+
+    try {
+      const positions = await loadPerpsPositions(
+        context.toriiUrl,
+        context.contractAddress,
+        context.authorityAccountId
+      );
+      if (requestId !== perpsPositionsRequestId) return;
+      livePerpsPositions.value = positions;
+    } catch (caught) {
+      if (requestId !== perpsPositionsRequestId) return;
       livePerpsError.value = caught instanceof Error ? caught.message : String(caught);
     }
   },
@@ -301,6 +446,11 @@ const recordRecentPair = (from: TokenSymbol, to: TokenSymbol) => {
 };
 
 const resetExecutionState = (clearIntent = false) => {
+  intentRequests.invalidate();
+  draftRequests.invalidate();
+  submitRequests.invalidate();
+  draftBusy.value = false;
+  submitBusy.value = false;
   draftError.value = null;
   draftResponseJson.value = '';
   draftRequest.value = null;
@@ -309,6 +459,7 @@ const resetExecutionState = (clearIntent = false) => {
   submitResponseJson.value = '';
   submitPipelineJson.value = '';
   submitPipelineNote.value = '';
+  submitPipelineOutcome.value = null;
   if (clearIntent) {
     intentJson.value = '';
   }
@@ -343,12 +494,19 @@ watch(
     optionsSeriesId,
     optionsTicketId,
     optionsContracts,
-    () => props.authorityAccountId
+    executionContextKey
   ],
   () => {
     resetExecutionState(true);
-  }
+  },
+  { flush: 'sync' }
 );
+
+onBeforeUnmount(() => {
+  intentRequests.invalidate();
+  draftRequests.invalidate();
+  submitRequests.invalidate();
+});
 
 const favoriteSet = computed(() => new Set(favoriteTokens.value));
 
@@ -395,9 +553,10 @@ const applyRecentPair = (pair: RecentPair) => {
 const walletAssetsByDefinitionId = computed(() => {
   const map = new Map<string, AccountAssetItem>();
   props.walletAssets.forEach((asset) => {
-    const selector = extractAssetDefinitionSelector(asset.asset);
-    map.set(selector, asset);
-    map.set(asset.asset.trim(), asset);
+    map.set(asset.asset, asset);
+    if (asset.asset_alias) {
+      map.set(asset.asset_alias, asset);
+    }
   });
   return map;
 });
@@ -409,22 +568,20 @@ const tokenBalanceDetails = computed<Record<string, TokenBalanceDetail>>(() =>
       const matchedAsset = metadata
         ? walletAssetsByDefinitionId.value.get(metadata.id) || (metadata.alias ? walletAssetsByDefinitionId.value.get(metadata.alias) : undefined)
         : undefined;
-      const rawQuantity = matchedAsset?.quantity || '0';
+      const quantity = matchedAsset?.quantity || '0';
       const scale = metadata?.scale ?? null;
-      const displayQuantity = rawQuantity;
-      const sortableQuantity = Number(displayQuantity);
+      const sortableQuantity = Number(quantity);
 
       return [
         token,
         {
           token,
           metadata,
-          rawQuantity,
-          displayQuantity,
-          formattedQuantity: formatTokenQuantity(rawQuantity, scale),
+          quantity,
+          formattedQuantity: formatTokenQuantity(quantity, scale),
           sortableQuantity: Number.isFinite(sortableQuantity) ? sortableQuantity : 0,
           scale,
-          canUseShortcuts: scale !== null && isPositiveQuantity(rawQuantity)
+          canUseShortcuts: scale !== null && isPositiveQuantity(quantity)
         } satisfies TokenBalanceDetail
       ];
     })
@@ -433,7 +590,9 @@ const tokenBalanceDetails = computed<Record<string, TokenBalanceDetail>>(() =>
 
 const balanceNumber = (token: TokenSymbol) => tokenBalanceDetails.value[token]?.sortableQuantity || 0;
 const currentPayBalanceDetail = computed(() => tokenBalanceDetails.value[payToken.value]);
-const canUseAmountShortcuts = computed(() => currentPayBalanceDetail.value?.canUseShortcuts || false);
+const canUseAmountShortcuts = computed(
+  () => mode.value !== 'Options' && (currentPayBalanceDetail.value?.canUseShortcuts || false)
+);
 const currentPayBalanceLabel = computed(() => {
   if (!props.authorityAccountId) {
     return 'Set an account to load balances';
@@ -446,7 +605,7 @@ const applyAmountShortcut = (percent: number) => {
   const detail = currentPayBalanceDetail.value;
   if (!detail || detail.scale === null) return;
   amountIn.value = floorQuantityByRatio(
-    detail.rawQuantity,
+    detail.quantity,
     BigInt(percent),
     100n,
     detail.scale,
@@ -551,6 +710,28 @@ const selectedOptionsSeries = computed(
 const selectedOptionsTicket = computed(
   () => liveOptionTickets.value.find((ticket) => ticket.id === optionsTicketId.value) || null
 );
+const optionSeriesForPurchase = computed(() =>
+  liveOptionSeries.value.filter((series) =>
+    optionsAction.value === 'buyShout' ? series.kind === '1' : series.kind === '2'
+  )
+);
+
+const hasPublishedShoutMark = (ticket: LiveOptionTicket) => {
+  try {
+    return BigInt(ticket.lastOracleSlot) >= 0n && BigInt(ticket.lastAttestationHash) > 0n;
+  } catch {
+    return false;
+  }
+};
+
+const exercisableOptionTickets = computed(() =>
+  liveOptionTickets.value.filter((ticket) => {
+    const expectedKind = optionsAction.value === 'exerciseShout' ? '1' : '2';
+    return ticket.kind === expectedKind && ticket.active && (
+      expectedKind === '1' ? hasPublishedShoutMark(ticket) : ticket.settlementReady
+    );
+  })
+);
 
 watch(
   livePerpsPositions,
@@ -563,20 +744,10 @@ watch(
 );
 
 watch(
-  liveOptionSeries,
+  optionSeriesForPurchase,
   (series) => {
-    if (!optionsSeriesId.value && series.length) {
-      optionsSeriesId.value = series[0].id;
-    }
-  },
-  { immediate: true }
-);
-
-watch(
-  liveOptionTickets,
-  (tickets) => {
-    if (optionsAction.value.startsWith('exercise') && tickets.length && !tickets.some((ticket) => ticket.id === optionsTicketId.value)) {
-      optionsTicketId.value = tickets[0].id;
+    if (optionsAction.value.startsWith('buy') && !series.some((item) => item.id === optionsSeriesId.value)) {
+      optionsSeriesId.value = series[0]?.id || '';
     }
   },
   { immediate: true }
@@ -594,16 +765,26 @@ watch(
 );
 
 watch(
+  [exercisableOptionTickets, optionsAction],
+  ([tickets, action]) => {
+    if (
+      action.startsWith('exercise') &&
+      !tickets.some((ticket) => ticket.id === optionsTicketId.value)
+    ) {
+      optionsTicketId.value = tickets[0]?.id || '';
+      optionsSeriesId.value = tickets[0]?.seriesId || '';
+    }
+  },
+  { immediate: true }
+);
+
+watch(
   [selectedOptionsSeries, tokenByDefinitionId],
   ([series]) => {
     if (!series || mode.value !== 'Options') return;
     const nextPay = tokenByDefinitionId.value[series.settlementAssetId];
-    const nextReceive = tokenByDefinitionId.value[series.underlyingAssetId];
     if (nextPay) {
       payToken.value = nextPay;
-    }
-    if (nextReceive && nextReceive !== payToken.value) {
-      receiveToken.value = nextReceive;
     }
   },
   { immediate: true }
@@ -618,7 +799,7 @@ const tradeDeskTitle = computed(() => {
 });
 const tradePayLabel = computed(() => {
   if (mode.value === 'Perps') return 'Collateral';
-  if (mode.value === 'Options') return optionsAction.value.startsWith('exercise') ? 'Position' : 'Premium';
+  if (mode.value === 'Options') return optionsAction.value === 'exerciseOutperformance' ? 'Position' : 'Notional';
   return 'You pay';
 });
 const tradeOutputHelper = computed(() => {
@@ -643,6 +824,9 @@ const modeSubtitle = computed(() => {
   }
 });
 const marketSupportCopy = computed(() => {
+  if (!activeMutationStatus.value.ready) {
+    return activeMutationStatus.value.reason || `${mode.value} execution is unavailable on the selected runtime.`;
+  }
   if (mode.value === 'Spot') {
     if (liveSpotPairLabel.value) {
       return `Spot execution on this endpoint is pinned to the live DLMM pool ${liveSpotPairLabel.value}. Quotes come from the deployed active bin, so the main trade card only shows the executable market.`;
@@ -674,27 +858,28 @@ const slippageBps = computed<bigint | null>(() => {
 });
 
 watch(
-  [mode, () => props.toriiUrl, () => props.authorityAccountId, () => props.connectReady, payToken, receiveToken, amountIn, () => spotPoolConfig.value, () => spotMirrorState.value],
+  [mode, () => spotQuoteLoadContext.value.key, payToken, receiveToken, amountIn, () => spotPoolConfig.value, () => spotMirrorState.value],
   async () => {
+    const context = spotQuoteLoadContext.value;
     const requestId = spotQuoteRequestId + 1;
     spotQuoteRequestId = requestId;
     spotQuoteQuantity.value = null;
     spotQuoteError.value = null;
 
-    if (mode.value !== 'Spot' || !props.authorityAccountId || !props.connectReady || !spotPoolConfig.value || !spotMirrorState.value) {
-      return;
-    }
-
-    const spotRouterContractAlias = resolveContractAliasForRole('spotRouter');
-    if (!spotRouterContractAlias) {
-      spotQuoteError.value = 'No canonical spot router alias is configured for this runtime.';
+    if (
+      mode.value !== 'Spot' ||
+      !context.authorityAccountId ||
+      !context.contractAddress ||
+      !spotPoolConfig.value ||
+      !spotMirrorState.value
+    ) {
       return;
     }
 
     try {
       const [payAssetMeta, receiveAssetMeta] = await Promise.all([
-        tokenMetadata.value[payToken.value] || resolveTokenAssetMetadata(props.toriiUrl, payToken.value),
-        tokenMetadata.value[receiveToken.value] || resolveTokenAssetMetadata(props.toriiUrl, receiveToken.value)
+        tokenMetadata.value[payToken.value] || resolveTokenAssetMetadata(context.toriiUrl, payToken.value),
+        tokenMetadata.value[receiveToken.value] || resolveTokenAssetMetadata(context.toriiUrl, receiveToken.value)
       ]);
       const poolConfig = spotPoolConfig.value;
       const mirrorState = spotMirrorState.value;
@@ -710,7 +895,7 @@ watch(
         payAssetMeta.scale ?? 28,
         `${payToken.value} amount`
       );
-      const quote = await quoteDlmmActiveBin(props.postCanonicalJson, props.authorityAccountId, spotRouterContractAlias, {
+      const quote = await quoteDlmmActiveBin(props.postCanonicalJson, context.authorityAccountId, context.contractAddress, {
         reserveBase: mirrorState.reserveBase,
         reserveQuote: mirrorState.reserveQuote,
         amountIn: amountInQuantity,
@@ -743,7 +928,8 @@ const spotMinOutQuantity = computed(() => {
   );
 });
 const liveSpotMid = computed(() => {
-  if (spotQuoteQuantity.value === null || amountNumeric.value === null || amountNumeric.value <= 0) {
+  const receiveScale = tokenBalanceDetails.value[receiveToken.value]?.scale;
+  if (spotQuoteQuantity.value === null || receiveScale === null || amountNumeric.value === null || amountNumeric.value <= 0) {
     return null;
   }
   const quoteOut = Number(spotQuoteQuantity.value);
@@ -752,11 +938,16 @@ const liveSpotMid = computed(() => {
 });
 const estimatedOutDisplay = computed(() => {
   if (spotQuoteQuantity.value === null) return '--';
-  return `${formatTokenQuantity(spotQuoteQuantity.value, null, 6)} ${receiveToken.value}`;
+  const receiveScale = tokenBalanceDetails.value[receiveToken.value]?.scale;
+  if (receiveScale === null) {
+    return `${spotQuoteQuantity.value} ${receiveToken.value}`;
+  }
+  return `${formatTokenQuantity(spotQuoteQuantity.value, receiveScale, 6)} ${receiveToken.value}`;
 });
 const spotMinOutDisplay = computed(() => {
-  if (spotMinOutQuantity.value === null) return '--';
-  return `${formatTokenQuantity(spotMinOutQuantity.value, null, 6)} ${receiveToken.value}`;
+  const receiveScale = tokenBalanceDetails.value[receiveToken.value]?.scale;
+  if (receiveScale === null || spotMinOutQuantity.value === null) return '--';
+  return `${formatTokenQuantity(spotMinOutQuantity.value, receiveScale, 6)} ${receiveToken.value}`;
 });
 const tradeOutputLabel = computed(() => {
   switch (mode.value) {
@@ -765,9 +956,9 @@ const tradeOutputLabel = computed(() => {
         ? 'Position size'
         : perpsAction.value === 'close' || perpsAction.value === 'syncFunding' || perpsAction.value === 'liquidationPass'
           ? 'Oracle source'
-          : 'Collateral delta';
+          : 'Margin delta';
     case 'Options':
-      return optionsAction.value.startsWith('buy') ? 'Notional' : 'Settlement source';
+      return optionsAction.value.startsWith('buy') ? 'Premium' : 'Settlement';
     default:
       return 'Estimated receive';
   }
@@ -782,15 +973,18 @@ const tradeOutputValue = computed(() => {
           : amountIn.value || '--';
     case 'Options':
       return optionsAction.value.startsWith('buy')
-        ? optionsContracts.value || '--'
-        : optionsAction.value === 'exerciseShout'
-          ? 'Latest fresh shout mark'
-          : 'Settled series returns';
+        ? selectedOptionsSeries.value
+          ? `${selectedOptionsSeries.value.premiumBps} bps`
+          : '--'
+        : 'Contract-quoted payout';
     default:
       return estimatedOutDisplay.value;
   }
 });
 const nextActionHint = computed(() => {
+  if (!activeMutationStatus.value.ready) {
+    return activeMutationStatus.value.reason || `${mode.value} execution is unavailable on the selected runtime.`;
+  }
   if (!props.authorityAccountId) {
     return mode.value === 'Spot'
       ? 'Choose an account first so the app can load balances, resolve the live DLMM pair, and quote the active bin.'
@@ -811,6 +1005,7 @@ const nextActionHint = computed(() => {
   return 'The draft is ready. Sign it from your wallet when you are ready to submit.';
 });
 const executionState = computed(() => {
+  if (!activeMutationStatus.value.ready) return 'Contract unavailable';
   if (!props.authorityAccountId) return 'Account needed';
   if (mode.value === 'Spot' && !liveSpotPairLabel.value && !spotPoolConfigError.value) return 'Resolving live pair';
   if (mode.value === 'Spot' && !spotQuoteQuantity.value && !spotQuoteError.value) return 'Quoting live pool';
@@ -819,6 +1014,7 @@ const executionState = computed(() => {
   return 'Ready to sign';
 });
 const primaryActionLabel = computed(() => {
+  if (!activeMutationStatus.value.ready) return `${mode.value} unavailable`;
   if (!props.authorityAccountId) return 'Connect wallet or watch account';
   if (!draftResponse.value) return draftBusy.value ? 'Preparing trade…' : 'Prepare trade';
   if (!props.connectReady) return 'Open wallet session';
@@ -851,7 +1047,7 @@ const marketHighlights = computed(() => {
     return [
       { label: 'Open positions', value: String(livePerpsPositions.value.length) },
       { label: 'Selected', value: perpsPositionId.value || '--' },
-      { label: 'Collateral', value: selectedPerpsPosition.value?.collateral || '--' },
+      { label: 'Margin', value: selectedPerpsPosition.value?.margin || '--' },
       { label: 'Realized PnL', value: selectedPerpsPosition.value?.realizedPnl || '--' }
     ];
   }
@@ -859,7 +1055,7 @@ const marketHighlights = computed(() => {
     { label: 'Live series', value: String(liveOptionSeries.value.length) },
     { label: 'Owned positions', value: String(liveOptionTickets.value.length) },
     { label: 'Selected series', value: optionsSeriesId.value || '--' },
-    { label: 'Premium', value: selectedOptionsSeries.value?.premium || '--' }
+    { label: 'Premium bps', value: selectedOptionsSeries.value?.premiumBps || '--' }
   ];
 });
 const tradeInspectorSummary = computed(() => [
@@ -883,30 +1079,39 @@ const tokenBalanceLabel = (token: TokenSymbol) => {
   return tokenBalanceDetails.value[token]?.formattedQuantity || '--';
 };
 
-const resolveSpotPoolConfiguration = async () => {
+type ExecutionRequestGuard = () => boolean;
+
+const assertCurrentExecutionRequest = (isCurrent: ExecutionRequestGuard) => {
+  if (!isCurrent()) {
+    throw new DOMException('The trade changed while its request was being prepared.', 'AbortError');
+  }
+};
+
+const resolveSpotPoolConfiguration = async (isCurrent: ExecutionRequestGuard) => {
+  assertCurrentExecutionRequest(isCurrent);
   if (spotPoolConfig.value && spotMirrorState.value) {
     return spotPoolConfig.value;
   }
   if (!props.authorityAccountId) {
     throw new Error('Choose an account before preparing a live spot trade.');
   }
-  if (!props.connectReady) {
-    throw new Error('Approve Iroha Connect before requesting an authenticated contract view.');
+  const spotPoolStatus = getContractRoleRegistryStatus('spotPool', props.networkId);
+  if (!spotPoolStatus.ready || !spotPoolStatus.contractAddress) {
+    throw new Error(spotPoolStatus.reason || 'The live spot pool is unavailable on the selected runtime.');
   }
-  const spotPoolContractAlias = resolveContractAliasForRole('spotPool');
-  if (!spotPoolContractAlias) {
-    throw new Error('No canonical spot pool alias is configured.');
-  }
+  const spotPoolContractAddress = spotPoolStatus.contractAddress;
   const config = await fetchDlmmPoolConfig(
     props.postCanonicalJson,
     props.authorityAccountId,
-    spotPoolContractAlias
+    spotPoolContractAddress
   );
+  assertCurrentExecutionRequest(isCurrent);
   const mirrorState = await fetchDlmmMirrorState(
     props.postCanonicalJson,
     props.authorityAccountId,
-    spotPoolContractAlias
+    spotPoolContractAddress
   );
+  assertCurrentExecutionRequest(isCurrent);
   spotPoolConfig.value = config;
   spotMirrorState.value = mirrorState;
   spotPoolConfigError.value = null;
@@ -936,61 +1141,100 @@ const buildSpotMinimumOut = () => {
 };
 
 const buildIntentInput = () => ({
-  mode: mode.value,
   authorityAccountId: props.authorityAccountId || '<authority-account-id>',
-  dataspace: props.dataspace,
   payToken: payToken.value,
   receiveToken: receiveToken.value,
   amountIn: amountIn.value,
   slippage: spotMinOutQuantity.value ?? '',
   perpsDirection: perpsDirection.value,
-  perpsAction: perpsAction.value,
   perpsMarketId: perpsMarketId.value,
   perpsPositionId: perpsPositionId.value,
   perpsSize: perpsSize.value,
-  perpsMargin: amountIn.value,
   perpsLeverageBps: perpsLeverageBps.value,
   perpsMaxPositions: perpsMaxPositions.value,
   optionsAction: optionsAction.value,
   optionsSeriesId: optionsSeriesId.value,
   optionsPositionId: optionsTicketId.value,
-  optionsNotional: optionsContracts.value,
-  gate: props.writeGateReason
+  optionsNotional: optionsContracts.value
 });
 
-const buildIntent = async () => {
+const buildPerpsIntentInput = (
+  input: ReturnType<typeof buildIntentInput>
+): PerpsSwapIntentInput => {
+  const action = perpsAction.value;
+  const margin = () => canonicalizeInteger(amountIn.value, `${payToken.value} margin`);
+  const size = () => canonicalizeInteger(perpsSize.value, 'Position size');
+  switch (action) {
+    case 'open':
+      return {
+        ...input,
+        mode: 'Perps',
+        perpsAction: 'open',
+        perpsMargin: margin(),
+        perpsSize: size()
+      };
+    case 'modify':
+      return {
+        ...input,
+        mode: 'Perps',
+        perpsAction: 'modify',
+        perpsMargin: margin(),
+        perpsSize: size()
+      };
+    case 'addMargin':
+      return {
+        ...input,
+        mode: 'Perps',
+        perpsAction: 'addMargin',
+        perpsMargin: margin()
+      };
+    case 'removeMargin':
+      return {
+        ...input,
+        mode: 'Perps',
+        perpsAction: 'removeMargin',
+        perpsMargin: margin()
+      };
+    case 'close':
+      return { ...input, mode: 'Perps', perpsAction: 'close' };
+    case 'syncFunding':
+      return { ...input, mode: 'Perps', perpsAction: 'syncFunding' };
+    case 'liquidationPass':
+      return { ...input, mode: 'Perps', perpsAction: 'liquidationPass' };
+  }
+};
+
+const buildIntent = async (isCurrent: ExecutionRequestGuard) => {
+  assertCurrentExecutionRequest(isCurrent);
   const intentInput = buildIntentInput();
-  if (mode.value !== 'Spot') {
-    let canonicalIntentInput = { ...intentInput };
-    if (mode.value === 'Perps') {
-      if (perpsAction.value === 'open' || perpsAction.value === 'modify' || perpsAction.value === 'addMargin' || perpsAction.value === 'removeMargin') {
-        const margin = canonicalizeInteger(amountIn.value, `${payToken.value} margin`);
-        canonicalIntentInput = {
-          ...canonicalIntentInput,
-          amountIn: margin,
-          perpsMargin: margin
-        };
+  if (mode.value === 'Perps') {
+    const intent = buildSwapIntent(buildPerpsIntentInput(intentInput));
+    assertCurrentExecutionRequest(isCurrent);
+    intentJson.value = JSON.stringify(intent.payload, null, 2);
+    return intent;
+  }
+
+  if (mode.value === 'Options') {
+    let optionsNotional = intentInput.optionsNotional;
+    const series = liveOptionSeries.value.find((item) => item.id === selectedOptionsTicket.value?.seriesId) || selectedOptionsSeries.value;
+    if (optionsAction.value.startsWith('buy')) {
+      if (!series) {
+        throw new Error('Choose a live option series before preparing a purchase.');
       }
-      if (perpsAction.value === 'open' || perpsAction.value === 'modify') {
-        canonicalIntentInput = {
-          ...canonicalIntentInput,
-          perpsSize: canonicalizeInteger(perpsSize.value, 'Position size')
-        };
-      }
+      const settlementMeta = await resolveAssetDefinitionMetadata(
+        props.toriiUrl,
+        series.settlementAssetId,
+        'Settlement asset'
+      );
+      assertCurrentExecutionRequest(isCurrent);
+      optionsNotional = canonicalizeQuantity(
+        optionsContracts.value,
+        settlementMeta.scale ?? 28,
+        'Notional'
+      );
     }
-    if (mode.value === 'Options') {
-      const series = liveOptionSeries.value.find((item) => item.id === selectedOptionsTicket.value?.seriesId) || selectedOptionsSeries.value;
-      const settlementScale = series?.settlementAssetId
-        ? (await resolveAssetDefinitionMetadata(props.toriiUrl, series.settlementAssetId, 'Settlement asset')).scale ?? 28
-        : 28;
-      if (optionsAction.value.startsWith('buy')) {
-        canonicalIntentInput = {
-          ...canonicalIntentInput,
-          optionsNotional: canonicalizeQuantity(optionsContracts.value, settlementScale, 'Notional')
-        };
-      }
-    }
-    const intent = buildSwapIntent(canonicalIntentInput);
+    const intent = buildSwapIntent({ ...intentInput, mode: 'Options', optionsNotional });
+    assertCurrentExecutionRequest(isCurrent);
     intentJson.value = JSON.stringify(intent.payload, null, 2);
     return intent;
   }
@@ -1002,8 +1246,9 @@ const buildIntent = async () => {
   const [payAssetMeta, receiveAssetMeta, poolConfig] = await Promise.all([
     tokenMetadata.value[payToken.value] || resolveTokenAssetMetadata(props.toriiUrl, payToken.value),
     tokenMetadata.value[receiveToken.value] || resolveTokenAssetMetadata(props.toriiUrl, receiveToken.value),
-    resolveSpotPoolConfiguration()
+    resolveSpotPoolConfiguration(isCurrent)
   ]);
+  assertCurrentExecutionRequest(isCurrent);
 
   const supportedAssets = new Set([poolConfig.baseAssetId, poolConfig.quoteAssetId]);
   if (!supportedAssets.has(payAssetMeta.id) || !supportedAssets.has(receiveAssetMeta.id) || payAssetMeta.id === receiveAssetMeta.id) {
@@ -1019,6 +1264,7 @@ const buildIntent = async () => {
 
   const intent = buildSwapIntent({
     ...intentInput,
+    mode: 'Spot',
     authorityAccountId: props.authorityAccountId,
     payAssetId: payAssetMeta.id,
     receiveAssetId: receiveAssetMeta.id,
@@ -1027,21 +1273,35 @@ const buildIntent = async () => {
     amountIn: amountInQuantity,
     slippage: minOut
   });
+  assertCurrentExecutionRequest(isCurrent);
   intentJson.value = JSON.stringify(intent.payload, null, 2);
   return intent;
 };
 
 const previewPayload = async () => {
+  const request = intentRequests.begin();
+  const contextKey = executionContextKey.value;
+  const isCurrent = () => request.isCurrent() && executionContextKey.value === contextKey;
   draftError.value = null;
   try {
-    await buildIntent();
+    await buildIntent(isCurrent);
   } catch (caught) {
+    if (!isCurrent()) return;
     draftError.value = caught instanceof Error ? caught.message : String(caught);
   }
 };
 
 const prepareDraft = async () => {
+  intentRequests.invalidate();
+  submitRequests.invalidate();
+  const draftAttempt = draftRequests.begin();
+  const contextKey = executionContextKey.value;
+  const toriiUrl = props.toriiUrl;
+  const authorityAccountId = approvedAuthorityAccountId.value;
+  const isCurrent = () =>
+    draftAttempt.isCurrent() && executionContextKey.value === contextKey;
   draftBusy.value = true;
+  submitBusy.value = false;
   draftError.value = null;
   draftResponseJson.value = '';
   draftRequest.value = null;
@@ -1050,64 +1310,90 @@ const prepareDraft = async () => {
   submitResponseJson.value = '';
   submitPipelineJson.value = '';
   submitPipelineNote.value = '';
+  submitPipelineOutcome.value = null;
   try {
-    if (!props.authorityAccountId) {
+    if (!activeMutationStatus.value.ready) {
+      throw new Error(activeMutationStatus.value.reason || `${mode.value} execution is unavailable on the selected runtime.`);
+    }
+    if (!authorityAccountId) {
       throw new Error('Choose an account before preparing a trade.');
     }
-    if (!props.connectReady) {
-      throw new Error('Approve Iroha Connect before preparing an authenticated contract call.');
-    }
-    const intent = await buildIntent();
-    if (!intent.contractAlias) {
-      throw new Error(`No canonical contract alias is configured for ${intent.contractKey}.`);
+    const intent = await buildIntent(isCurrent);
+    if (!isCurrent()) return;
+    if (!intent.contractAddress) {
+      throw new Error(`No deployed contract address is configured for ${intent.contractKey} yet.`);
     }
     const request: ContractCallDraftRequest = {
-      authority: props.authorityAccountId,
-      contract_alias: intent.contractAlias,
+      authority: authorityAccountId,
+      contract_address: intent.contractAddress,
       entrypoint: intent.entrypoint,
       payload: intent.payload,
-      fee_payment: authorityFeePayment(5000)
+      fee_payment: createAuthorityFeePayment(5000)
     };
-    const response = await prepareContractCallDraft(props.postCanonicalJson, request);
+    const response = await prepareContractCallDraft(props.postCanonicalJson, request, draftAttempt.signal);
+    if (!isCurrent()) return;
     draftRequest.value = request;
     draftResponse.value = response;
     draftResponseJson.value = JSON.stringify(response, null, 2);
   } catch (caught) {
+    if (!isCurrent()) return;
     draftError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    draftBusy.value = false;
+    if (isCurrent()) draftBusy.value = false;
   }
 };
 
 const submitViaConnect = async () => {
+  const request = draftRequest.value;
+  const draft = draftResponse.value;
+  const submitAttempt = submitRequests.begin();
+  const contextKey = executionContextKey.value;
+  const isCurrent = () =>
+    submitAttempt.isCurrent() &&
+    executionContextKey.value === contextKey &&
+    draftRequest.value === request &&
+    draftResponse.value === draft;
   submitBusy.value = true;
   submitError.value = null;
   submitResponseJson.value = '';
+  submitPipelineJson.value = '';
+  submitPipelineNote.value = '';
+  submitPipelineOutcome.value = null;
   try {
-    if (!draftRequest.value || !draftResponse.value) {
+    if (!request || !draft) {
       throw new Error('Prepare a trade before requesting a wallet signature.');
     }
     const response = await props.submitDraftViaConnect({
-      request: draftRequest.value,
-      draft: draftResponse.value
+      request,
+      draft,
+      signal: submitAttempt.signal
     });
+    if (!isCurrent()) return;
     submitResponseJson.value = JSON.stringify(response.response, null, 2);
+    submitPipelineOutcome.value = response.pipelineOutcome;
     if (response.pipelineStatus) {
       submitPipelineJson.value = JSON.stringify(response.pipelineStatus, null, 2);
-      submitPipelineNote.value = response.pipelineCompleted
-        ? `Pipeline confirmation reached ${response.pipelineStatus.status.kind}.`
-        : `Latest pipeline status is ${response.pipelineStatus.status.kind}.`;
+      submitPipelineNote.value = response.pipelineOutcome === 'failed'
+        ? `Pipeline failed with ${response.pipelineStatus.status.kind}.`
+        : response.pipelineOutcome === 'succeeded'
+          ? `Pipeline confirmation reached ${response.pipelineStatus.status.kind}.`
+          : `Latest pipeline status is ${response.pipelineStatus.status.kind}.`;
     } else if (response.response.tx_hash_hex) {
       submitPipelineNote.value = 'Detached submit returned a transaction hash, but pipeline status is not visible yet.';
     }
   } catch (caught) {
+    if (!isCurrent()) return;
     submitError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    submitBusy.value = false;
+    if (isCurrent()) submitBusy.value = false;
   }
 };
 
 const handlePrimaryAction = async () => {
+  if (!activeMutationStatus.value.ready) {
+    draftError.value = activeMutationStatus.value.reason || `${mode.value} execution is unavailable on the selected runtime.`;
+    return;
+  }
   if (!props.authorityAccountId) {
     emit('open-connect');
     return;
@@ -1141,14 +1427,15 @@ const selectPerpsPosition = (positionId: string) => {
 };
 
 const selectOptionsSeries = (seriesId: string) => {
-  optionsAction.value = 'buyShout';
+  const series = liveOptionSeries.value.find((item) => item.id === seriesId);
+  optionsAction.value = series?.kind === '2' ? 'buyOutperformance' : 'buyShout';
   optionsSeriesId.value = seriesId;
 };
 
 const selectOptionsTicket = (ticketId: string) => {
-  optionsAction.value = 'exerciseShout';
-  optionsTicketId.value = ticketId;
   const ticket = liveOptionTickets.value.find((item) => item.id === ticketId);
+  optionsAction.value = ticket?.kind === '1' ? 'exerciseShout' : 'exerciseOutperformance';
+  optionsTicketId.value = ticketId;
   if (ticket?.seriesId) {
     optionsSeriesId.value = ticket.seriesId;
   }
@@ -1214,9 +1501,11 @@ const selectOptionsTicket = (ticketId: string) => {
               class="subtab"
               :class="{ 'is-active': mode === tab }"
               type="button"
+              :disabled="!getModeRegistryStatus(tab as TradeMode).ready"
+              :title="getModeRegistryStatus(tab as TradeMode).reason || `${tab} is included in the release registry`"
               @click="mode = tab as TradeMode"
             >
-              {{ tab }}
+              {{ tab }}{{ getModeRegistryStatus(tab as TradeMode).ready ? '' : ' · unavailable' }}
             </button>
           </div>
         </div>
@@ -1239,7 +1528,11 @@ const selectOptionsTicket = (ticketId: string) => {
           </div>
         </div>
 
-        <div v-if="!authorityAccountId" class="notice is-warn onboarding-note">
+        <div v-if="!activeMutationStatus.ready" class="notice is-warn">
+          {{ activeMutationStatus.reason }}
+        </div>
+
+        <div v-if="!authorityAccountId && activeMutationStatus.ready" class="notice is-warn onboarding-note">
           <div class="stack stack--tight">
             <strong>Connect a wallet or choose a watch account to load balances and prepare a trade.</strong>
             <span>{{ nextActionHint }}</span>
@@ -1256,7 +1549,24 @@ const selectOptionsTicket = (ticketId: string) => {
               <span class="token-panel__meta">{{ payToken }}</span>
             </div>
             <div class="token-panel__body">
-              <input v-model="amountIn" class="input input--amount" :inputmode="mode === 'Spot' ? 'decimal' : 'numeric'" />
+              <input
+                v-if="mode === 'Options' && optionsAction.startsWith('buy')"
+                v-model="optionsContracts"
+                class="input input--amount"
+                inputmode="decimal"
+              />
+              <input
+                v-else-if="mode === 'Options'"
+                :value="optionsTicketId || 'Choose an owned settled position'"
+                class="input input--amount mono"
+                readonly
+              />
+              <input
+                v-else
+                v-model="amountIn"
+                class="input input--amount"
+                :inputmode="mode === 'Spot' ? 'decimal' : 'numeric'"
+              />
               <button class="token-trigger" type="button" :disabled="spotPairLocked" @click="openTokenPicker('pay')">
                 <span class="token-trigger__label">{{ spotPairLocked ? 'Live route' : 'Token' }}</span>
                 <strong>{{ payToken }}</strong>
@@ -1358,7 +1668,7 @@ const selectOptionsTicket = (ticketId: string) => {
 
             <div v-if="mode === 'Perps' && perpsAction !== 'addMargin'" class="field">
               <span>Oracle source</span>
-              <input value="Latest fresh on-chain market mark" class="input" readonly />
+              <input value="Latest fresh mark published on-chain" class="input" readonly />
             </div>
 
             <div v-if="mode === 'Options'" class="field">
@@ -1409,21 +1719,25 @@ const selectOptionsTicket = (ticketId: string) => {
               <input :value="optionsTicketId || 'Choose from owned positions'" class="input mono" readonly />
             </label>
 
-            <label v-if="mode === 'Options' && optionsAction.startsWith('buy')" class="field">
-              <span>Notional</span>
-              <input v-model="optionsContracts" class="input" inputmode="numeric" />
-            </label>
-
-            <div v-if="mode === 'Options' && optionsAction === 'exerciseShout'" class="field">
-              <span>Oracle source</span>
-              <input value="Latest fresh mark published on-chain" class="input" readonly />
+            <div v-if="mode === 'Options' && optionsAction.startsWith('buy')" class="field">
+              <span>Contract pricing</span>
+              <input
+                :value="selectedOptionsSeries ? `${selectedOptionsSeries.premiumBps} premium bps / ${selectedOptionsSeries.collateralMultiplierBps} collateral bps` : 'Choose a live series'"
+                class="input mono"
+                readonly
+              />
             </div>
           </div>
         </div>
 
         <div class="action-row action-row--trade">
           <button class="button is-ghost" type="button" @click="previewPayload">Preview payload</button>
-          <button class="button" type="button" :disabled="draftBusy || submitBusy" @click="handlePrimaryAction">
+          <button
+            class="button"
+            type="button"
+            :disabled="!activeMutationStatus.ready || draftBusy || submitBusy"
+            @click="handlePrimaryAction"
+          >
             {{ primaryActionLabel }}
           </button>
         </div>
@@ -1493,7 +1807,11 @@ const selectOptionsTicket = (ticketId: string) => {
         <div
           v-if="submitPipelineNote"
           class="notice"
-          :class="submitPipelineJson && submitPipelineNote.includes('reached') ? 'is-success' : 'is-warn'"
+          :class="submitPipelineOutcome === 'failed'
+            ? 'is-danger'
+            : submitPipelineOutcome === 'succeeded'
+              ? 'is-success'
+              : 'is-warn'"
         >
           {{ submitPipelineNote }}
         </div>
@@ -1523,11 +1841,11 @@ const selectOptionsTicket = (ticketId: string) => {
             </div>
             <div class="market-list__stats">
               <strong>{{ position.size }}</strong>
-              <span>{{ position.collateral }}</span>
+              <span>{{ position.margin }} margin</span>
             </div>
           </button>
           <button
-            v-for="series in mode === 'Options' ? liveOptionSeries : []"
+            v-for="series in mode === 'Options' && optionsAction.startsWith('buy') ? optionSeriesForPurchase : []"
             :key="series.id"
             class="market-list__item"
             :class="{ 'is-active': series.id === optionsSeriesId && optionsAction.startsWith('buy') }"
@@ -1539,12 +1857,12 @@ const selectOptionsTicket = (ticketId: string) => {
               <span class="market-list__route">{{ series.active ? 'active' : 'inactive' }}</span>
             </div>
             <div class="market-list__stats">
-              <strong>{{ series.premium }}</strong>
+              <strong>{{ series.premiumBps }} bps</strong>
               <span>{{ series.openNotional }} open</span>
             </div>
           </button>
           <button
-            v-for="ticket in mode === 'Options' && optionsAction.startsWith('exercise') ? liveOptionTickets : []"
+            v-for="ticket in mode === 'Options' && optionsAction.startsWith('exercise') ? exercisableOptionTickets : []"
             :key="ticket.id"
             class="market-list__item"
             :class="{ 'is-active': ticket.id === optionsTicketId }"

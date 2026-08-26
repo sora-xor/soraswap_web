@@ -7,7 +7,7 @@ import {
   normalizeBridgeProofSubmitPayload,
   parseSccpBridgeSubmitResponseJson
 } from '@iroha/iroha-js/sccp';
-import { authorityFeePayment } from '@/services/contracts';
+import { createAuthorityFeePayment } from '@/services/contracts';
 import { STORAGE_KEYS } from '@/services/env';
 import { readResponseMessage } from '@/services/norito';
 import type {
@@ -20,13 +20,13 @@ import type {
 
 const MAX_HISTORY_ITEMS = 12;
 
-export const BRIDGE_DOMAINS: BridgeDomainDescriptor[] = [
-  { id: SCCP_DOMAIN_SORA, key: 'sora', label: 'Sora', family: 'Sora', direction: 'local', shortLabel: 'SORA' },
+export const BRIDGE_DOMAINS: readonly BridgeDomainDescriptor[] = Object.freeze([
+  { id: SCCP_DOMAIN_SORA, key: 'sora', label: 'Sora Taira', family: 'Sora', direction: 'local', shortLabel: 'SORA' },
   { id: SCCP_DOMAIN_ETH, key: 'ethereum', label: 'Ethereum', family: 'EVM', direction: 'remote', shortLabel: 'ETH' },
   { id: SCCP_DOMAIN_BSC, key: 'bsc', label: 'BNB Smart Chain', family: 'EVM', direction: 'remote', shortLabel: 'BSC' },
   { id: SCCP_DOMAIN_SOLANA, key: 'solana', label: 'Solana', family: 'Solana', direction: 'remote', shortLabel: 'SOL' },
   { id: SCCP_DOMAIN_TRON, key: 'tron', label: 'TRON', family: 'TRON', direction: 'remote', shortLabel: 'TRON' }
-];
+]);
 
 const safeGetItem = (key: string) => {
   if (typeof window === 'undefined') return null;
@@ -55,7 +55,8 @@ export const normalizeBridgeMessageId = (value: string) => {
 };
 
 export const normalizeBridgeHeight = (value: string | number) => {
-  const numeric = typeof value === 'number' ? value : Number.parseInt(String(value).trim(), 10);
+  const normalized = typeof value === 'number' ? String(value) : value.trim();
+  const numeric = /^[1-9]\d*$/u.test(normalized) ? Number(normalized) : Number.NaN;
   if (!Number.isSafeInteger(numeric) || numeric <= 0) {
     throw new Error('Block height must be a positive safe integer.');
   }
@@ -113,7 +114,7 @@ export const buildBridgeProofSubmitRequest = (input: {
 }): BridgeProofSubmitRequest =>
   normalizeBridgeProofSubmitPayload({
     authority: input.authority.trim(),
-    fee_payment: authorityFeePayment(input.gasLimit ?? 5000),
+    fee_payment: createAuthorityFeePayment(input.gasLimit ?? 5000),
     destination_proof_b64: input.destinationProofBase64.trim()
   });
 

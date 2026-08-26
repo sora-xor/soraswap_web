@@ -1,9 +1,8 @@
 import { generatedSoraswapRegistry } from '@/generated/soraswapRegistry';
 import type {
-  ContractInstance,
   ModuleRegistrySummary,
   RegistryCoverageSummary,
-  SoraswapRegistryEntry
+  SoraswapContractRegistry
 } from '@/types';
 
 export type ContractRole =
@@ -19,7 +18,23 @@ export type ContractRole =
   | 'spotPool'
   | 'spotRouter';
 
-const ROLE_CONTRACT_KEYS: Record<ContractRole, string> = {
+export type ContractRoleRegistryStatusKind =
+  | 'registry-unavailable'
+  | 'registry-missing'
+  | 'network-unverified'
+  | 'network-mismatch'
+  | 'configured';
+
+export interface ContractRoleRegistryStatus {
+  role: ContractRole;
+  contractKey: string;
+  contractAddress: string | null;
+  status: ContractRoleRegistryStatusKind;
+  ready: boolean;
+  reason: string | null;
+}
+
+export const CONTRACT_KEY_BY_ROLE = {
   automationQueue: 'automation.job_queue',
   coverPolicyManager: 'cover.policy_manager',
   farm: 'farms.farm',
@@ -31,7 +46,7 @@ const ROLE_CONTRACT_KEYS: Record<ContractRole, string> = {
   referralRegistry: 'referral.registry',
   spotPool: 'dlmm.dlmm_pool',
   spotRouter: 'dlmm.dlmm_router'
-};
+} as const satisfies Record<ContractRole, string>;
 
 const MODULE_ROLE_MAP: Record<string, ContractRole[]> = {
   automation: ['automationQueue'],
@@ -46,63 +61,145 @@ const MODULE_ROLE_MAP: Record<string, ContractRole[]> = {
   referral: ['referralRegistry']
 };
 
-const registryEntries = generatedSoraswapRegistry.contracts;
-const registryByContractKey = new Map(registryEntries.map((entry) => [entry.contractKey, entry]));
-const registryByContractAlias = new Map(registryEntries.map((entry) => [entry.contractAlias, entry]));
+export const resolveContractKeyForRole = (role: ContractRole) => CONTRACT_KEY_BY_ROLE[role];
 
-export const normalizeHashHex = (value: string | null | undefined) =>
-  value ? value.replace(/^hash:/i, '').replace(/#.*$/, '').toLowerCase() : null;
-
-export const getSoraswapRegistry = () => generatedSoraswapRegistry;
-
-export const getRegistrySourceLabel = () =>
-  generatedSoraswapRegistry.sourceEnv === 'compiled' ? 'compiled manifests' : generatedSoraswapRegistry.sourceEnv;
-
-export const getRegistryEntry = (contractAliasOrKey: string) =>
-  registryByContractAlias.get(contractAliasOrKey) || registryByContractKey.get(contractAliasOrKey) || null;
-
-export const resolveContractAliasForRole = (role: ContractRole) =>
-  registryByContractKey.get(ROLE_CONTRACT_KEYS[role])?.contractAlias || null;
-
-export const getModuleContractAliases = (moduleId: string) =>
-  (MODULE_ROLE_MAP[moduleId] || [])
-    .map((role) => resolveContractAliasForRole(role))
-    .filter((value): value is string => Boolean(value));
-
-export const findRuntimeContract = (
-  instances: ContractInstance[] | null | undefined,
-  contractAlias: string
-) => (instances || []).find((item) => item.contract_alias === contractAlias) || null;
-
-export const summarizeRegistryCoverage = (
-  instances: ContractInstance[] | null | undefined
-): RegistryCoverageSummary => {
-  const discovered = registryEntries.filter((entry) => findRuntimeContract(instances, entry.contractAlias));
-  const discoveredAliases = new Set(discovered.map((entry) => entry.contractAlias));
-  return {
-    expectedTotal: registryEntries.length,
-    discoveredTotal: discovered.length,
-    verifiedTotal: discovered.length,
-    missingContractAliases: registryEntries
-      .map((entry) => entry.contractAlias)
-      .filter((contractAlias) => !discoveredAliases.has(contractAlias))
-  };
-};
-
-export const summarizeModuleRegistryCoverage = (
-  moduleId: string,
-  instances: ContractInstance[] | null | undefined
-): ModuleRegistrySummary => {
-  const expectedEntries = getModuleContractAliases(moduleId)
-    .map((contractAlias) => getRegistryEntry(contractAlias))
-    .filter((entry): entry is SoraswapRegistryEntry => Boolean(entry));
-  const discoveredEntries = expectedEntries.filter((entry) =>
-    findRuntimeContract(instances, entry.contractAlias)
+export const createRegistryAccess = (registry: SoraswapContractRegistry) => {
+  const registryEntries = registry.contracts;
+  const registryByContractKey = new Map(
+    registryEntries.map((entry) => [entry.contractKey, entry])
   );
+  const registryByContractAddress = new Map(
+    registryEntries.map((entry) => [entry.contractAddress, entry])
+  );
+  const getRegistryNetworkId = () => registry.status === 'ready' ? registry.networkId : null;
+  const isRegistryNetworkMatch = (networkId: string | null | undefined) =>
+    registry.status === 'ready' && Boolean(networkId) && networkId === registry.networkId;
+  const resolveContractAddressForRole = (role: ContractRole) =>
+    registryByContractKey.get(resolveContractKeyForRole(role))?.contractAddress || null;
+
+  const getContractRoleRegistryStatus = (
+    role: ContractRole,
+    networkId: string | null
+  ): ContractRoleRegistryStatus => {
+    const contractKey = resolveContractKeyForRole(role);
+    if (registry.status === 'unavailable') {
+      return {
+        role,
+        contractKey,
+        contractAddress: null,
+        status: 'registry-unavailable',
+        ready: false,
+        reason: 'Current deployment evidence is unavailable; contract reads and writes are disabled.'
+      };
+    }
+
+    const entry = registryByContractKey.get(contractKey) || null;
+    if (!entry) {
+      return {
+        role,
+        contractKey,
+        contractAddress: null,
+        status: 'registry-missing',
+        ready: false,
+        reason: `${contractKey} is not deployed in the generated registry for this release.`
+      };
+    }
+
+    if (!networkId) {
+      return {
+        role,
+        contractKey,
+        contractAddress: null,
+        status: 'network-unverified',
+        ready: false,
+        reason: `${contractKey} remains disabled until Torii block 1 proves the endpoint NetworkId.`
+      };
+    }
+
+    if (!isRegistryNetworkMatch(networkId)) {
+      return {
+        role,
+        contractKey,
+        contractAddress: null,
+        status: 'network-mismatch',
+        ready: false,
+        reason: `${contractKey} is bound to ${registry.networkId}, not the endpoint-proven network ${networkId}.`
+      };
+    }
+
+    return {
+      role,
+      contractKey,
+      contractAddress: entry.contractAddress,
+      status: 'configured',
+      ready: true,
+      reason: null
+    };
+  };
+
+  const summarizeRegistryCoverage = (networkId: string | null): RegistryCoverageSummary => {
+    const roleContractKeys = Object.values(CONTRACT_KEY_BY_ROLE);
+    const configuredRoleTotal = roleContractKeys.filter((contractKey) =>
+      registryByContractKey.has(contractKey)
+    ).length;
+    return {
+      status: registry.status,
+      networkId: getRegistryNetworkId(),
+      networkMatches: isRegistryNetworkMatch(networkId),
+      manifestTotal: registryEntries.length,
+      configuredRoleTotal,
+      missingContractKeys: roleContractKeys.filter((contractKey) =>
+        !registryByContractKey.has(contractKey)
+      )
+    };
+  };
+
+  const summarizeModuleRegistryCoverage = (
+    moduleId: string,
+    networkId: string | null
+  ): ModuleRegistrySummary => {
+    const roles = MODULE_ROLE_MAP[moduleId] || [];
+    return {
+      moduleId,
+      networkMatches: isRegistryNetworkMatch(networkId),
+      requiredRoleTotal: roles.length,
+      configuredRoleTotal: roles.filter((role) =>
+        registryByContractKey.has(resolveContractKeyForRole(role))
+      ).length
+    };
+  };
+
   return {
-    moduleId,
-    expectedTotal: expectedEntries.length,
-    discoveredTotal: discoveredEntries.length,
-    verifiedTotal: discoveredEntries.length
+    getSoraswapRegistry: () => registry,
+    getRegistrySourceLabel: () => registry.status === 'ready'
+      ? registry.sourceEnv
+      : `${registry.sourceEnv} (deployment evidence unavailable)`,
+    getRegistryNetworkId,
+    isRegistryNetworkMatch,
+    getRegistryEntry: (contractAddressOrKey: string) =>
+      registryByContractAddress.get(contractAddressOrKey) ||
+      registryByContractKey.get(contractAddressOrKey) ||
+      null,
+    resolveContractAddressForRole,
+    getContractRoleRegistryStatus,
+    getModuleContractAddresses: (moduleId: string) =>
+      (MODULE_ROLE_MAP[moduleId] || [])
+        .map((role) => resolveContractAddressForRole(role))
+        .filter((value): value is string => Boolean(value)),
+    summarizeRegistryCoverage,
+    summarizeModuleRegistryCoverage
   };
 };
+
+export const {
+  getSoraswapRegistry,
+  getRegistrySourceLabel,
+  getRegistryNetworkId,
+  isRegistryNetworkMatch,
+  getRegistryEntry,
+  resolveContractAddressForRole,
+  getContractRoleRegistryStatus,
+  getModuleContractAddresses,
+  summarizeRegistryCoverage,
+  summarizeModuleRegistryCoverage
+} = createRegistryAccess(generatedSoraswapRegistry);

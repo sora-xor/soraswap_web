@@ -2,7 +2,6 @@
 import { computed, ref, watch } from 'vue';
 import { Icons } from '@/components/ui/Icons';
 import {
-  extractAssetDefinitionSelector,
   resolveAssetDefinitionMetadata,
   type AssetDefinitionMetadata
 } from '@/services/assets';
@@ -29,7 +28,7 @@ let assetRequestId = 0;
 watch(
   () => [props.toriiUrl, props.accountState.assets.map((asset) => asset.asset).join('|')],
   async () => {
-    const selectors = [...new Set(props.accountState.assets.map((asset) => extractAssetDefinitionSelector(asset.asset)))];
+    const selectors = [...new Set(props.accountState.assets.map((asset) => asset.asset))];
     const missing = selectors.filter((selector) => !(selector in assetMetadata.value));
     if (!missing.length) return;
 
@@ -55,7 +54,7 @@ watch(
 
 const assetRows = computed(() =>
   props.accountState.assets.map((asset) => {
-    const selector = extractAssetDefinitionSelector(asset.asset);
+    const selector = asset.asset;
     const metadata = assetMetadata.value[selector];
     return {
       id: asset.asset,
@@ -101,7 +100,7 @@ const assetRows = computed(() =>
       <div class="action-row">
         <button class="button" type="button" @click="emit('open-connect')">
           <component :is="Icons.Wallet" :size="16" />
-          Connect / watch
+          Connect wallet
         </button>
         <button class="button is-ghost" type="button" @click="emit('navigate', 'swap')">
           <component :is="Icons.Swap" :size="16" />
@@ -120,16 +119,16 @@ const assetRows = computed(() =>
 
       <section v-if="!accountState.accountId" class="panel empty-state">
         <p class="eyebrow">Read mode</p>
-        <h3 class="panel-title">Set an authority account to load balances and prepare drafts</h3>
+        <h3 class="panel-title">Connect a wallet or choose a read-only watch account</h3>
         <p class="panel-subtitle">
-          Use the wallet drawer to connect a session or watch an account. The same account id flows straight into Swap, DeFi, and Launchpad draft prep.
+          Connect approval authorizes contract calls. A watch account only loads public balances and activity and can be set in More.
         </p>
         <div class="action-row">
           <button class="button" type="button" @click="emit('open-connect')">
-            Open wallet and account setup
+            Connect wallet
           </button>
-          <button class="button is-ghost" type="button" @click="emit('navigate', 'swap')">
-            Go to Swap
+          <button class="button is-ghost" type="button" @click="emit('navigate', 'more')">
+            Set watch account
           </button>
         </div>
       </section>

@@ -11,7 +11,17 @@ const aliasResolutionCache = new Map<string, Promise<string>>();
 const assetDefinitionCache = new Map<string, Promise<AssetDefinitionResponse>>();
 const tokenMetadataCache = new Map<string, Promise<TokenAssetMetadata>>();
 const CANONICAL_QUANTITY = /^(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?$/u;
-const ALIAS_BINDING_STATUSES = new Set(['permanent', 'leased_active']);
+const ALIAS_BINDING_STATUSES = new Set([
+  'permanent',
+  'leased_active',
+  'leased_grace',
+  'expired_pending_cleanup'
+]);
+const RESOLVABLE_ALIAS_BINDING_STATUSES = new Set([
+  'permanent',
+  'leased_active',
+  'leased_grace'
+]);
 const TAIRA_XOR_ALIAS = 'xor#universal';
 const TAIRA_XOR_ASSET_DEFINITION_ID = '6TEAJqbb8oEPmLncoNiMRbLEK6tw';
 const TAIRA_XOR_SCALE = 9;
@@ -100,6 +110,9 @@ const validateAliasResolveResponse = (value: unknown, requestedAlias: string) =>
     if (Object.hasOwn(response, field)) exactString(response[field], `Asset alias response.${field}`);
   }
   const binding = validateAliasBinding(response.alias_binding, requestedAlias);
+  if (!RESOLVABLE_ALIAS_BINDING_STATUSES.has(binding.status)) {
+    throw new Error('Asset alias binding is not currently resolvable.');
+  }
   if (
     requestedAlias === TAIRA_XOR_ALIAS &&
     (response.asset_definition_id !== TAIRA_XOR_ASSET_DEFINITION_ID || binding.status !== 'permanent')
@@ -176,6 +189,9 @@ const validateAssetDefinitionResponse = (value: unknown, selector: string) => {
       throw new Error('Asset definition response is not actively bound to the requested alias selector.');
     }
     const binding = validateAliasBinding(response.alias_binding, selector);
+    if (!RESOLVABLE_ALIAS_BINDING_STATUSES.has(binding.status)) {
+      throw new Error('Asset definition alias binding is not currently resolvable.');
+    }
     if (
       selector === TAIRA_XOR_ALIAS &&
       (response.id !== TAIRA_XOR_ASSET_DEFINITION_ID || binding.status !== 'permanent' || spec.scale !== TAIRA_XOR_SCALE)
@@ -196,6 +212,15 @@ export interface AssetDefinitionMetadata {
 export interface TokenAssetMetadata extends AssetDefinitionMetadata {
   token: string;
 }
+
+export const requireAssetScale = (metadata: { scale: unknown }, label: string) => {
+  if (!Number.isSafeInteger(metadata.scale) || (metadata.scale as number) < 0) {
+    throw new Error(
+      `${label} does not expose a valid non-negative integer scale on this Torii endpoint.`
+    );
+  }
+  return metadata.scale as number;
+};
 
 const fetchAliasResolution = async (baseUrl: string, alias: string): Promise<string> => {
   const cacheKey = `${baseUrl}::${alias}`;
@@ -295,9 +320,9 @@ export const resolveAssetDefinitionMetadata = async (
   const definition = await fetchAssetDefinition(baseUrl, selector, label);
   return {
     id: definition.id,
-    alias: definition.alias || null,
-    scale: definition.spec?.scale ?? null,
-    name: definition.name || definition.alias || definition.id
+    alias: definition.alias,
+    scale: definition.spec.scale,
+    name: definition.name
   };
 };
 
@@ -354,5 +379,3 @@ export const resolveTokenAssetMetadata = async (
     throw caught;
   }
 };
-
-export const extractAssetDefinitionSelector = (assetId: string) => assetId.split('##')[0]?.trim() || assetId.trim();

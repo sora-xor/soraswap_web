@@ -6,6 +6,7 @@ export default defineConfig({
   base: process.env.VITE_BASE || '/',
   plugins: [vue()],
   resolve: {
+    preserveSymlinks: true,
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url))
     }
@@ -18,4 +19,3 @@ export default defineConfig({
     environment: 'node'
   }
 });
-

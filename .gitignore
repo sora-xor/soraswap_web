@@ -41,6 +41,7 @@ output/
 # Local IPFS / diagnostics
 .ipfs/
 ipfs-build/
+artifacts/sorafs-*/
 tmp/
 tmp_*/
 reports/
@@ -55,4 +56,3 @@ reports/
 # Playwright / screenshots
 playwright-report/
 test-results/
-

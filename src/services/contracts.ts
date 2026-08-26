@@ -1,7 +1,5 @@
 import type {
   ContractCallDraftRequest,
-  ContractCallResponse,
-  ContractCallSubmitRequest,
   ContractStateQuery,
   ContractStateResponse,
   ContractViewRequest,
@@ -9,88 +7,23 @@ import type {
   CoverManagerConfig,
   DlmmMirrorState,
   DlmmPoolConfig,
+  FeePaymentIntent,
   FarmConfig,
   ToriiCanonicalJsonPost
 } from '@/types';
-import { contractPayloadDigestHex } from '@iroha/iroha-js/contract-payload';
-import type { CanonicalContractPayloadValue } from '@iroha/iroha-js/contract-payload';
+import {
+  assertSignedContractCallRequest,
+  assertUnsignedContractCallRequest,
+  validateContractCallDraft,
+  validateContractCallSubmission
+} from '@/services/contractDraft';
 import { readResponseMessage } from '@/services/norito';
-import { validatedTransactionPayloadBytes } from '@/services/connectSignature';
-import { normalizePipelineTransactionStatus } from '@/services/torii';
+import { getRegistryEntry } from '@/services/registry';
 import { requireCompleteRoutedRead } from '@/services/routedRead';
 
-export const authorityFeePayment = (gasLimit: number) => {
-  if (!Number.isSafeInteger(gasLimit) || gasLimit <= 0) {
-    throw new Error('gas limit must be a positive safe integer');
-  }
-  return {
-    payer: 'authority' as const,
-    value: {
-      charge_limits: [],
-      gas_limit: gasLimit
-    }
-  };
-};
+type JsonRecord = Record<string, unknown>;
 
-const fetchJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
-  const response = await fetch(url, {
-    ...init,
-    headers: {
-      Accept: 'application/json',
-      ...(init?.headers || {})
-    }
-  });
-  requireCompleteRoutedRead(response);
-  if (!response.ok) {
-    const message = await readResponseMessage(response);
-    throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
-  }
-  return (await response.json()) as T;
-};
-
-const CONTRACT_CALL_RESPONSE_FIELDS = new Set([
-  'ok',
-  'submitted',
-  'dataspace',
-  'contract_address',
-  'code_hash_hex',
-  'abi_hash_hex',
-  'creation_time_ms',
-  'transaction_ttl_ms',
-  'tx_hash_hex',
-  'pipeline_status',
-  'entrypoint_hash_hex',
-  'transaction_payload_b64',
-  'signing_message_b64',
-  'entrypoint',
-  'operation_receipt'
-]);
-const CONTRACT_OPERATION_RECEIPT_FIELDS = new Set([
-  'operation_kind',
-  'status',
-  'transport',
-  'dataspace',
-  'contract_alias',
-  'contract_address',
-  'code_hash_hex',
-  'abi_hash_hex',
-  'tx_hash_hex',
-  'entrypoint',
-  'entrypoint_hash_hex',
-  'gas_limit',
-  'gas_used',
-  'fee_payment',
-  'payload_digest_hex'
-]);
-const AUTHORITY_FEE_PAYMENT_FIELDS = new Set(['payer', 'value']);
-const AUTHORITY_FEE_PAYMENT_VALUE_FIELDS = new Set(['charge_limits', 'gas_limit']);
-const FEE_CHARGE_LIMIT_FIELDS = new Set(['kind', 'asset_definition_id', 'max_amount']);
-const FEE_CHARGE_KIND_FIELDS = new Set(['kind', 'value']);
-const FEE_CHARGE_KIND_ORDER = new Map([
-  ['nexus', 0],
-  ['pipeline_gas', 1]
-]);
-const CONTRACT_VIEW_RESPONSE_FIELDS = new Set([
+const VIEW_RESPONSE_FIELDS = new Set([
   'ok',
   'dataspace',
   'contract_address',
@@ -99,449 +32,104 @@ const CONTRACT_VIEW_RESPONSE_FIELDS = new Set([
   'entrypoint',
   'result'
 ]);
-const CONTRACT_STATE_ENTRY_FIELDS = new Set([
+const STATE_ENTRY_FIELDS = new Set([
   'path',
   'found',
   'value_b64',
   'value_len',
   'value_json'
 ]);
+const CANONICAL_INTEGER = /^(?:0|-?[1-9][0-9]*)$/u;
+const CANONICAL_QUANTITY = /^(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?$/u;
+const STANDARD_BASE64 =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u;
 
-const asRecord = (value: unknown, label: string): Record<string, unknown> => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+const requireRecord = (value: unknown, label: string): JsonRecord => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error(`${label} must be an object.`);
   }
-  return value as Record<string, unknown>;
+  return value as JsonRecord;
 };
 
-const requireNonEmptyString = (value: unknown, label: string) => {
-  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) {
-    throw new Error(`${label} must be a non-empty exact string.`);
-  }
-  return value;
-};
-
-const contractAliasDataspaceAlias = (value: string, label: string) => {
-  const contractAlias = requireNonEmptyString(value, label);
-  const separator = contractAlias.indexOf('::');
-  if (separator <= 0 || separator !== contractAlias.lastIndexOf('::')) {
-    throw new Error(`${label} must contain one canonical :: separator.`);
-  }
-  const dataspaceAlias = contractAlias.slice(separator + 2).split('.').at(-1) || '';
-  if (!dataspaceAlias) {
-    throw new Error(`${label} must contain a dataspace alias.`);
-  }
-  return dataspaceAlias;
-};
-
-const requireHashOrNull = (value: unknown, label: string) => {
-  if (value === null || value === undefined) return null;
-  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/u.test(value)) {
-    throw new Error(`${label} must be a lowercase 32-byte hash or null.`);
-  }
-  return value;
-};
-
-const requireSafeUnsignedInteger = (value: unknown, label: string, allowZero = true) => {
-  if (!Number.isSafeInteger(value) || (value as number) < (allowZero ? 0 : 1)) {
-    throw new Error(`${label} must be ${allowZero ? 'a non-negative' : 'a positive'} safe integer.`);
-  }
-  return value as number;
-};
-
-const requireExactFields = (record: Record<string, unknown>, fields: Set<string>, label: string) => {
-  const actual = Object.keys(record);
-  const unexpected = actual.filter((field) => !fields.has(field));
-  const missing = [...fields].filter((field) => !Object.hasOwn(record, field));
-  if (unexpected.length > 0 || missing.length > 0) {
+const requireExactFields = (
+  record: JsonRecord,
+  required: Set<string>,
+  allowed: Set<string>,
+  label: string
+) => {
+  const missing = [...required].filter(
+    (field) => !Object.prototype.hasOwnProperty.call(record, field)
+  );
+  const unsupported = Object.keys(record).filter((field) => !allowed.has(field));
+  if (missing.length > 0 || unsupported.length > 0) {
     throw new Error(
-      `${label} must use the exact current fields` +
-        `${missing.length > 0 ? `; missing: ${missing.join(', ')}` : ''}` +
-        `${unexpected.length > 0 ? `; unsupported: ${unexpected.join(', ')}` : ''}.`
+      `${label} does not match the exact current fields` +
+        (missing.length > 0 ? `; missing: ${missing.join(', ')}` : '') +
+        (unsupported.length > 0 ? `; unsupported: ${unsupported.join(', ')}` : '') +
+        '.'
     );
   }
 };
 
-const requireCanonicalPositiveQuantity = (value: unknown, label: string) => {
+const requireExactString = (value: unknown, label: string) => {
+  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) {
+    throw new Error(`${label} must be an exact non-empty string.`);
+  }
+  return value;
+};
+
+const requireSafeUnsignedInteger = (
+  value: unknown,
+  label: string,
+  { positive = false } = {}
+) => {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < (positive ? 1 : 0)
+  ) {
+    throw new Error(
+      `${label} must be a ${positive ? 'positive' : 'non-negative'} safe integer.`
+    );
+  }
+  return value;
+};
+
+const requireCanonicalInteger = (value: unknown, label: string) => {
+  if (typeof value !== 'string' || !CANONICAL_INTEGER.test(value)) {
+    throw new Error(`${label} must be a canonical integer string.`);
+  }
+  return value;
+};
+
+const requireCanonicalQuantity = (value: unknown, label: string) => {
   if (
     typeof value !== 'string' ||
     value.length > 155 ||
-    !/^(?:[1-9]\d*(?:\.\d*[1-9])?|0\.\d*[1-9])$/u.test(value) ||
+    !CANONICAL_QUANTITY.test(value) ||
     (value.includes('.') && value.length - value.indexOf('.') - 1 > 28)
   ) {
-    throw new Error(`${label} must be a positive canonical Quantity string.`);
+    throw new Error(`${label} must be a canonical Quantity string.`);
   }
   return value;
 };
 
-const validateAuthorityFeePayment = (
-  value: unknown,
-  expectedGasLimit: number,
-  allowQuotedChargeLimits: boolean,
-  label: string
-) => {
-  const payment = asRecord(value, label);
-  requireExactFields(payment, AUTHORITY_FEE_PAYMENT_FIELDS, label);
-  if (payment.payer !== 'authority') {
-    throw new Error(`${label} must use the authority payer.`);
+const requireSafeIntegerNumber = (value: unknown, label: string) => {
+  const canonical = requireCanonicalInteger(value, label);
+  const parsed = Number(canonical);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Error(`${label} exceeds the browser-safe integer range.`);
   }
-  const details = asRecord(payment.value, `${label} value`);
-  requireExactFields(details, AUTHORITY_FEE_PAYMENT_VALUE_FIELDS, `${label} value`);
-  if (details.gas_limit !== expectedGasLimit) {
-    throw new Error(`${label} gas_limit is not bound to the requested gas limit.`);
-  }
-  if (!Array.isArray(details.charge_limits)) {
-    throw new Error(`${label} charge_limits must be an array.`);
-  }
-  if (
-    details.charge_limits.length > (allowQuotedChargeLimits ? FEE_CHARGE_KIND_ORDER.size : 0)
-  ) {
-    throw new Error(
-      allowQuotedChargeLimits
-        ? `${label} contains too many quoted charge limits.`
-        : `${label} request charge_limits must be empty so Torii can supply the authoritative quote.`
-    );
-  }
-
-  let previousKindOrder = -1;
-  for (const [index, rawLimit] of details.charge_limits.entries()) {
-    const limitLabel = `${label} charge_limits[${index}]`;
-    const limit = asRecord(rawLimit, limitLabel);
-    requireExactFields(limit, FEE_CHARGE_LIMIT_FIELDS, limitLabel);
-    const kind = asRecord(limit.kind, `${limitLabel} kind`);
-    requireExactFields(kind, FEE_CHARGE_KIND_FIELDS, `${limitLabel} kind`);
-    if (kind.value !== null || typeof kind.kind !== 'string') {
-      throw new Error(`${limitLabel} kind must use the current tagged-unit shape.`);
-    }
-    const kindOrder = FEE_CHARGE_KIND_ORDER.get(kind.kind);
-    if (kindOrder === undefined || kindOrder <= previousKindOrder) {
-      throw new Error(`${label} charge_limits must use unique canonical nexus/pipeline_gas order.`);
-    }
-    previousKindOrder = kindOrder;
-    requireNonEmptyString(limit.asset_definition_id, `${limitLabel} asset_definition_id`);
-    requireCanonicalPositiveQuantity(limit.max_amount, `${limitLabel} max_amount`);
-  }
+  return parsed;
 };
 
-const validateContractCallRequestFeePayment = (request: ContractCallDraftRequest) => {
-  const requestFeePayment = asRecord(request.fee_payment, 'contract-call request fee_payment');
-  const requestFeePaymentValue = asRecord(
-    requestFeePayment.value,
-    'contract-call request fee_payment value'
-  );
-  const requestedGasLimit = requireSafeUnsignedInteger(
-    requestFeePaymentValue.gas_limit,
-    'contract-call request fee_payment gas_limit',
-    false
-  );
-  validateAuthorityFeePayment(
-    request.fee_payment,
-    requestedGasLimit,
-    false,
-    'contract-call request fee_payment'
-  );
-  return requestedGasLimit;
+const throwIfAborted = (signal?: AbortSignal) => {
+  if (!signal?.aborted) return;
+  if (signal.reason !== undefined) throw signal.reason;
+  throw new DOMException('The request was aborted.', 'AbortError');
 };
 
-const validateContractViewResponse = (
-  payload: unknown,
-  request: ContractViewRequest
-): ContractViewResponse => {
-  const response = asRecord(payload, 'Torii contract-view response');
-  requireExactFields(response, CONTRACT_VIEW_RESPONSE_FIELDS, 'Torii contract-view response');
-  if (response.ok !== true) {
-    throw new Error('Torii contract-view response was not successful.');
-  }
-  const expectedDataspaceAlias = contractAliasDataspaceAlias(
-    request.contract_alias,
-    'contract-view request contract_alias'
-  );
-  if (response.dataspace !== expectedDataspaceAlias) {
-    throw new Error('Torii contract-view response dataspace alias does not match the requested contract.');
-  }
-  requireNonEmptyString(
-    response.contract_address,
-    'Torii contract-view response contract_address'
-  );
-  if (requireHashOrNull(response.code_hash_hex, 'Torii contract-view response code_hash_hex') === null) {
-    throw new Error('Torii contract-view response code_hash_hex is required.');
-  }
-  if (requireHashOrNull(response.abi_hash_hex, 'Torii contract-view response abi_hash_hex') === null) {
-    throw new Error('Torii contract-view response abi_hash_hex is required.');
-  }
-  if (response.entrypoint !== request.entrypoint) {
-    throw new Error('Torii contract-view response is not bound to the requested entrypoint.');
-  }
-  return response as unknown as ContractViewResponse;
-};
-
-const validateContractStateResponse = (
-  payload: unknown,
-  query: ContractStateQuery
-): ContractStateResponse => {
-  const response = asRecord(payload, 'Torii contract-state response');
-  const selectors = [query.path, query.paths, query.prefix].filter(
-    (value): value is string => typeof value === 'string' && value.length > 0
-  );
-  if (selectors.length !== 1) {
-    throw new Error('contract-state request requires exactly one current path, paths, or prefix selector.');
-  }
-  requireNonEmptyString(query.contract_alias, 'contract-state request contract_alias');
-
-  const selectorField = query.path ? 'path' : query.paths ? 'paths' : 'prefix';
-  const requiredFields = new Set([
-    'contract_address',
-    'contract_alias',
-    selectorField,
-    'entries',
-    'offset',
-    'limit'
-  ]);
-  const allowedFields = new Set(requiredFields);
-  if (selectorField === 'prefix') allowedFields.add('next_offset');
-  const unexpected = Object.keys(response).filter((field) => !allowedFields.has(field));
-  const missing = [...requiredFields].filter((field) => !Object.hasOwn(response, field));
-  if (unexpected.length > 0 || missing.length > 0) {
-    throw new Error(
-      `Torii contract-state response does not match the exact current selector DTO` +
-        `${missing.length > 0 ? `; missing: ${missing.join(', ')}` : ''}` +
-        `${unexpected.length > 0 ? `; unsupported: ${unexpected.join(', ')}` : ''}.`
-    );
-  }
-  if (response.contract_alias !== query.contract_alias) {
-    throw new Error('Torii contract-state response is not bound to the requested contract alias.');
-  }
-  requireNonEmptyString(response.contract_address, 'Torii contract-state response contract_address');
-  if (!Array.isArray(response.entries)) {
-    throw new Error('Torii contract-state response entries must be an array.');
-  }
-
-  const requestedPaths = query.paths
-    ? query.paths.split(',').map((path) => path.trim()).filter(Boolean)
-    : [];
-  const expectedOffset = selectorField === 'prefix' ? (query.offset ?? 0) : 0;
-  const expectedLimit =
-    selectorField === 'path'
-      ? 1
-      : selectorField === 'paths'
-        ? requestedPaths.length
-        : Math.min(query.limit ?? 1000, 10_000);
-  requireSafeUnsignedInteger(expectedOffset, 'contract-state request offset');
-  requireSafeUnsignedInteger(expectedLimit, 'contract-state request limit');
-  if (response.offset !== expectedOffset || response.limit !== expectedLimit) {
-    throw new Error('Torii contract-state response pagination is not bound to the exact request.');
-  }
-
-  const expectedSelector =
-    selectorField === 'paths' ? requestedPaths : selectorField === 'path' ? query.path : query.prefix;
-  if (
-    (selectorField === 'paths' &&
-      (!Array.isArray(response.paths) ||
-        response.paths.length !== requestedPaths.length ||
-        response.paths.some((path, index) => path !== requestedPaths[index]))) ||
-    (selectorField !== 'paths' && response[selectorField] !== expectedSelector)
-  ) {
-    throw new Error('Torii contract-state response selector is not bound to the exact request.');
-  }
-  if (
-    (selectorField === 'path' && response.entries.length !== 1) ||
-    (selectorField === 'paths' && response.entries.length !== requestedPaths.length) ||
-    (selectorField === 'prefix' && response.entries.length > expectedLimit)
-  ) {
-    throw new Error('Torii contract-state response entry count is not bound to the exact request.');
-  }
-
-  response.entries.forEach((rawEntry, index) => {
-    const label = `Torii contract-state response entries[${index}]`;
-    const entry = asRecord(rawEntry, label);
-    const entryFields = Object.keys(entry);
-    const unexpectedEntryFields = entryFields.filter((field) => !CONTRACT_STATE_ENTRY_FIELDS.has(field));
-    if (
-      unexpectedEntryFields.length > 0 ||
-      !Object.hasOwn(entry, 'path') ||
-      !Object.hasOwn(entry, 'found')
-    ) {
-      throw new Error(`${label} does not match the current entry DTO.`);
-    }
-    const path = requireNonEmptyString(entry.path, `${label}.path`);
-    if (typeof entry.found !== 'boolean') {
-      throw new Error(`${label}.found must be boolean.`);
-    }
-    if (
-      (selectorField === 'path' && path !== query.path) ||
-      (selectorField === 'paths' && path !== requestedPaths[index]) ||
-      (selectorField === 'prefix' && path !== query.prefix && !path.startsWith(`${query.prefix}/`))
-    ) {
-      throw new Error(`${label}.path is not bound to the exact request selector.`);
-    }
-    if (query.include_value === false && (Object.hasOwn(entry, 'value_b64') || Object.hasOwn(entry, 'value_len'))) {
-      throw new Error(`${label} returned raw value fields when include_value=false.`);
-    }
-    if (Object.hasOwn(entry, 'value_b64')) {
-      if (
-        typeof entry.value_b64 !== 'string' ||
-        !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(entry.value_b64)
-      ) {
-        throw new Error(`${label}.value_b64 must be canonical padded base64.`);
-      }
-    }
-    if (Object.hasOwn(entry, 'value_len')) {
-      requireSafeUnsignedInteger(entry.value_len, `${label}.value_len`);
-    }
-    if (Object.hasOwn(entry, 'value_json') && query.decode !== 'json') {
-      throw new Error(`${label}.value_json requires the current decode=json request.`);
-    }
-  });
-
-  if (Object.hasOwn(response, 'next_offset')) {
-    const nextOffset = requireSafeUnsignedInteger(
-      response.next_offset,
-      'Torii contract-state response next_offset',
-      false
-    );
-    if (nextOffset !== expectedOffset + response.entries.length) {
-      throw new Error('Torii contract-state response next_offset is not canonical for this page.');
-    }
-  }
-  return response as unknown as ContractStateResponse;
-};
-
-const validateContractCallResponseShape = (
-  payload: unknown,
-  request: ContractCallDraftRequest
-): ContractCallResponse => {
-  const response = asRecord(payload, 'Torii contract-call response');
-  const unexpected = Object.keys(response).filter((field) => !CONTRACT_CALL_RESPONSE_FIELDS.has(field));
-  if (unexpected.length > 0) {
-    throw new Error(`Torii contract-call response contains unsupported fields: ${unexpected.join(', ')}.`);
-  }
-  if (response.ok !== true) {
-    throw new Error('Torii contract-call response was not successful.');
-  }
-  if (typeof response.submitted !== 'boolean') {
-    throw new Error('Torii contract-call response submitted flag must be boolean.');
-  }
-  const dataspace = requireNonEmptyString(response.dataspace, 'Torii response dataspace');
-  const expectedDataspaceAlias = contractAliasDataspaceAlias(
-    request.contract_alias,
-    'contract-call request contract_alias'
-  );
-  if (dataspace !== expectedDataspaceAlias) {
-    throw new Error('Torii contract-call response dataspace alias does not match the requested contract.');
-  }
-  if (requireHashOrNull(response.code_hash_hex, 'Torii response code_hash_hex') === null) {
-    throw new Error('Torii response code_hash_hex is required.');
-  }
-  if (requireHashOrNull(response.abi_hash_hex, 'Torii response abi_hash_hex') === null) {
-    throw new Error('Torii response abi_hash_hex is required.');
-  }
-  requireSafeUnsignedInteger(response.creation_time_ms, 'Torii response creation_time_ms');
-  if (response.transaction_ttl_ms !== null && response.transaction_ttl_ms !== undefined) {
-    requireSafeUnsignedInteger(response.transaction_ttl_ms, 'Torii response transaction_ttl_ms', false);
-  }
-  if (response.entrypoint !== request.entrypoint) {
-    throw new Error('Torii contract-call response is not bound to the requested entrypoint.');
-  }
-  const contractAddress = requireNonEmptyString(
-    response.contract_address,
-    'Torii response contract_address'
-  );
-
-  const receipt = asRecord(response.operation_receipt, 'Torii contract-call operation_receipt');
-  const unexpectedReceiptFields = Object.keys(receipt).filter(
-    (field) => !CONTRACT_OPERATION_RECEIPT_FIELDS.has(field)
-  );
-  if (unexpectedReceiptFields.length > 0) {
-    throw new Error(
-      `Torii contract-call receipt contains unsupported fields: ${unexpectedReceiptFields.join(', ')}.`
-    );
-  }
-  if (
-    receipt.operation_kind !== 'contract_call' ||
-    typeof receipt.status !== 'string' ||
-    receipt.transport !== 'torii' ||
-    receipt.dataspace !== dataspace ||
-    receipt.contract_alias !== request.contract_alias ||
-    receipt.contract_address !== contractAddress ||
-    receipt.code_hash_hex !== response.code_hash_hex ||
-    receipt.abi_hash_hex !== response.abi_hash_hex ||
-    receipt.entrypoint !== request.entrypoint
-  ) {
-    throw new Error('Torii contract-call receipt is not bound to the requested alias and entrypoint.');
-  }
-  const requestedGasLimit = validateContractCallRequestFeePayment(request);
-  if (receipt.gas_limit !== requestedGasLimit || receipt.gas_used != null) {
-    throw new Error('Torii contract-call receipt gas fields are not bound to the exact request.');
-  }
-  validateAuthorityFeePayment(
-    receipt.fee_payment,
-    requestedGasLimit,
-    true,
-    'Torii contract-call receipt fee_payment'
-  );
-  const payloadDigest = requireHashOrNull(
-    receipt.payload_digest_hex,
-    'Torii contract-call receipt payload_digest_hex'
-  );
-  if (payloadDigest === null) {
-    throw new Error('Torii contract-call receipt payload_digest_hex is required.');
-  }
-  if (
-    payloadDigest !==
-    contractPayloadDigestHex(request.payload as CanonicalContractPayloadValue | null | undefined)
-  ) {
-    throw new Error('Torii contract-call receipt payload_digest_hex is not bound to the exact request payload.');
-  }
-  return response as unknown as ContractCallResponse;
-};
-
-const validatePreparedContractCallResponse = (
-  payload: unknown,
-  request: ContractCallDraftRequest
-): ContractCallResponse => {
-  const response = validateContractCallResponseShape(payload, request);
-  if (
-    response.submitted ||
-    response.tx_hash_hex !== null ||
-    response.entrypoint_hash_hex !== null ||
-    response.pipeline_status != null ||
-    response.operation_receipt.status !== 'pending_signature' ||
-    response.operation_receipt.tx_hash_hex != null ||
-    response.operation_receipt.entrypoint_hash_hex != null
-  ) {
-    throw new Error('Torii contract-call draft contains submission state.');
-  }
-  validatedTransactionPayloadBytes(response);
-  return response;
-};
-
-const validateSubmittedContractCallResponse = (
-  payload: unknown,
-  request: ContractCallSubmitRequest
-): ContractCallResponse => {
-  const response = validateContractCallResponseShape(payload, request);
-  const transactionHash = requireHashOrNull(response.tx_hash_hex, 'Torii response tx_hash_hex');
-  if (
-    !response.submitted ||
-    transactionHash === null ||
-    requireHashOrNull(response.entrypoint_hash_hex, 'Torii response entrypoint_hash_hex') === null ||
-    response.pipeline_status == null ||
-    response.transaction_payload_b64 !== null ||
-    response.signing_message_b64 !== null ||
-    response.operation_receipt.status !== 'submitted' ||
-    response.operation_receipt.tx_hash_hex !== response.tx_hash_hex ||
-    response.operation_receipt.entrypoint_hash_hex !== response.entrypoint_hash_hex
-  ) {
-    throw new Error('Torii signed contract-call response does not contain canonical submission state.');
-  }
-  response.pipeline_status = normalizePipelineTransactionStatus(
-    response.pipeline_status,
-    transactionHash
-  );
-  return response;
-};
-
-const readCanonicalJsonResponse = async <T>(response: Response): Promise<T> => {
+const readJsonResponse = async <T>(response: Response): Promise<T> => {
   requireCompleteRoutedRead(response);
   if (!response.ok) {
     const message = await readResponseMessage(response);
@@ -550,139 +138,340 @@ const readCanonicalJsonResponse = async <T>(response: Response): Promise<T> => {
   return (await response.json()) as T;
 };
 
+const fetchJson = async <T>(url: string, init?: RequestInit): Promise<T> =>
+  readJsonResponse<T>(
+    await fetch(url, {
+      ...init,
+      headers: {
+        Accept: 'application/json',
+        ...(init?.headers || {})
+      }
+    })
+  );
+
 const postContractCall = async (
   postCanonicalJson: ToriiCanonicalJsonPost,
-  request: ContractCallDraftRequest
+  request: ContractCallDraftRequest,
+  signal?: AbortSignal
 ) => {
-  validateContractCallRequestFeePayment(request);
+  throwIfAborted(signal);
   const response = await postCanonicalJson({
     path: '/v1/contracts/call',
     authority: request.authority,
     body: request
   });
-  return readCanonicalJsonResponse<unknown>(response);
+  throwIfAborted(signal);
+  return readJsonResponse<unknown>(response);
 };
 
-export const prepareContractCallDraft = (
-  postCanonicalJson: ToriiCanonicalJsonPost,
-  request: ContractCallDraftRequest
-) =>
-  postContractCall(postCanonicalJson, request).then((response) =>
-    validatePreparedContractCallResponse(response, request)
-  );
+export const createAuthorityFeePayment = (gasLimit = 5000): FeePaymentIntent => {
+  if (!Number.isSafeInteger(gasLimit) || gasLimit <= 0) {
+    throw new Error('Contract call gas limit must be a positive safe integer.');
+  }
+  return {
+    payer: 'authority',
+    value: {
+      charge_limits: [],
+      gas_limit: gasLimit
+    }
+  };
+};
 
-export const submitContractCallDetached = (
+export const prepareContractCallDraft = async (
   postCanonicalJson: ToriiCanonicalJsonPost,
-  request: ContractCallSubmitRequest
-) =>
-  postContractCall(postCanonicalJson, request).then((response) =>
-    validateSubmittedContractCallResponse(response, request)
+  request: ContractCallDraftRequest,
+  signal?: AbortSignal
+) => {
+  const deployment = assertUnsignedContractCallRequest(request);
+  const response = await postContractCall(postCanonicalJson, request, signal);
+  throwIfAborted(signal);
+  return validateContractCallDraft(response, request, deployment);
+};
+
+export const submitContractCallDetached = async (
+  postCanonicalJson: ToriiCanonicalJsonPost,
+  request: ContractCallDraftRequest,
+  expectedDraftPayloadDigestHex: string,
+  signal?: AbortSignal
+) => {
+  const deployment = assertSignedContractCallRequest(
+    request,
+    expectedDraftPayloadDigestHex
   );
+  const response = await postContractCall(postCanonicalJson, request, signal);
+  throwIfAborted(signal);
+  return validateContractCallSubmission(
+    response,
+    request,
+    expectedDraftPayloadDigestHex,
+    deployment
+  );
+};
+
+const validateContractViewResponse = (
+  value: unknown,
+  request: ContractViewRequest
+): ContractViewResponse => {
+  const response = requireRecord(value, 'Torii contract-view response');
+  requireExactFields(
+    response,
+    VIEW_RESPONSE_FIELDS,
+    VIEW_RESPONSE_FIELDS,
+    'Torii contract-view response'
+  );
+  if (response.ok !== true) {
+    throw new Error('Torii contract-view response was not successful.');
+  }
+  const contractAddress = requireExactString(
+    request.contract_address,
+    'Contract-view request address'
+  );
+  const deployment = getRegistryEntry(contractAddress);
+  if (!deployment || deployment.contractAddress !== contractAddress) {
+    throw new Error('Contract views require an exact address from the generated deployment registry.');
+  }
+  if (!deployment.entrypoints.includes(request.entrypoint)) {
+    throw new Error(
+      `${request.entrypoint} is not declared by ${deployment.contractKey} in the generated registry.`
+    );
+  }
+  if (
+    response.dataspace !== deployment.dataspaceAlias ||
+    response.contract_address !== contractAddress ||
+    response.code_hash_hex !== deployment.codeHashHex ||
+    response.abi_hash_hex !== deployment.abiHashHex ||
+    response.entrypoint !== request.entrypoint
+  ) {
+    throw new Error('Torii contract-view response is not bound to the exact generated deployment.');
+  }
+  return response as unknown as ContractViewResponse;
+};
 
 export const viewContract = async (
   postCanonicalJson: ToriiCanonicalJsonPost,
-  request: ContractViewRequest
+  request: ContractViewRequest,
+  signal?: AbortSignal
 ) => {
-  requireNonEmptyString(request.authority, 'contract-view request authority');
-  requireNonEmptyString(request.contract_alias, 'contract-view request contract_alias');
-  requireNonEmptyString(request.entrypoint, 'contract-view request entrypoint');
-  requireSafeUnsignedInteger(request.gas_limit, 'contract-view request gas_limit', false);
+  throwIfAborted(signal);
   const response = await postCanonicalJson({
     path: '/v1/contracts/view',
     authority: request.authority,
     body: request
   });
-  return validateContractViewResponse(await readCanonicalJsonResponse<unknown>(response), request);
+  throwIfAborted(signal);
+  const value = await readJsonResponse<unknown>(response);
+  throwIfAborted(signal);
+  return validateContractViewResponse(value, request);
 };
 
-export const fetchContractState = async (baseUrl: string, query: ContractStateQuery) => {
+const validateContractStateResponse = (
+  value: unknown,
+  query: ContractStateQuery
+): ContractStateResponse => {
+  const response = requireRecord(value, 'Torii contract-state response');
+  const selectors = [
+    typeof query.path === 'string' && query.path.length > 0 ? 'path' : null,
+    typeof query.paths === 'string' && query.paths.length > 0 ? 'paths' : null,
+    typeof query.prefix === 'string' && query.prefix.length > 0 ? 'prefix' : null
+  ].filter((selector): selector is 'path' | 'paths' | 'prefix' => selector !== null);
+  if (selectors.length !== 1) {
+    throw new Error('Contract-state requests require exactly one path, paths, or prefix selector.');
+  }
+  const selector = selectors[0];
+  const contractAddress = requireExactString(
+    query.contract_address,
+    'Contract-state request address'
+  );
+  const deployment = getRegistryEntry(contractAddress);
+  if (!deployment || deployment.contractAddress !== contractAddress) {
+    throw new Error('Contract-state reads require an exact address from the generated deployment registry.');
+  }
+
+  const required = new Set([
+    'contract_address',
+    selector,
+    'entries',
+    'offset',
+    'limit'
+  ]);
+  const allowed = new Set(required);
+  if (selector === 'prefix') allowed.add('next_offset');
+  requireExactFields(response, required, allowed, 'Torii contract-state response');
+  if (response.contract_address !== contractAddress) {
+    throw new Error('Torii contract-state response is not bound to the requested address.');
+  }
+
+  const requestedPaths =
+    selector === 'paths'
+      ? query.paths!.split(',').map((path) => path.trim()).filter(Boolean)
+      : [];
+  if (selector === 'paths' && requestedPaths.length === 0) {
+    throw new Error('Contract-state paths must contain at least one exact path.');
+  }
+  const expectedSelector =
+    selector === 'paths' ? requestedPaths : selector === 'path' ? query.path : query.prefix;
+  if (
+    (selector === 'paths' &&
+      (!Array.isArray(response.paths) ||
+        response.paths.length !== requestedPaths.length ||
+        response.paths.some((path, index) => path !== requestedPaths[index]))) ||
+    (selector !== 'paths' && response[selector] !== expectedSelector)
+  ) {
+    throw new Error('Torii contract-state response selector is not bound to the exact request.');
+  }
+
+  const expectedOffset = selector === 'prefix' ? query.offset ?? 0 : 0;
+  const expectedLimit =
+    selector === 'path'
+      ? 1
+      : selector === 'paths'
+        ? requestedPaths.length
+        : Math.min(query.limit ?? 1000, 10_000);
+  requireSafeUnsignedInteger(expectedOffset, 'Contract-state request offset');
+  requireSafeUnsignedInteger(expectedLimit, 'Contract-state request limit', { positive: true });
+  if (response.offset !== expectedOffset || response.limit !== expectedLimit) {
+    throw new Error('Torii contract-state response pagination is not bound to the exact request.');
+  }
+  if (!Array.isArray(response.entries)) {
+    throw new Error('Torii contract-state response entries must be an array.');
+  }
+  if (
+    (selector === 'path' && response.entries.length !== 1) ||
+    (selector === 'paths' && response.entries.length !== requestedPaths.length) ||
+    (selector === 'prefix' && response.entries.length > expectedLimit)
+  ) {
+    throw new Error('Torii contract-state response entry count is not bound to the exact request.');
+  }
+
+  response.entries.forEach((rawEntry, index) => {
+    const label = `Torii contract-state response entries[${index}]`;
+    const entry = requireRecord(rawEntry, label);
+    const requiredEntryFields = new Set(['path', 'found']);
+    requireExactFields(entry, requiredEntryFields, STATE_ENTRY_FIELDS, label);
+    const path = requireExactString(entry.path, `${label}.path`);
+    if (typeof entry.found !== 'boolean') {
+      throw new Error(`${label}.found must be boolean.`);
+    }
+    if (
+      (selector === 'path' && path !== query.path) ||
+      (selector === 'paths' && path !== requestedPaths[index]) ||
+      (selector === 'prefix' &&
+        path !== query.prefix &&
+        !path.startsWith(`${query.prefix}/`))
+    ) {
+      throw new Error(`${label}.path is outside the exact request selector.`);
+    }
+    if (
+      query.include_value === false &&
+      (Object.prototype.hasOwnProperty.call(entry, 'value_b64') ||
+        Object.prototype.hasOwnProperty.call(entry, 'value_len'))
+    ) {
+      throw new Error(`${label} returned raw value fields when include_value=false.`);
+    }
+    if (Object.prototype.hasOwnProperty.call(entry, 'value_b64')) {
+      if (
+        typeof entry.value_b64 !== 'string' ||
+        entry.value_b64.length % 4 !== 0 ||
+        !STANDARD_BASE64.test(entry.value_b64)
+      ) {
+        throw new Error(`${label}.value_b64 must be canonical standard base64.`);
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(entry, 'value_len')) {
+      requireSafeUnsignedInteger(entry.value_len, `${label}.value_len`);
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(entry, 'value_json') &&
+      query.decode !== 'json'
+    ) {
+      throw new Error(`${label}.value_json requires decode=json.`);
+    }
+  });
+
+  if (Object.prototype.hasOwnProperty.call(response, 'next_offset')) {
+    const nextOffset = requireSafeUnsignedInteger(
+      response.next_offset,
+      'Torii contract-state response next_offset',
+      { positive: true }
+    );
+    if (
+      selector !== 'prefix' ||
+      response.entries.length === 0 ||
+      nextOffset !== expectedOffset + response.entries.length
+    ) {
+      throw new Error('Torii contract-state response next_offset is not canonical for this page.');
+    }
+  }
+
+  return response as unknown as ContractStateResponse;
+};
+
+export const fetchContractState = async (
+  baseUrl: string,
+  query: ContractStateQuery,
+  signal?: AbortSignal
+) => {
   const url = new URL('/v1/contracts/state', `${baseUrl}/`);
   Object.entries(query).forEach(([key, value]) => {
     if (value === undefined || value === null || value === '') return;
     url.searchParams.set(key, String(value));
   });
-  return validateContractStateResponse(await fetchJson<unknown>(url.toString()), query);
-};
-
-const CANONICAL_INTEGER_PATTERN = /^(?:0|-?[1-9]\d*)$/;
-const CANONICAL_NON_NEGATIVE_DECIMAL_PATTERN = /^(?:0|[1-9]\d*)(?:\.\d*[1-9])?$/;
-
-const asIntegerString = (label: string, value: unknown) => {
-  if (typeof value !== 'string' || !CANONICAL_INTEGER_PATTERN.test(value)) {
-    throw new Error(`${label} returned an unexpected canonical integer string.`);
-  }
-  return value;
-};
-
-const asSafeIntegerNumber = (label: string, value: unknown) => {
-  const canonical = asIntegerString(label, value);
-  const parsed = Number(canonical);
-  if (!Number.isSafeInteger(parsed)) {
-    throw new Error(`${label} exceeded the safe UI integer range.`);
-  }
-  return parsed;
-};
-
-const asQuantityString = (label: string, value: unknown) => {
-  if (typeof value !== 'string' || !CANONICAL_NON_NEGATIVE_DECIMAL_PATTERN.test(value)) {
-    throw new Error(`${label} returned an unexpected canonical quantity string.`);
-  }
-  return value;
+  const response = await fetchJson<unknown>(url.toString(), { signal });
+  return validateContractStateResponse(response, query);
 };
 
 export const fetchDlmmPoolConfig = async (
   postCanonicalJson: ToriiCanonicalJsonPost,
   authority: string,
-  contractAlias: string,
-  gasLimit = 5000
+  contractAddress: string,
+  gasLimit = 5000,
+  signal?: AbortSignal
 ): Promise<DlmmPoolConfig> => {
-  const response = await viewContract(postCanonicalJson, {
-    authority,
-    contract_alias: contractAlias,
-    entrypoint: 'pool_config',
-    gas_limit: gasLimit
-  });
-
-  if (!Array.isArray(response.result) || response.result.length < 6) {
-    throw new Error('DLMM pool_config returned an unexpected tuple shape.');
+  const response = await viewContract(
+    postCanonicalJson,
+    {
+      authority,
+      contract_address: contractAddress,
+      entrypoint: 'pool_config',
+      gas_limit: gasLimit
+    },
+    signal
+  );
+  if (!Array.isArray(response.result) || response.result.length !== 6) {
+    throw new Error('DLMM pool_config must return its exact six-field tuple.');
   }
-
-  const [baseAssetId, quoteAssetId, vaultAccountId, feePips, binStep, activeBin] = response.result;
-  if (
-    typeof baseAssetId !== 'string' ||
-    typeof quoteAssetId !== 'string' ||
-    typeof vaultAccountId !== 'string'
-  ) {
-    throw new Error('DLMM pool_config returned unexpected asset or vault identifiers.');
-  }
-
+  const [baseAssetId, quoteAssetId, vaultAccountId, feePips, binStep, activeBin] =
+    response.result;
   return {
-    baseAssetId,
-    quoteAssetId,
-    vaultAccountId,
-    feePips: asSafeIntegerNumber('fee_pips', feePips),
-    binStep: asSafeIntegerNumber('bin_step', binStep),
-    activeBin: asSafeIntegerNumber('active_bin', activeBin)
+    baseAssetId: requireExactString(baseAssetId, 'DLMM base asset'),
+    quoteAssetId: requireExactString(quoteAssetId, 'DLMM quote asset'),
+    vaultAccountId: requireExactString(vaultAccountId, 'DLMM vault account'),
+    feePips: requireSafeIntegerNumber(feePips, 'DLMM fee_pips'),
+    binStep: requireSafeIntegerNumber(binStep, 'DLMM bin_step'),
+    activeBin: requireSafeIntegerNumber(activeBin, 'DLMM active_bin')
   };
 };
 
 export const fetchDlmmMirrorState = async (
   postCanonicalJson: ToriiCanonicalJsonPost,
   authority: string,
-  contractAlias: string,
-  gasLimit = 5000
+  contractAddress: string,
+  gasLimit = 5000,
+  signal?: AbortSignal
 ): Promise<DlmmMirrorState> => {
-  const response = await viewContract(postCanonicalJson, {
-    authority,
-    contract_alias: contractAlias,
-    entrypoint: 'mirror_state',
-    gas_limit: gasLimit
-  });
-
-  if (!Array.isArray(response.result) || response.result.length < 13) {
-    throw new Error('DLMM mirror_state returned an unexpected tuple shape.');
+  const response = await viewContract(
+    postCanonicalJson,
+    {
+      authority,
+      contract_address: contractAddress,
+      entrypoint: 'mirror_state',
+      gas_limit: gasLimit
+    },
+    signal
+  );
+  if (!Array.isArray(response.result) || response.result.length !== 13) {
+    throw new Error('DLMM mirror_state must return its exact thirteen-field tuple.');
   }
-
   const [
     poolInitialized,
     activeBin,
@@ -698,28 +487,31 @@ export const fetchDlmmMirrorState = async (
     maxBinsPerSwap,
     binLiquidityCap
   ] = response.result;
-
+  const initialized = requireCanonicalInteger(poolInitialized, 'DLMM pool_initialized');
+  if (initialized !== '0' && initialized !== '1') {
+    throw new Error('DLMM pool_initialized must be a canonical 0/1 flag.');
+  }
   return {
-    poolInitialized: asIntegerString('pool_initialized', poolInitialized) === '1',
-    activeBin: asSafeIntegerNumber('active_bin', activeBin),
-    feePips: asSafeIntegerNumber('fee_pips', feePips),
-    binStep: asSafeIntegerNumber('bin_step', binStep),
-    reserveBase: asQuantityString('reserve_base', reserveBase),
-    reserveQuote: asQuantityString('reserve_quote', reserveQuote),
-    totalReserves: asQuantityString('total_reserves', totalReserves),
-    binShareSupply: asQuantityString('bin_share_supply', binShareSupply),
-    impactCapBps: asIntegerString('impact_cap_bps', impactCapBps),
-    minReserveBase: asQuantityString('min_reserve_base', minReserveBase),
-    minReserveQuote: asQuantityString('min_reserve_quote', minReserveQuote),
-    maxBinsPerSwap: asIntegerString('max_bins_per_swap', maxBinsPerSwap),
-    binLiquidityCap: asQuantityString('bin_liquidity_cap', binLiquidityCap)
+    poolInitialized: initialized === '1',
+    activeBin: requireSafeIntegerNumber(activeBin, 'DLMM active_bin'),
+    feePips: requireSafeIntegerNumber(feePips, 'DLMM fee_pips'),
+    binStep: requireSafeIntegerNumber(binStep, 'DLMM bin_step'),
+    reserveBase: requireCanonicalQuantity(reserveBase, 'DLMM reserve_base'),
+    reserveQuote: requireCanonicalQuantity(reserveQuote, 'DLMM reserve_quote'),
+    totalReserves: requireCanonicalQuantity(totalReserves, 'DLMM total_reserves'),
+    binShareSupply: requireCanonicalQuantity(binShareSupply, 'DLMM bin_share_supply'),
+    impactCapBps: requireCanonicalInteger(impactCapBps, 'DLMM impact_cap_bps'),
+    minReserveBase: requireCanonicalQuantity(minReserveBase, 'DLMM min_reserve_base'),
+    minReserveQuote: requireCanonicalQuantity(minReserveQuote, 'DLMM min_reserve_quote'),
+    maxBinsPerSwap: requireCanonicalInteger(maxBinsPerSwap, 'DLMM max_bins_per_swap'),
+    binLiquidityCap: requireCanonicalQuantity(binLiquidityCap, 'DLMM bin_liquidity_cap')
   };
 };
 
 export const quoteDlmmActiveBin = async (
   postCanonicalJson: ToriiCanonicalJsonPost,
   authority: string,
-  contractAlias: string,
+  contractAddress: string,
   input: {
     reserveBase: string;
     reserveQuote: string;
@@ -731,80 +523,88 @@ export const quoteDlmmActiveBin = async (
     minReserveBase: string;
     minReserveQuote: string;
   },
-  gasLimit = 5000
+  gasLimit = 5000,
+  signal?: AbortSignal
 ) => {
-  const response = await viewContract(postCanonicalJson, {
-    authority,
-    contract_alias: contractAlias,
-    entrypoint: 'quote_bin',
-    payload: {
-      reserve_base: input.reserveBase,
-      reserve_quote: input.reserveQuote,
-      amount_in: input.amountIn,
-      fee_pips: String(input.feePips),
-      bin_id: String(input.activeBin),
-      bin_step: String(input.binStep),
-      input_is_base: input.inputIsBase ? '1' : '0',
-      min_reserve_base: input.minReserveBase,
-      min_reserve_quote: input.minReserveQuote
+  const response = await viewContract(
+    postCanonicalJson,
+    {
+      authority,
+      contract_address: contractAddress,
+      entrypoint: 'quote_bin',
+      payload: {
+        reserve_base: requireCanonicalQuantity(input.reserveBase, 'DLMM reserve base'),
+        reserve_quote: requireCanonicalQuantity(input.reserveQuote, 'DLMM reserve quote'),
+        amount_in: requireCanonicalQuantity(input.amountIn, 'DLMM amount in'),
+        fee_pips: String(input.feePips),
+        bin_id: String(input.activeBin),
+        bin_step: String(input.binStep),
+        input_is_base: input.inputIsBase ? '1' : '0',
+        min_reserve_base: requireCanonicalQuantity(
+          input.minReserveBase,
+          'DLMM minimum base reserve'
+        ),
+        min_reserve_quote: requireCanonicalQuantity(
+          input.minReserveQuote,
+          'DLMM minimum quote reserve'
+        )
+      },
+      gas_limit: gasLimit
     },
-    gas_limit: gasLimit
-  });
-
-  return asQuantityString('quote_bin', response.result);
+    signal
+  );
+  return requireCanonicalQuantity(response.result, 'DLMM quote_bin result');
 };
 
 export const fetchFarmConfig = async (
   postCanonicalJson: ToriiCanonicalJsonPost,
   authority: string,
-  contractAlias: string,
-  gasLimit = 5000
+  contractAddress: string,
+  gasLimit = 5000,
+  signal?: AbortSignal
 ): Promise<FarmConfig> => {
-  const response = await viewContract(postCanonicalJson, {
-    authority,
-    contract_alias: contractAlias,
-    entrypoint: 'farm_config',
-    gas_limit: gasLimit
-  });
-
-  if (!Array.isArray(response.result) || response.result.length < 4) {
-    throw new Error('Farm config returned an unexpected tuple shape.');
+  const response = await viewContract(
+    postCanonicalJson,
+    {
+      authority,
+      contract_address: contractAddress,
+      entrypoint: 'farm_config',
+      gas_limit: gasLimit
+    },
+    signal
+  );
+  if (!Array.isArray(response.result) || response.result.length !== 4) {
+    throw new Error('Farm farm_config must return its exact four-field tuple.');
   }
-
   const [stakeAssetId, rewardAssetId, treasuryAccountId, rewardRate] = response.result;
-  if (
-    typeof stakeAssetId !== 'string' ||
-    typeof rewardAssetId !== 'string' ||
-    typeof treasuryAccountId !== 'string'
-  ) {
-    throw new Error('Farm config returned unexpected asset or treasury identifiers.');
-  }
-
   return {
-    stakeAssetId,
-    rewardAssetId,
-    treasuryAccountId,
-    rewardRate: asQuantityString('reward_rate', rewardRate)
+    stakeAssetId: requireExactString(stakeAssetId, 'Farm stake asset'),
+    rewardAssetId: requireExactString(rewardAssetId, 'Farm reward asset'),
+    treasuryAccountId: requireExactString(treasuryAccountId, 'Farm treasury account'),
+    rewardRate: requireCanonicalQuantity(rewardRate, 'Farm reward_rate')
   };
 };
 
 export const fetchCoverManagerConfig = async (
   postCanonicalJson: ToriiCanonicalJsonPost,
   authority: string,
-  contractAlias: string,
-  gasLimit = 5000
+  contractAddress: string,
+  gasLimit = 5000,
+  signal?: AbortSignal
 ): Promise<CoverManagerConfig> => {
-  const response = await viewContract(postCanonicalJson, {
-    authority,
-    contract_alias: contractAlias,
-    entrypoint: 'manager_config',
-    gas_limit: gasLimit
-  });
-
-  if (!Array.isArray(response.result) || response.result.length < 9) {
-    throw new Error('Cover manager_config returned an unexpected tuple shape.');
+  const response = await viewContract(
+    postCanonicalJson,
+    {
+      authority,
+      contract_address: contractAddress,
+      entrypoint: 'manager_config',
+      gas_limit: gasLimit
+    },
+    signal
+  );
+  if (!Array.isArray(response.result) || response.result.length !== 9) {
+    throw new Error('Cover manager_config must return its exact nine-field tuple.');
   }
-
   const [
     settlementAssetId,
     coverAccountId,
@@ -816,23 +616,34 @@ export const fetchCoverManagerConfig = async (
     automationBacklogCap,
     oracleStaleSlots
   ] = response.result;
-  if (
-    typeof settlementAssetId !== 'string' ||
-    typeof coverAccountId !== 'string' ||
-    typeof oracleAuthorityAccountId !== 'string'
-  ) {
-    throw new Error('Cover manager_config returned unexpected asset or account identifiers.');
+  const withdrawalFlag = requireCanonicalInteger(
+    withdrawalOnly,
+    'Cover withdrawal_only'
+  );
+  if (withdrawalFlag !== '0' && withdrawalFlag !== '1') {
+    throw new Error('Cover withdrawal_only must be a canonical 0/1 flag.');
   }
-
   return {
-    settlementAssetId,
-    coverAccountId,
-    oracleAuthorityAccountId,
-    withdrawalOnly: asIntegerString('cover_withdrawal_only', withdrawalOnly) !== '0',
-    defaultRequiredObservations: asIntegerString('cover_default_required_observations', defaultRequiredObservations),
-    oracleStaleSlots: asIntegerString('cover_oracle_stale_slots', oracleStaleSlots),
-    observationJobId: asIntegerString('cover_observation_job_id', observationJobId),
-    automationCadence: asIntegerString('cover_automation_cadence', automationCadence),
-    automationBacklogCap: asIntegerString('cover_automation_backlog_cap', automationBacklogCap)
+    settlementAssetId: requireExactString(settlementAssetId, 'Cover settlement asset'),
+    coverAccountId: requireExactString(coverAccountId, 'Cover custody account'),
+    oracleAuthorityAccountId: requireExactString(
+      oracleAuthorityAccountId,
+      'Cover oracle authority'
+    ),
+    withdrawalOnly: withdrawalFlag === '1',
+    defaultRequiredObservations: requireCanonicalInteger(
+      defaultRequiredObservations,
+      'Cover default_required_observations'
+    ),
+    oracleStaleSlots: requireCanonicalInteger(oracleStaleSlots, 'Cover oracle_stale_slots'),
+    observationJobId: requireCanonicalInteger(observationJobId, 'Cover observation_job_id'),
+    automationCadence: requireCanonicalInteger(
+      automationCadence,
+      'Cover automation_cadence'
+    ),
+    automationBacklogCap: requireCanonicalInteger(
+      automationBacklogCap,
+      'Cover automation_backlog_cap'
+    )
   };
 };

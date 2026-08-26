@@ -1,5 +1,6 @@
-import { ref, toValue, watch, type MaybeRefOrGetter } from 'vue';
+import { onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter } from 'vue';
 import { STORAGE_KEYS } from '@/services/env';
+import { createLatestRequestGate } from '@/services/latestRequest';
 import { toriiClient } from '@/services/torii';
 import type { WatchAccountState } from '@/types';
 
@@ -26,6 +27,7 @@ const writeStored = (key: string, value: string | null) => {
 };
 
 export const useWalletWatch = (toriiUrl: MaybeRefOrGetter<string>) => {
+  const requests = createLatestRequestGate();
   const state = ref<WatchAccountState>({
     accountId: readStored(STORAGE_KEYS.watchAccount),
     assets: [],
@@ -35,29 +37,43 @@ export const useWalletWatch = (toriiUrl: MaybeRefOrGetter<string>) => {
     lastLoadedAt: null
   });
 
+  const clearRemoteState = () => {
+    state.value.assets = [];
+    state.value.transactions = [];
+    state.value.loading = false;
+    state.value.error = null;
+    state.value.lastLoadedAt = null;
+  };
+
   const refresh = async () => {
+    const request = requests.begin();
     const currentToriiUrl = toValue(toriiUrl);
-    if (!state.value.accountId) {
-      state.value.assets = [];
-      state.value.transactions = [];
-      state.value.lastLoadedAt = null;
-      state.value.error = null;
+    const currentAccountId = state.value.accountId;
+    const isCurrent = () =>
+      request.isCurrent() &&
+      toValue(toriiUrl) === currentToriiUrl &&
+      state.value.accountId === currentAccountId;
+
+    if (!currentAccountId) {
+      if (isCurrent()) clearRemoteState();
       return;
     }
     state.value.loading = true;
     state.value.error = null;
     try {
       const [assets, transactions] = await Promise.all([
-        toriiClient.fetchAccountAssets(currentToriiUrl, state.value.accountId),
-        toriiClient.fetchAccountTransactions(currentToriiUrl, state.value.accountId)
+        toriiClient.fetchAccountAssets(currentToriiUrl, currentAccountId),
+        toriiClient.fetchAccountTransactions(currentToriiUrl, currentAccountId)
       ]);
+      if (!isCurrent()) return;
       state.value.assets = assets.items;
       state.value.transactions = transactions.items;
       state.value.lastLoadedAt = Date.now();
     } catch (caught) {
+      if (!isCurrent()) return;
       state.value.error = caught instanceof Error ? caught.message : String(caught);
     } finally {
-      state.value.loading = false;
+      if (isCurrent()) state.value.loading = false;
     }
   };
 
@@ -69,10 +85,14 @@ export const useWalletWatch = (toriiUrl: MaybeRefOrGetter<string>) => {
   watch(
     () => [state.value.accountId, toValue(toriiUrl)] as const,
     () => {
+      requests.invalidate();
+      clearRemoteState();
       void refresh();
     },
-    { immediate: true }
+    { immediate: true, flush: 'sync' }
   );
+
+  onScopeDispose(() => requests.invalidate());
 
   return {
     state,

@@ -1,217 +1,254 @@
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { NetworkId } from '@iroha/iroha-js/canonical-request';
+import { validateCurrentContractManifest } from './contract-manifest.mjs';
+import { validateCurrentDeploymentRecord } from './deployment-record.mjs';
 
 const repoRoot = process.cwd();
 const soraswapRoot = path.resolve(repoRoot, '../soraswap');
-const contractsConfigPath = path.join(soraswapRoot, 'iroha.contracts.toml');
 const outputPath = path.join(repoRoot, 'src/generated/soraswapRegistry.ts');
-const requestedEnv = (process.env.SORASWAP_REGISTRY_ENV || '').trim();
-const targetDataspaceAlias = 'universal';
-const targetDataspaceId = '0';
-const targetTestnetChain = 'fc56984b-2be7-431d-840e-21514d1883f0';
-const targetTestnetBlock1Hash = 'd78dd3be4dcd8150ca50b9fa0184a77e16c1042e2e4ce60bdd588c42a49e6c43';
+const requestedEnv = (process.env.SORASWAP_REGISTRY_ENV || 'testnet').trim();
 
 const sourceCandidates = [
   {
     env: 'testnet',
     dir: path.join(soraswapRoot, 'deployments/testnet'),
-    recursive: false,
-    requiresDeployMetadata: true
   },
   {
     env: 'local',
     dir: path.join(soraswapRoot, 'deployments/local'),
-    recursive: false,
-    requiresDeployMetadata: true
   },
-  {
-    env: 'compiled',
-    dir: path.join(soraswapRoot, 'artifacts/compiled'),
-    recursive: true,
-    requiresDeployMetadata: false
-  }
 ];
 
-const defaultSourceOrder = ['testnet', 'compiled'];
-
-const normalizeHashHex = (value) => value.replace(/^hash:/i, '').replace(/#.*$/, '').toLowerCase();
-
-const contractAliasDataspace = (contractAlias) => {
-  const separator = contractAlias.indexOf('::');
-  if (separator <= 0 || separator !== contractAlias.lastIndexOf('::')) {
-    throw new Error(`Contract alias "${contractAlias}" is not canonical.`);
+const requireExactString = (value, label) => {
+  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) {
+    throw new Error(`${label} must be a non-empty exact string.`);
   }
-  const scope = contractAlias.slice(separator + 2);
-  const dataspaceAlias = scope.split('.').at(-1) || '';
-  if (!dataspaceAlias) {
-    throw new Error(`Contract alias "${contractAlias}" has no dataspace alias.`);
-  }
-  return dataspaceAlias;
+  return value;
 };
 
-const readContractAliases = async () => {
-  const source = await readFile(contractsConfigPath, 'utf8');
-  const aliases = new Map();
-  for (const block of source.split('[[contracts]]').slice(1)) {
-    const name = block.match(/^name\s*=\s*"([^"]+)"/mu)?.[1];
-    const alias = block.match(/^alias\s*=\s*"([^"]+)"/mu)?.[1];
-    if (name && alias) aliases.set(name, alias);
-  }
-  return aliases;
-};
-
-const collectManifestFiles = async (rootDir, recursive) => {
+const collectDeploymentPairs = async (rootDir) => {
   const entries = await readdir(rootDir, { withFileTypes: true }).catch(() => []);
-  const files = [];
-  for (const entry of entries) {
-    const absolutePath = path.join(rootDir, entry.name);
-    if (entry.isDirectory()) {
-      if (recursive) {
-        files.push(...(await collectManifestFiles(absolutePath, recursive)));
-      }
-      continue;
-    }
-    if (entry.isFile() && entry.name.endsWith('.manifest.json')) {
-      files.push(absolutePath);
-    }
+  const manifestKeys = new Set(
+    entries
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.manifest.json'))
+      .map((entry) => entry.name.replace(/\.manifest\.json$/u, '')),
+  );
+  const deployKeys = new Set(
+    entries
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.deploy.json'))
+      .map((entry) => entry.name.replace(/\.deploy\.json$/u, '')),
+  );
+  const orphanManifests = [...manifestKeys].filter((key) => !deployKeys.has(key)).sort();
+  const orphanDeployments = [...deployKeys].filter((key) => !manifestKeys.has(key)).sort();
+  if (orphanManifests.length > 0 || orphanDeployments.length > 0) {
+    throw new Error(
+      'Deployment evidence is incomplete' +
+        (orphanManifests.length > 0
+          ? `; manifests without deploy records: ${orphanManifests.join(', ')}`
+          : '') +
+        (orphanDeployments.length > 0
+          ? `; deploy records without manifests: ${orphanDeployments.join(', ')}`
+          : '') +
+        '.',
+    );
   }
-  return files.sort();
+  return [...manifestKeys]
+    .sort()
+    .map((contractKey) => ({
+      contractKey,
+      manifestPath: path.join(rootDir, `${contractKey}.manifest.json`),
+      deployPath: path.join(rootDir, `${contractKey}.deploy.json`),
+    }));
 };
 
-const contractKeyFromPath = (rootDir, filePath) =>
-  path
-    .relative(rootDir, filePath)
-    .replace(/\.manifest\.json$/u, '')
-    .split(path.sep)
-    .join('.');
+const moduleIdFromContractKey = (contractKey) => contractKey.split('.')[0];
 
-const moduleIdFromContractKey = (contractKey) => contractKey.split('.')[0] || contractKey;
-
-const readDeployMetadata = async (manifestPath) => {
-  const deployPath = manifestPath.replace(/\.manifest\.json$/u, '.deploy.json');
-  const raw = await readFile(deployPath, 'utf8').catch(() => '');
-  if (!raw) return null;
-  return JSON.parse(raw);
-};
-
-const collectSourceFiles = async (candidate) => {
-  const manifestFiles = await collectManifestFiles(candidate.dir, candidate.recursive);
-  if (!candidate.requiresDeployMetadata) {
-    return manifestFiles;
-  }
-  const deployBackedFiles = [];
-  for (const filePath of manifestFiles) {
-    const deploy = await readDeployMetadata(filePath);
-    if (deploy?.contract_address) {
-      deployBackedFiles.push(filePath);
+const rejectDuplicateField = (contracts, field) => {
+  const seen = new Set();
+  for (const contract of contracts) {
+    const value = contract[field];
+    if (seen.has(value)) {
+      throw new Error(`Deployment registry contains duplicate ${field} ${value}.`);
     }
+    seen.add(value);
   }
-  return deployBackedFiles;
 };
 
 const pickSource = async () => {
-  if (requestedEnv) {
-    const requestedCandidate = sourceCandidates.find((candidate) => candidate.env === requestedEnv);
-    if (!requestedCandidate) {
-      throw new Error(`Unsupported SORASWAP_REGISTRY_ENV "${requestedEnv}".`);
-    }
-    const files = await collectSourceFiles(requestedCandidate);
-    if (files.length === 0) {
-      throw new Error(`No deployment-backed SoraSwap manifests found for requested env "${requestedEnv}".`);
-    }
-    return {
-      ...requestedCandidate,
-      files
-    };
+  const candidate = sourceCandidates.find((entry) => entry.env === requestedEnv);
+  if (!candidate) {
+    throw new Error(`Unsupported SORASWAP_REGISTRY_ENV "${requestedEnv}".`);
   }
-
-  for (const env of defaultSourceOrder) {
-    const candidate = sourceCandidates.find((entry) => entry.env === env);
-    if (!candidate) {
-      continue;
-    }
-    const files = await collectSourceFiles(candidate);
-    if (files.length > 0) {
-      return {
-        ...candidate,
-        files
-      };
-    }
+  const pairs = await collectDeploymentPairs(candidate.dir);
+  if (pairs.length === 0) {
+    throw new Error(
+      `No exact deployment manifest pairs found for requested env "${requestedEnv}".`,
+    );
   }
-  throw new Error('No SoraSwap manifest files found in ../soraswap.');
+  return { ...candidate, pairs };
 };
 
-const main = async () => {
-  const source = await pickSource();
-  const contractAliases = await readContractAliases();
+const buildRegistryPayload = async (source) => {
   const contracts = [];
+  const deploymentTimestamps = [];
+  let chainFingerprint = null;
 
-  for (const filePath of source.files) {
-    const raw = await readFile(filePath, 'utf8');
-    const manifest = JSON.parse(raw);
-    const deploy = await readDeployMetadata(filePath);
-    const contractKey = String(deploy?.contract_key || contractKeyFromPath(source.dir, filePath)).trim();
-    const contractAlias = String(deploy?.contract_alias || contractAliases.get(contractKey) || '').trim();
-    if (!contractAlias) {
-      throw new Error(`No canonical contract alias configured for "${contractKey}".`);
-    }
-    const aliasDataspace = contractAliasDataspace(contractAlias);
-    if (aliasDataspace !== targetDataspaceAlias) {
+  for (const pair of source.pairs) {
+    const { manifest, codeHashHex, abiHashHex, entrypoints } = validateCurrentContractManifest(
+      JSON.parse(await readFile(pair.manifestPath, 'utf8')),
+      {
+        deploymentStamped: true,
+        requireMain: true,
+        label: `Manifest ${pair.manifestPath}`,
+      },
+    );
+    const deploy = JSON.parse(await readFile(pair.deployPath, 'utf8'));
+    const normalized = validateCurrentDeploymentRecord(deploy, {
+      expectedEnvironment: source.env,
+      expectedContractKey: pair.contractKey,
+      expectedChainDiscriminant: source.env === 'testnet' ? 369 : undefined,
+      label: `Deployment metadata for ${pair.deployPath}`,
+    });
+    if (
+      manifest.environment !== source.env ||
+      manifest.contract_key !== pair.contractKey ||
+      manifest.contract_source !== normalized.contractSource
+    ) {
       throw new Error(
-        `Contract "${contractKey}" targets dataspace alias "${aliasDataspace}"; expected "${targetDataspaceAlias}".`
+        `Manifest ${pair.manifestPath} is not stamped for the selected environment, contract, and source.`,
       );
     }
-    if (deploy) {
-      if (
-        Object.hasOwn(deploy, 'dataspace') ||
-        deploy.dataspace_alias !== targetDataspaceAlias ||
-        deploy.dataspace_id !== targetDataspaceId
-      ) {
-        throw new Error(
-          `Deployment "${contractKey}" must use dataspace_alias "${targetDataspaceAlias}" and dataspace_id "${targetDataspaceId}".`
-        );
-      }
-      if (source.env === 'testnet' && deploy.environment !== 'testnet') {
-        throw new Error(`Deployment "${contractKey}" is not testnet evidence.`);
-      }
-      if (
-        source.env === 'testnet' &&
-        (deploy.chain_fingerprint?.chain !== targetTestnetChain ||
-          deploy.chain_fingerprint?.block_1_hash !== targetTestnetBlock1Hash ||
-          deploy.response?.chain_id !== targetTestnetChain)
-      ) {
-        throw new Error(`Deployment "${contractKey}" is not current Taira chain evidence.`);
-      }
+    if (manifest.generated_at !== normalized.generatedAt) {
+      throw new Error(
+        `Manifest ${pair.manifestPath} and deployment metadata have different timestamps.`,
+      );
     }
+    if (
+      codeHashHex !== normalized.codeHashHex ||
+      abiHashHex !== normalized.abiHashHex
+    ) {
+      throw new Error(
+        `Deployment metadata for ${pair.deployPath} does not match its manifest hashes.`,
+      );
+    }
+
+    const exactFingerprint = {
+      block1HashHex: normalized.genesisHashHex,
+      chain: normalized.chain,
+      toriiUrl: normalized.fingerprintToriiUrl,
+    };
+    if (
+      chainFingerprint &&
+      (exactFingerprint.block1HashHex !== chainFingerprint.block1HashHex ||
+        exactFingerprint.chain !== chainFingerprint.chain ||
+        exactFingerprint.toriiUrl !== chainFingerprint.toriiUrl)
+    ) {
+      throw new Error(`Deployment metadata for ${pair.deployPath} targets a different chain.`);
+    }
+    chainFingerprint = exactFingerprint;
+    deploymentTimestamps.push(normalized.generatedAt);
     contracts.push({
-      moduleId: moduleIdFromContractKey(contractKey),
-      contractKey,
-      contractAlias,
-      codeHashHex: normalizeHashHex(String(deploy?.code_hash_hex || manifest.code_hash)),
-      abiHashHex: normalizeHashHex(String(deploy?.abi_hash_hex || manifest.abi_hash)),
-      entrypoints: Array.isArray(manifest.entrypoints)
-        ? manifest.entrypoints.map((entry) => entry.name).filter(Boolean)
-        : [],
-      sourcePath: path.relative(repoRoot, filePath)
+      moduleId: moduleIdFromContractKey(pair.contractKey),
+      contractKey: pair.contractKey,
+      contractAlias: normalized.contractAlias,
+      contractAddress: normalized.contractAddress,
+      codeHashHex: normalized.codeHashHex,
+      abiHashHex: normalized.abiHashHex,
+      dataspaceAlias: normalized.dataspaceAlias,
+      dataspaceId: normalized.dataspaceId,
+      entrypoints,
+      sourcePath: path.relative(repoRoot, pair.manifestPath),
     });
   }
 
-  const payload = {
+  if (!chainFingerprint) {
+    throw new Error(`No chain fingerprint was found for requested env "${source.env}".`);
+  }
+  rejectDuplicateField(contracts, 'contractKey');
+  rejectDuplicateField(contracts, 'contractAlias');
+  rejectDuplicateField(contracts, 'contractAddress');
+  const networkId = NetworkId.fromBytes(
+    Buffer.from(chainFingerprint.block1HashHex, 'hex'),
+  ).toString();
+
+  return {
+    status: 'ready',
     sourceEnv: source.env,
-    generatedAt: new Date().toISOString(),
+    networkId,
+    generatedAt: deploymentTimestamps.sort().at(-1),
     sourceRoot: path.relative(repoRoot, source.dir),
-    dataspaceAlias: targetDataspaceAlias,
-    dataspaceId: targetDataspaceId,
     contracts: contracts.sort((left, right) =>
-      left.contractAlias.localeCompare(right.contractAlias)
-    )
+      left.contractKey.localeCompare(right.contractKey),
+    ),
   };
-
-  const contents = `import type { SoraswapContractRegistry } from '@/types';\n\nexport const generatedSoraswapRegistry: SoraswapContractRegistry = ${JSON.stringify(payload, null, 2)};\n`;
-
-  await mkdir(path.dirname(outputPath), { recursive: true });
-  await writeFile(outputPath, contents, 'utf8');
-  process.stdout.write(`Wrote ${contracts.length} registry contracts from ${source.env} manifests to ${path.relative(repoRoot, outputPath)}\n`);
 };
 
-await main();
+export const buildRegistryPayloadFromDirectory = async (directory, environment) => {
+  const exactEnvironment = requireExactString(environment, 'Registry environment');
+  const pairs = await collectDeploymentPairs(directory);
+  if (pairs.length === 0) {
+    throw new Error(
+      `No exact deployment manifest pairs found for requested env "${exactEnvironment}".`,
+    );
+  }
+  return buildRegistryPayload({ env: exactEnvironment, dir: directory, pairs });
+};
+
+export const renderRegistryModule = (payload) =>
+  `import type { SoraswapContractRegistry } from '@/types';\n\n` +
+  `export const generatedSoraswapRegistry: SoraswapContractRegistry = ${JSON.stringify(payload, null, 2)};\n`;
+
+export const verifyRegistryModule = async (payload, targetPath = outputPath) => {
+  const expected = renderRegistryModule(payload);
+  const actual = await readFile(targetPath, 'utf8').catch(() => null);
+  if (actual !== expected) {
+    throw new Error(
+      `Generated registry ${path.relative(repoRoot, targetPath)} is absent or does not exactly match current deployment evidence.`,
+    );
+  }
+};
+
+export const writeRegistryModuleAtomic = async (payload, targetPath = outputPath) => {
+  const targetDir = path.dirname(targetPath);
+  const temporaryPath = path.join(
+    targetDir,
+    `.${path.basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`,
+  );
+  await mkdir(targetDir, { recursive: true });
+  try {
+    await writeFile(temporaryPath, renderRegistryModule(payload), {
+      encoding: 'utf8',
+      flag: 'wx',
+    });
+    await rename(temporaryPath, targetPath);
+  } finally {
+    await rm(temporaryPath, { force: true });
+  }
+  await verifyRegistryModule(payload, targetPath);
+};
+
+const main = async () => {
+  const args = process.argv.slice(2);
+  if (args.some((arg) => arg !== '--check') || args.length > 1) {
+    throw new Error('Usage: node scripts/sync-soraswap-registry.mjs [--check]');
+  }
+  const payload = await buildRegistryPayload(await pickSource());
+  if (args[0] === '--check') {
+    await verifyRegistryModule(payload);
+    process.stdout.write(
+      `Verified exact registry from ${payload.sourceEnv} deployment evidence at ${path.relative(repoRoot, outputPath)}\n`,
+    );
+    return;
+  }
+  await writeRegistryModuleAtomic(payload);
+  process.stdout.write(
+    `Atomically wrote and verified ${payload.contracts.length} exact registry contracts from ${payload.sourceEnv} manifests to ${path.relative(repoRoot, outputPath)}\n`,
+  );
+};
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
+}

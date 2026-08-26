@@ -21,7 +21,7 @@ export const SORASWAP_MODULES: ModuleSpec[] = [
     contract: 'contracts/n3x/n3x_hub.ko',
     status: 'adapted',
     summary: 'Basket mint and redeem surface for the renamed stable hub.',
-    capability: 'Mint and redeem are gated until live instances are deployed.'
+    capability: 'Mint and redeem use the deployment-verified n3x hub.'
   },
   {
     id: 'dlmm',
@@ -44,8 +44,8 @@ export const SORASWAP_MODULES: ModuleSpec[] = [
     label: 'Options Factory',
     contract: 'contracts/options/factory.ko',
     status: 'adapted',
-    summary: 'User-facing shout and outperformance buy/exercise workflow.',
-    capability: 'Factory drafts target contract-assigned position ids and verified oracle payloads.'
+    summary: 'User-facing shout and outperformance purchase workflow.',
+    capability: 'Factory drafts target contract-assigned position ids when the complete options deployment is verified.'
   },
   {
     id: 'farms',
@@ -53,7 +53,7 @@ export const SORASWAP_MODULES: ModuleSpec[] = [
     contract: 'contracts/farms/farm.ko',
     status: 'adapted',
     summary: 'Stake and reward claims for LP incentives.',
-    capability: 'Portfolio surfaces are read-ready once instances are present.'
+    capability: 'Portfolio reads activate only for the deployment-verified farm contract.'
   },
   {
     id: 'cover',
@@ -83,8 +83,8 @@ export const SORASWAP_MODULES: ModuleSpec[] = [
     id: 'crosschain',
     label: 'Crosschain',
     contract: 'N/A',
-    status: 'blocked',
-    summary: 'No Nexus bridge contract is published for a trustable public flow yet.',
-    capability: 'The tab remains non-executable by design.'
+    status: 'adapted',
+    summary: 'Transfer-only SCCP message, proof-request, and finality surface.',
+    capability: 'Current SCCP proofs can be discovered, prepared, and submitted through signed Torii requests.'
   }
 ];

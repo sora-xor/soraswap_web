@@ -1,13 +1,19 @@
-import { normalizeSccpMessageBundle, normalizeSccpProofRequest } from '@iroha/iroha-js/sccp';
+import {
+  normalizeSccpCapabilities,
+  normalizeSccpMessageBundle,
+  normalizeSccpProofRequest,
+  normalizeSccpRecentMessages,
+  normalizeSccpRegistry
+} from '@iroha/iroha-js/sccp';
+import { NetworkId } from '@iroha/iroha-js/connect-browser';
 import type {
   AccountAssetPage,
   AccountTransactionPage,
-  ApiVersion,
   BridgeFinalityBundleResponse,
   BridgeFinalityProofResponse,
-  ContractInstancesResponse,
   ExplorerMetrics,
   PipelineStatusPollResult,
+  PipelineStatusOutcome,
   PipelineStatusScope,
   PipelineTransactionKind,
   PipelineTransactionStatusResponse,
@@ -15,7 +21,6 @@ import type {
   SccpProofRequestResponse
 } from '@/types';
 import { readResponseMessage } from '@/services/norito';
-import { getSoraswapRegistry } from '@/services/registry';
 import { requireCompleteRoutedRead } from '@/services/routedRead';
 
 const encodePathSegment = (value: string) => encodeURIComponent(value.trim());
@@ -47,7 +52,26 @@ const fetchJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
   return (await response.json()) as T;
 };
 
-const sleep = (ms: number) => new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    signal?.throwIfAborted();
+    const timeout = globalThis.setTimeout(() => {
+      signal?.removeEventListener('abort', handleAbort);
+      resolve();
+    }, ms);
+    const handleAbort = () => {
+      globalThis.clearTimeout(timeout);
+      reject(signal?.reason ?? new DOMException('Pipeline polling was cancelled.', 'AbortError'));
+    };
+    signal?.addEventListener('abort', handleAbort, { once: true });
+  });
+
+const objectRecord = (value: unknown, label: string): Record<string, unknown> => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TypeError(`${label} must be an object.`);
+  }
+  return value as Record<string, unknown>;
+};
 
 const exactRecord = (value: unknown, fields: readonly string[], label: string) => {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -109,6 +133,10 @@ const nonEmptyString = (value: unknown, label: string) => {
 
 const HASH_LITERAL_PATTERN = /^hash:([0-9A-F]{64})#([0-9A-F]{4})$/u;
 const BYTES_32_HEX_PATTERN = /^[0-9A-F]{64}$/u;
+const LOWER_HEX_32_PATTERN = /^[0-9a-f]{64}$/u;
+
+const decodeHashBytes = (hashHex: string) =>
+  Uint8Array.from(hashHex.match(/.{2}/gu) ?? [], (byte) => Number.parseInt(byte, 16));
 
 const hashLiteralChecksum = (body: string) => {
   let crc = 0xffff;
@@ -158,7 +186,7 @@ const nullableUint32 = (value: unknown, label: string) => {
 };
 
 const normalizeFinalityHeader = (value: unknown) => {
-  const header = exactOptionalRecord(
+  const header = exactRecord(
     value,
     [
       'height',
@@ -168,12 +196,13 @@ const normalizeFinalityHeader = (value: unknown) => {
       'da_proof_policies_hash',
       'da_commitments_hash',
       'da_pin_intents_hash',
+      'npos_effects_hash',
       'sccp_commitment_root',
       'creation_time_ms',
       'view_change_index',
-      'confidential_features'
+      'confidential_features',
+      'execution_context_hash'
     ],
-    ['npos_effects_hash', 'execution_context_hash'],
     'Torii bridge finality block_header'
   );
   const height = unsignedSafeInteger(header.height, 'Torii bridge finality block_header.height', false);
@@ -183,14 +212,11 @@ const normalizeFinalityHeader = (value: unknown) => {
     'result_merkle_root',
     'da_proof_policies_hash',
     'da_commitments_hash',
-    'da_pin_intents_hash'
+    'da_pin_intents_hash',
+    'npos_effects_hash',
+    'execution_context_hash'
   ] as const) {
     nullableHashLiteral(header[field], `Torii bridge finality block_header.${field}`);
-  }
-  for (const field of ['npos_effects_hash', 'execution_context_hash'] as const) {
-    if (Object.hasOwn(header, field)) {
-      canonicalHashLiteral(header[field], `Torii bridge finality block_header.${field}`);
-    }
   }
   if (
     header.sccp_commitment_root !== null &&
@@ -233,6 +259,342 @@ const normalizeHeightContextId = (value: unknown, label: string) => {
   return [canonicalHashLiteral(value[0], `${label}[0]`)] as [string];
 };
 
+const BLS_VALIDATOR_ID_PATTERN = /^ea0130[0-9A-F]{96}$/u;
+const NATIVE_AMX_EMPTY_MANIFEST_ROOT =
+  'hash:45A5D35A09D284480FBA74A402D7F303B82DA0C153FC1E1083AEFC822ED07C2D#7C0F';
+const MAX_FINALITY_VALIDATORS = 31;
+const MAX_DA_CHUNK_SIZE_BYTES = 256 * 1024;
+const MAX_DA_DATA_SHARDS = 16;
+const MAX_DA_PARITY_SHARDS = 16;
+const MAX_DA_STRIPE_WIDTH = 32;
+const MAX_DA_PAYLOAD_SIZE_BYTES = 16 * 1024 * 1024;
+const MAX_DA_ENCODED_PAYLOAD_BYTES = 32 * 1024 * 1024;
+const MAX_DA_CHUNK_COUNT = 1024;
+const MAX_EXECUTED_BLOCK_WIRE_BYTES = 256 * 1024 * 1024;
+
+const uint32 = (value: unknown, label: string) => {
+  const parsed = unsignedSafeInteger(value, label);
+  if (parsed > 0xffff_ffff) throw new TypeError(`${label} must fit in uint32.`);
+  return parsed;
+};
+
+const normalizeConsensusMode = (value: unknown, label: string) => {
+  const mode = exactRecord(value, ['mode', 'details'], label);
+  if ((mode.mode !== 'npos' && mode.mode !== 'permissioned') || mode.details !== null) {
+    throw new TypeError(`${label} must use the current adjacent-tag consensus mode.`);
+  }
+  return mode as { mode: 'npos' | 'permissioned'; details: null };
+};
+
+const normalizeValidatorRoster = (value: unknown, label: string) => {
+  if (
+    !Array.isArray(value) ||
+    value.length < 4 ||
+    value.length > MAX_FINALITY_VALIDATORS ||
+    (value.length - 1) % 3 !== 0
+  ) {
+    throw new TypeError(`${label} must contain a current 3f+1 committee of 4 to 31 validators.`);
+  }
+  const roster = value.map((entry, index) => {
+    const validator = exactRecord(entry, ['validator', 'power'], `${label}[${index}]`);
+    if (typeof validator.validator !== 'string' || !BLS_VALIDATOR_ID_PATTERN.test(validator.validator)) {
+      throw new TypeError(`${label}[${index}].validator must be a canonical BLS-normal validator id.`);
+    }
+    if (validator.power !== 1) {
+      throw new TypeError(`${label}[${index}].power must be exactly 1.`);
+    }
+    return validator as { validator: string; power: 1 };
+  });
+  for (let index = 1; index < roster.length; index += 1) {
+    if (roster[index - 1].validator >= roster[index].validator) {
+      throw new TypeError(`${label} must be strictly ordered with unique validator ids.`);
+    }
+  }
+  return roster;
+};
+
+const normalizeDualQuorum = (value: unknown, rosterLength: number, label: string) => {
+  const quorum = exactRecord(value, ['min_signers', 'total_power'], label);
+  const minSigners = uint32(quorum.min_signers, `${label}.min_signers`);
+  const totalPower = unsignedSafeInteger(quorum.total_power, `${label}.total_power`, false);
+  const expectedMinSigners = Math.floor((rosterLength * 2) / 3) + 1;
+  if (minSigners !== expectedMinSigners || totalPower !== rosterLength) {
+    throw new TypeError(`${label} must be the exact 2f+1 equal-vote quorum derived from its roster.`);
+  }
+  return { minSigners, totalPower };
+};
+
+const normalizeDataAvailabilityLayout = (value: unknown, label: string) => {
+  const layout = exactRecord(
+    value,
+    [
+      'encoding',
+      'chunk_size_bytes',
+      'data_shards',
+      'parity_shards',
+      'max_payload_size_bytes',
+      'max_chunk_count'
+    ],
+    label
+  );
+  const encoding = exactRecord(layout.encoding, ['encoding', 'details'], `${label}.encoding`);
+  if (encoding.encoding !== 'reed_solomon16' || encoding.details !== null) {
+    throw new TypeError(`${label}.encoding must be the current reed_solomon16 adjacent tag.`);
+  }
+  const chunkSize = uint32(layout.chunk_size_bytes, `${label}.chunk_size_bytes`);
+  const dataShards = unsignedSafeInteger(layout.data_shards, `${label}.data_shards`, false);
+  const parityShards = unsignedSafeInteger(layout.parity_shards, `${label}.parity_shards`, false);
+  const maxPayload = unsignedSafeInteger(
+    layout.max_payload_size_bytes,
+    `${label}.max_payload_size_bytes`,
+    false
+  );
+  const maxChunkCount = uint32(layout.max_chunk_count, `${label}.max_chunk_count`);
+  if (
+    chunkSize === 0 ||
+    chunkSize > MAX_DA_CHUNK_SIZE_BYTES ||
+    chunkSize % 2 !== 0 ||
+    dataShards > MAX_DA_DATA_SHARDS ||
+    parityShards > MAX_DA_PARITY_SHARDS ||
+    dataShards + parityShards > MAX_DA_STRIPE_WIDTH ||
+    maxPayload > MAX_DA_PAYLOAD_SIZE_BYTES ||
+    maxChunkCount === 0 ||
+    maxChunkCount > MAX_DA_CHUNK_COUNT
+  ) {
+    throw new TypeError(`${label} exceeds the current bounded RS16 layout.`);
+  }
+  const stripePayload = chunkSize * dataShards;
+  const requiredChunks = Math.ceil(maxPayload / stripePayload) * (dataShards + parityShards);
+  if (
+    requiredChunks > maxChunkCount ||
+    requiredChunks * chunkSize > MAX_DA_ENCODED_PAYLOAD_BYTES
+  ) {
+    throw new TypeError(`${label} cannot carry its declared maximum payload.`);
+  }
+  return layout;
+};
+
+const normalizeFinalitySubject = (value: unknown, label: string) => {
+  const subject = exactRecord(value, ['parent_block_hash', 'block_hash', 'payload_hash'], label);
+  return {
+    record: subject,
+    parentBlockHash: nullableHashLiteral(subject.parent_block_hash, `${label}.parent_block_hash`),
+    blockHash: canonicalHashLiteral(subject.block_hash, `${label}.block_hash`),
+    payloadHash: canonicalHashLiteral(subject.payload_hash, `${label}.payload_hash`)
+  };
+};
+
+const normalizeConsensusRound = (value: unknown, expectedHeight: number, label: string) => {
+  const round = exactRecord(value, ['context_id', 'height', 'view'], label);
+  const contextId = normalizeHeightContextId(round.context_id, `${label}.context_id`);
+  if (unsignedSafeInteger(round.height, `${label}.height`, false) !== expectedHeight) {
+    throw new TypeError(`${label}.height does not match its finality height.`);
+  }
+  return {
+    record: round,
+    contextId,
+    height: expectedHeight,
+    view: unsignedSafeInteger(round.view, `${label}.view`)
+  };
+};
+
+const normalizeExecutionCommitment = (value: unknown, label: string) => {
+  const commitment = exactOptionalRecord(
+    value,
+    [
+      'parent_state_root',
+      'post_state_root',
+      'ordinary_writes_root',
+      'topup_anchor_root',
+      'topup_anchor_count',
+      'native_amx_application_manifest_version',
+      'native_amx_application_manifest_root',
+      'native_amx_application_manifest_count',
+      'lane_finality_manifest',
+      'merge_carrier',
+      'executed_block_wire_len',
+      'executed_block_wire_hash'
+    ],
+    [],
+    label
+  );
+  for (const field of [
+    'parent_state_root',
+    'post_state_root',
+    'ordinary_writes_root',
+    'native_amx_application_manifest_root',
+    'executed_block_wire_hash'
+  ] as const) {
+    canonicalHashLiteral(commitment[field], `${label}.${field}`);
+  }
+  const topupCount = uint32(commitment.topup_anchor_count, `${label}.topup_anchor_count`);
+  if (topupCount > 16 || (commitment.topup_anchor_root !== null) !== (topupCount > 0)) {
+    throw new TypeError(`${label}.topup_anchor_root must be non-null exactly when its bounded count is non-zero.`);
+  }
+  if (commitment.topup_anchor_root !== null) {
+    canonicalHashLiteral(commitment.topup_anchor_root, `${label}.topup_anchor_root`);
+  }
+  if (commitment.native_amx_application_manifest_version !== 1) {
+    throw new TypeError(`${label}.native_amx_application_manifest_version must be 1.`);
+  }
+  const manifestCount = uint32(
+    commitment.native_amx_application_manifest_count,
+    `${label}.native_amx_application_manifest_count`
+  );
+  if (manifestCount > 1024) {
+    throw new TypeError(`${label}.native_amx_application_manifest_count exceeds the current bound.`);
+  }
+  const manifestRoot = commitment.native_amx_application_manifest_root;
+  if ((manifestCount === 0) !== (manifestRoot === NATIVE_AMX_EMPTY_MANIFEST_ROOT)) {
+    throw new TypeError(`${label} must bind an empty Native AMX manifest count to its canonical empty root.`);
+  }
+  if (commitment.lane_finality_manifest !== null) {
+    const laneManifest = exactRecord(
+      commitment.lane_finality_manifest,
+      ['root', 'leaf_count'],
+      `${label}.lane_finality_manifest`
+    );
+    canonicalHashLiteral(laneManifest.root, `${label}.lane_finality_manifest.root`);
+    const leafCount = unsignedSafeInteger(
+      laneManifest.leaf_count,
+      `${label}.lane_finality_manifest.leaf_count`,
+      false
+    );
+    if (leafCount > 1024) {
+      throw new TypeError(`${label}.lane_finality_manifest.leaf_count exceeds the current lane bound.`);
+    }
+  }
+  if (commitment.merge_carrier !== null) {
+    const mergeCarrier = exactRecord(commitment.merge_carrier, ['version', 'entry_hash'], `${label}.merge_carrier`);
+    if (mergeCarrier.version !== 1) {
+      throw new TypeError(`${label}.merge_carrier.version must be 1.`);
+    }
+    canonicalHashLiteral(mergeCarrier.entry_hash, `${label}.merge_carrier.entry_hash`);
+  }
+  const executedBlockWireLength = unsignedSafeInteger(
+    commitment.executed_block_wire_len,
+    `${label}.executed_block_wire_len`,
+    false
+  );
+  if (executedBlockWireLength > MAX_EXECUTED_BLOCK_WIRE_BYTES) {
+    throw new TypeError(`${label}.executed_block_wire_len exceeds the current 256 MiB bound.`);
+  }
+  return commitment;
+};
+
+const normalizeCommitQuorumCertificate = (
+  value: unknown,
+  expectedHeight: number,
+  label: string,
+  expectedSubject?: { parentBlockHash: string | null; blockHash: string; payloadHash: string },
+  exactSignerCount?: number,
+  rosterLength?: number
+) => {
+  const qc = exactRecord(
+    value,
+    [
+      'round',
+      'proposal_round',
+      'phase',
+      'subject',
+      'execution_commitment',
+      'signers',
+      'aggregate_signature'
+    ],
+    label
+  );
+  const round = normalizeConsensusRound(qc.round, expectedHeight, `${label}.round`);
+  const proposalRound = normalizeConsensusRound(qc.proposal_round, expectedHeight, `${label}.proposal_round`);
+  if (
+    proposalRound.contextId[0] !== round.contextId[0] ||
+    proposalRound.height !== round.height ||
+    proposalRound.view !== round.view
+  ) {
+    throw new TypeError(`${label}.proposal_round must exactly equal round.`);
+  }
+  const phase = exactRecord(qc.phase, ['phase', 'details'], `${label}.phase`);
+  if (phase.phase !== 'commit' || phase.details !== null) {
+    throw new TypeError(`${label}.phase must be the current Commit adjacent tag.`);
+  }
+  const subject = normalizeFinalitySubject(qc.subject, `${label}.subject`);
+  if (
+    expectedSubject !== undefined &&
+    (subject.parentBlockHash !== expectedSubject.parentBlockHash ||
+      subject.blockHash !== expectedSubject.blockHash ||
+      subject.payloadHash !== expectedSubject.payloadHash)
+  ) {
+    throw new TypeError(`${label}.subject must exactly match the finality artifact subject.`);
+  }
+  normalizeExecutionCommitment(qc.execution_commitment, `${label}.execution_commitment`);
+  if (
+    !Array.isArray(qc.signers) ||
+    qc.signers.length === 0 ||
+    qc.signers.length > MAX_FINALITY_VALIDATORS ||
+    (exactSignerCount !== undefined && qc.signers.length !== exactSignerCount)
+  ) {
+    throw new TypeError(`${label}.signers must contain the exact current quorum.`);
+  }
+  let previousSigner = -1;
+  qc.signers.forEach((value, index) => {
+    const signer = uint32(value, `${label}.signers[${index}]`);
+    if (signer <= previousSigner || (rosterLength !== undefined && signer >= rosterLength)) {
+      throw new TypeError(`${label}.signers must be strictly increasing valid roster indices.`);
+    }
+    previousSigner = signer;
+  });
+  fixedByteArray(qc.aggregate_signature, 96, `${label}.aggregate_signature`);
+  return { record: qc, round, subject };
+};
+
+const normalizeSnapshotBootstrap = (value: unknown, currentHeight: number, label: string) => {
+  const anchor = exactRecord(
+    value,
+    ['snapshot_height', 'snapshot_block_hash', 'snapshot_block_creation_time_ms', 'snapshot_state_hash'],
+    label
+  );
+  const snapshotHeight = unsignedSafeInteger(anchor.snapshot_height, `${label}.snapshot_height`, false);
+  if (snapshotHeight + 1 !== currentHeight) {
+    throw new TypeError(`${label}.snapshot_height must be the predecessor of its context height.`);
+  }
+  const blockHash = canonicalHashLiteral(anchor.snapshot_block_hash, `${label}.snapshot_block_hash`);
+  unsignedSafeInteger(anchor.snapshot_block_creation_time_ms, `${label}.snapshot_block_creation_time_ms`);
+  canonicalHashLiteral(anchor.snapshot_state_hash, `${label}.snapshot_state_hash`);
+  return { blockHash };
+};
+
+const normalizeNextEpochSnapshot = (
+  value: unknown,
+  currentEpoch: number,
+  currentHeight: number,
+  currentMode: 'npos' | 'permissioned',
+  label: string
+) => {
+  const snapshot = exactRecord(
+    value,
+    ['epoch', 'epoch_end_height', 'mode', 'roster', 'validator_set_pops', 'quorum', 'leader_seed'],
+    label
+  );
+  if (unsignedSafeInteger(snapshot.epoch, `${label}.epoch`) !== currentEpoch + 1) {
+    throw new TypeError(`${label}.epoch must be the exact successor epoch.`);
+  }
+  if (unsignedSafeInteger(snapshot.epoch_end_height, `${label}.epoch_end_height`, false) < currentHeight + 1) {
+    throw new TypeError(`${label}.epoch_end_height must cover the successor height.`);
+  }
+  const mode = normalizeConsensusMode(snapshot.mode, `${label}.mode`);
+  if (mode.mode !== currentMode) {
+    throw new TypeError(`${label}.mode must remain bound to the current height context mode.`);
+  }
+  const roster = normalizeValidatorRoster(snapshot.roster, `${label}.roster`);
+  normalizeDualQuorum(snapshot.quorum, roster.length, `${label}.quorum`);
+  if (!Array.isArray(snapshot.validator_set_pops) || snapshot.validator_set_pops.length !== roster.length) {
+    throw new TypeError(`${label}.validator_set_pops must align with its frozen roster.`);
+  }
+  snapshot.validator_set_pops.forEach((pop, index) => {
+    fixedByteArray(pop, 96, `${label}.validator_set_pops[${index}]`);
+  });
+  fixedByteArray(snapshot.leader_seed, 32, `${label}.leader_seed`);
+};
+
 export const normalizeBridgeFinalityProof = (
   payload: unknown,
   expectedHeight?: number
@@ -269,21 +631,15 @@ export const normalizeBridgeFinalityProof = (
     throw new TypeError('Torii bridge finality artifact height does not match its block header.');
   }
   const blockHash = canonicalHashLiteral(artifact.block_hash, 'Torii bridge finality artifact.block_hash');
-  const subject = exactOptionalRecord(
+  const subject = normalizeFinalitySubject(
     artifact.subject,
-    ['block_hash', 'payload_hash'],
-    ['parent_block_hash'],
     'Torii bridge finality artifact.subject'
   );
-  if (canonicalHashLiteral(subject.block_hash, 'Torii bridge finality artifact.subject.block_hash') !== blockHash) {
+  if (subject.blockHash !== blockHash) {
     throw new TypeError('Torii bridge finality artifact subject does not match block_hash.');
   }
-  canonicalHashLiteral(subject.payload_hash, 'Torii bridge finality artifact.subject.payload_hash');
-  if (Object.hasOwn(subject, 'parent_block_hash')) {
-    canonicalHashLiteral(subject.parent_block_hash, 'Torii bridge finality artifact.subject.parent_block_hash');
-  }
 
-  const context = exactOptionalRecord(
+  const context = exactRecord(
     artifact.height_context,
     [
       'network_id',
@@ -291,7 +647,10 @@ export const normalizeBridgeFinalityProof = (
       'height',
       'epoch',
       'epoch_end_height',
+      'next_epoch_snapshot',
       'mode',
+      'parent_commit_qc',
+      'snapshot_bootstrap',
       'roster',
       'quorum',
       'nexus_amx_context_hash',
@@ -299,7 +658,6 @@ export const normalizeBridgeFinalityProof = (
       'da_layout',
       'leader_seed'
     ],
-    ['next_epoch_snapshot', 'parent_commit_qc', 'snapshot_bootstrap'],
     'Torii bridge finality artifact.height_context'
   );
   canonicalHashLiteral(context.network_id, 'Torii bridge finality height_context.network_id');
@@ -309,40 +667,91 @@ export const normalizeBridgeFinalityProof = (
   ) {
     throw new TypeError('Torii bridge finality height_context does not match the current artifact.');
   }
-  unsignedSafeInteger(context.epoch, 'Torii bridge finality height_context.epoch');
-  unsignedSafeInteger(context.epoch_end_height, 'Torii bridge finality height_context.epoch_end_height', false);
+  const epoch = unsignedSafeInteger(context.epoch, 'Torii bridge finality height_context.epoch');
+  const epochEndHeight = unsignedSafeInteger(
+    context.epoch_end_height,
+    'Torii bridge finality height_context.epoch_end_height',
+    false
+  );
+  if (epochEndHeight < height) {
+    throw new TypeError('Torii bridge finality height_context epoch ends before its height.');
+  }
   canonicalHashLiteral(context.nexus_amx_context_hash, 'Torii bridge finality height_context.nexus_amx_context_hash');
   canonicalHashLiteral(context.execution_policy_hash, 'Torii bridge finality height_context.execution_policy_hash');
-  if (!Array.isArray(context.roster) || context.roster.length === 0) {
-    throw new TypeError('Torii bridge finality height_context.roster must be a non-empty array.');
-  }
+  const mode = normalizeConsensusMode(context.mode, 'Torii bridge finality height_context.mode');
+  const roster = normalizeValidatorRoster(context.roster, 'Torii bridge finality height_context.roster');
+  const quorum = normalizeDualQuorum(
+    context.quorum,
+    roster.length,
+    'Torii bridge finality height_context.quorum'
+  );
+  normalizeDataAvailabilityLayout(
+    context.da_layout,
+    'Torii bridge finality height_context.da_layout'
+  );
   fixedByteArray(context.leader_seed, 32, 'Torii bridge finality height_context.leader_seed');
-
-  const commitQc = exactRecord(
-    artifact.commit_qc,
-    ['round', 'phase', 'subject', 'execution_commitment', 'signers', 'aggregate_signature'],
-    'Torii bridge finality artifact.commit_qc'
-  );
-  const round = exactRecord(
-    commitQc.round,
-    ['context_id', 'height', 'view'],
-    'Torii bridge finality artifact.commit_qc.round'
-  );
-  normalizeHeightContextId(
-    round.context_id,
-    'Torii bridge finality artifact.commit_qc.round.context_id'
-  );
-  if (unsignedSafeInteger(round.height, 'Torii bridge finality commit_qc.round.height', false) !== height) {
-    throw new TypeError('Torii bridge finality commit_qc round height does not match its artifact.');
+  if (context.next_epoch_snapshot !== null) {
+    if (height !== epochEndHeight) {
+      throw new TypeError('Torii bridge finality next_epoch_snapshot is only valid at an epoch boundary.');
+    }
+    normalizeNextEpochSnapshot(
+      context.next_epoch_snapshot,
+      epoch,
+      height,
+      mode.mode,
+      'Torii bridge finality height_context.next_epoch_snapshot'
+    );
+  } else if (height === epochEndHeight) {
+    throw new TypeError('Torii bridge finality epoch boundary must include next_epoch_snapshot.');
   }
-  unsignedSafeInteger(round.view, 'Torii bridge finality commit_qc.round.view');
-  if (!Array.isArray(artifact.validator_set_pops) || artifact.validator_set_pops.length !== context.roster.length) {
+  const snapshotBootstrap = context.snapshot_bootstrap === null
+    ? null
+    : normalizeSnapshotBootstrap(
+      context.snapshot_bootstrap,
+      height,
+      'Torii bridge finality height_context.snapshot_bootstrap'
+    );
+  const parentCommitQc = context.parent_commit_qc === null
+    ? null
+    : normalizeCommitQuorumCertificate(
+      context.parent_commit_qc,
+      height - 1,
+      'Torii bridge finality height_context.parent_commit_qc'
+    );
+  if (parentCommitQc !== null && snapshotBootstrap !== null) {
+    throw new TypeError('Torii bridge finality height_context cannot carry both parent_commit_qc and snapshot_bootstrap.');
+  }
+  if ((height === 1) !== (parentCommitQc === null && snapshotBootstrap === null)) {
+    throw new TypeError(
+      'Torii bridge finality height_context must carry exactly one authenticated predecessor above genesis.'
+    );
+  }
+  const expectedParentBlockHash = parentCommitQc?.subject.blockHash
+    ?? snapshotBootstrap?.blockHash
+    ?? null;
+  if (
+    subject.parentBlockHash !== expectedParentBlockHash ||
+    subject.parentBlockHash !== header.prev_block_hash
+  ) {
+    throw new TypeError('Torii bridge finality subject is not bound to its exact authenticated predecessor.');
+  }
+
+  const commitQc = normalizeCommitQuorumCertificate(
+    artifact.commit_qc,
+    height,
+    'Torii bridge finality artifact.commit_qc',
+    subject,
+    quorum.minSigners,
+    roster.length
+  );
+  if (commitQc.round.view < unsignedSafeInteger(header.view_change_index, 'Torii bridge finality block_header.view_change_index')) {
+    throw new TypeError('Torii bridge finality CommitQC round precedes the block header view.');
+  }
+  if (!Array.isArray(artifact.validator_set_pops) || artifact.validator_set_pops.length !== roster.length) {
     throw new TypeError('Torii bridge finality validator proofs must align with the frozen roster.');
   }
   artifact.validator_set_pops.forEach((pop, index) => {
-    if (!Array.isArray(pop) || pop.length === 0 || pop.length > 256 || pop.some((byte) => !Number.isInteger(byte) || byte < 0 || byte > 255)) {
-      throw new TypeError(`Torii bridge finality validator_set_pops[${index}] is invalid.`);
-    }
+    fixedByteArray(pop, 96, `Torii bridge finality validator_set_pops[${index}]`);
   });
 
   return {
@@ -373,11 +782,11 @@ export const normalizeBridgeFinalityBundle = (
     'Torii bridge finality commitment.height_context_id'
   );
   const artifact = proof.finality_artifact;
-  const context = artifact.height_context as Record<string, unknown>;
-  const round = (artifact.commit_qc.round as Record<string, unknown>);
+  const context = artifact.height_context;
+  const round = artifact.commit_qc.round;
   if (
     networkId !== context.network_id ||
-    contextId[0] !== (round.context_id as unknown[])[0] ||
+    contextId[0] !== round.context_id[0] ||
     unsignedSafeInteger(commitment.block_height, 'Torii bridge finality commitment.block_height', false) !== artifact.height ||
     canonicalHashLiteral(commitment.block_hash, 'Torii bridge finality commitment.block_hash') !== artifact.block_hash
   ) {
@@ -530,8 +939,17 @@ const PIPELINE_STATUS_KINDS = new Set<PipelineTransactionKind>([
   'Rejected',
   'Expired'
 ]);
-const PIPELINE_STATUS_SCOPES = new Set<PipelineStatusScope>(['local', 'global']);
+const PIPELINE_STATUS_SCOPES = new Set<PipelineStatusScope>(['local', 'auto', 'global']);
 const PIPELINE_STATUS_SOURCES = new Set(['cache', 'queue', 'state']);
+
+export const classifyPipelineStatus = (
+  kind: PipelineTransactionKind | null,
+  acceptCommitted = false
+): PipelineStatusOutcome => {
+  if (kind === 'Rejected' || kind === 'Expired') return 'failed';
+  if (kind === 'Applied' || (acceptCommitted && kind === 'Committed')) return 'succeeded';
+  return 'pending';
+};
 
 export const normalizePipelineTransactionStatus = (
   payload: unknown,
@@ -542,15 +960,19 @@ export const normalizePipelineTransactionStatus = (
     ['hash', 'status', 'scope', 'resolved_from'],
     'Torii pipeline transaction status'
   );
-  if (typeof response.hash !== 'string' || !/^[0-9a-f]{64}$/u.test(response.hash)) {
+  if (typeof response.hash !== 'string' || !LOWER_HEX_32_PATTERN.test(response.hash)) {
     throw new TypeError('Torii pipeline transaction status.hash must be a lowercase 32-byte hash.');
   }
   if (expectedHash !== undefined && response.hash !== expectedHash) {
     throw new TypeError('Torii pipeline transaction status.hash does not match the requested transaction.');
   }
-  const status = exactRecord(
+  const statusRecord = objectRecord(
     response.status,
-    Object.prototype.hasOwnProperty.call(response.status as object, 'block_height')
+    'Torii pipeline transaction status.status'
+  );
+  const status = exactRecord(
+    statusRecord,
+    Object.prototype.hasOwnProperty.call(statusRecord, 'block_height')
       ? ['kind', 'block_height']
       : ['kind'],
     'Torii pipeline transaction status.status'
@@ -588,108 +1010,53 @@ export const normalizePipelineTransactionStatus = (
 export const isPipelineStatusComplete = (
   kind: PipelineTransactionKind,
   acceptCommitted = false
-) => kind === 'Applied' || kind === 'Rejected' || kind === 'Expired' || (acceptCommitted && kind === 'Committed');
+) => classifyPipelineStatus(kind, acceptCommitted) !== 'pending';
 
 export const toriiClient = {
-  async fetchApiVersion(baseUrl: string): Promise<ApiVersion> {
-    const response = await fetch(buildUrl(baseUrl, '/v1/api/version'), {
-      headers: {
-        Accept: 'text/plain'
+  async probeEndpoint(baseUrl: string) {
+    const startedAt = Date.now();
+    const probeText = async (path: string, expected: string) => {
+      const response = await fetch(buildUrl(baseUrl, path), {
+        headers: { Accept: 'text/plain' }
+      });
+      if (!response.ok) {
+        const message = await readResponseMessage(response);
+        throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
       }
-    });
-    requireCompleteRoutedRead(response);
-    if (!response.ok) {
-      const message = await readResponseMessage(response);
-      throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
+      const body = (await response.text()).trim();
+      if (body !== expected) {
+        throw new Error(
+          `${path} returned ${JSON.stringify(body)} instead of ${JSON.stringify(expected)}.`
+        );
+      }
+    };
+    const [, , genesisValue] = await Promise.all([
+      probeText('/health', 'Healthy'),
+      probeText('/readyz', 'Ready'),
+      fetchJson<unknown>(buildUrl(baseUrl, '/v1/explorer/blocks/1'))
+    ]);
+    const genesis = objectRecord(genesisValue, 'Torii explorer genesis block');
+    if (genesis.height !== 1) {
+      throw new TypeError('Torii explorer genesis block response is not bound to height 1.');
     }
-    return { version: (await response.text()).trim() };
+    if (typeof genesis.hash !== 'string' || !LOWER_HEX_32_PATTERN.test(genesis.hash)) {
+      throw new TypeError(
+        'Torii explorer genesis block hash must be an exact lowercase 32-byte hash.'
+      );
+    }
+    return {
+      healthy: true as const,
+      ready: true as const,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      genesisHashHex: genesis.hash,
+      networkId: NetworkId.fromBytes(decodeHashBytes(genesis.hash)).toString()
+    };
   },
 
   async fetchExplorerMetrics(baseUrl: string) {
     return normalizeExplorerMetrics(
       await fetchJson<unknown>(buildUrl(baseUrl, '/v1/explorer/metrics'))
     );
-  },
-
-  async fetchContractInstances(
-    baseUrl: string,
-    dataspaceAlias: string,
-    dataspaceId: string
-  ): Promise<ContractInstancesResponse> {
-    const registry = getSoraswapRegistry();
-    if (
-      registry.dataspaceAlias !== dataspaceAlias ||
-      registry.dataspaceId !== dataspaceId
-    ) {
-      throw new Error(
-        `SoraSwap registry targets dataspace ${registry.dataspaceAlias} (${registry.dataspaceId}), ` +
-          `not ${dataspaceAlias} (${dataspaceId}).`
-      );
-    }
-    const entries = registry.contracts;
-    const results = await Promise.all(
-      entries.map(async (entry) => {
-        const response = await fetch(
-          buildUrl(baseUrl, '/v1/contracts/state', {
-            contract_alias: entry.contractAlias,
-            path: 'Config',
-            include_value: false,
-            limit: 1
-          }),
-          { headers: { Accept: 'application/json' } }
-        );
-        requireCompleteRoutedRead(response);
-        if (response.status === 404) return null;
-        if (!response.ok) {
-          const message = await readResponseMessage(response);
-          throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
-        }
-        const state = (await response.json()) as {
-          contract_alias?: string;
-          contract_address?: string;
-          path?: string;
-          entries?: unknown[];
-          offset?: number;
-          limit?: number;
-        };
-        if (
-          Object.keys(state).sort().join(',') !==
-            'contract_address,contract_alias,entries,limit,offset,path' ||
-          state.contract_alias !== entry.contractAlias ||
-          typeof state.contract_address !== 'string' ||
-          state.contract_address.length === 0 ||
-          state.path !== 'Config' ||
-          state.offset !== 0 ||
-          state.limit !== 1 ||
-          !Array.isArray(state.entries) ||
-          state.entries.length !== 1
-        ) {
-          throw new Error(`current contract-state discovery DTO mismatch for ${entry.contractAlias}`);
-        }
-        const stateEntry = exactRecord(
-          state.entries[0],
-          ['path', 'found'],
-          `contract-state discovery entry for ${entry.contractAlias}`
-        );
-        if (stateEntry.path !== 'Config' || stateEntry.found !== true) {
-          throw new Error(`current contract-state discovery entry mismatch for ${entry.contractAlias}`);
-        }
-        return {
-          contract_key: entry.contractKey,
-          contract_alias: state.contract_alias,
-          contract_address: state.contract_address
-        };
-      })
-    );
-    const instances = results.filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
-    return {
-      dataspaceAlias,
-      dataspaceId,
-      instances,
-      total: instances.length,
-      offset: 0,
-      limit: entries.length
-    };
   },
 
   async fetchAccountAssets(baseUrl: string, accountId: string, limit = 24) {
@@ -786,14 +1153,42 @@ export const toriiClient = {
     return normalizeSccpProofRequest(await response.json()) as SccpProofRequestResponse;
   },
 
+  async fetchSccpCapabilities(baseUrl: string) {
+    return normalizeSccpCapabilities(
+      await fetchJson<unknown>(buildUrl(baseUrl, '/v1/sccp/capabilities'))
+    );
+  },
+
+  async fetchSccpRegistry(baseUrl: string) {
+    return normalizeSccpRegistry(
+      await fetchJson<unknown>(buildUrl(baseUrl, '/v1/sccp/registry'))
+    );
+  },
+
+  async fetchSccpRecentMessages(baseUrl: string, limit = 12) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      throw new TypeError('SCCP recent-message limit must be an integer in 1..50.');
+    }
+    return normalizeSccpRecentMessages(
+      await fetchJson<unknown>(buildUrl(baseUrl, '/v1/sccp/messages/recent', { limit }))
+    );
+  },
+
   async fetchPipelineTransactionStatus(
     baseUrl: string,
     hash: string,
-    scope: PipelineStatusScope = 'global'
+    scope: PipelineStatusScope = 'global',
+    signal?: AbortSignal
   ) {
+    if (!LOWER_HEX_32_PATTERN.test(hash)) {
+      throw new TypeError(
+        'Pipeline transaction hash must be an exact lowercase 32-byte hex string.'
+      );
+    }
     const response = await fetch(
       buildUrl(baseUrl, '/v1/pipeline/transactions/status', { hash, scope }),
       {
+        ...(signal ? { signal } : {}),
         headers: {
           Accept: 'application/json'
         }
@@ -820,6 +1215,7 @@ export const waitForPipelineTransactionStatus = async (
     baseDelayMs?: number;
     maxDelayMs?: number;
     acceptCommitted?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<PipelineStatusPollResult> => {
   const maxAttempts = Math.max(1, options?.maxAttempts ?? 6);
@@ -830,23 +1226,29 @@ export const waitForPipelineTransactionStatus = async (
   let latest: PipelineTransactionStatusResponse | null = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    latest = await toriiClient.fetchPipelineTransactionStatus(baseUrl, hash, scope);
+    options?.signal?.throwIfAborted();
+    latest = await toriiClient.fetchPipelineTransactionStatus(
+      baseUrl,
+      hash,
+      scope,
+      options?.signal
+    );
     if (latest && isPipelineStatusComplete(latest.status.kind, acceptCommitted)) {
       return {
         status: latest,
-        completed: true,
+        outcome: classifyPipelineStatus(latest.status.kind, acceptCommitted),
         attempts: attempt
       };
     }
     if (attempt < maxAttempts) {
       const delayMs = Math.min(baseDelayMs * 2 ** (attempt - 1), maxDelayMs);
-      await sleep(delayMs);
+      await sleep(delayMs, options?.signal);
     }
   }
 
   return {
     status: latest,
-    completed: latest ? isPipelineStatusComplete(latest.status.kind, acceptCommitted) : false,
+    outcome: classifyPipelineStatus(latest?.status.kind ?? null, acceptCommitted),
     attempts: maxAttempts
   };
 };

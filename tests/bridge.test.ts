@@ -1,11 +1,20 @@
+import {
+  SCCP_DOMAIN_BSC,
+  SCCP_DOMAIN_ETH,
+  SCCP_DOMAIN_SOLANA,
+  SCCP_DOMAIN_SORA,
+  SCCP_DOMAIN_TRON
+} from '@iroha/iroha-js/sccp';
 import { createHash } from 'node:crypto';
-import { describe, expect, test, vi } from 'vitest';
+import { describe, expect, it, test, vi } from 'vitest';
 import {
   BRIDGE_DOMAINS,
+  bridgeDomainLabel,
   buildBridgeProofSubmitRequest,
   normalizeBridgeHeight,
   normalizeBridgeMessageId,
-  prepareBridgeProofSubmit
+  prepareBridgeProofSubmit,
+  resolveBridgeDomain
 } from '@/services/bridge';
 
 const AUTHORITY = 'testuﾛ1Pｽp8zXFQﾗｷPsFﾒｶﾑ3ｵmﾉbｼｽUｱｶヱﾚBXヱﾊCﾋﾘﾈvuKFKM346';
@@ -31,7 +40,9 @@ const crcTable = Array.from({ length: 256 }, (_, value) => {
 
 const crc64Xz = (payload: Uint8Array) => {
   let crc = 0xffffffffffffffffn;
-  for (const byte of payload) crc = crcTable[Number((crc ^ BigInt(byte)) & 0xffn)] ^ (crc >> 8n);
+  for (const byte of payload) {
+    crc = crcTable[Number((crc ^ BigInt(byte)) & 0xffn)] ^ (crc >> 8n);
+  }
   return BigInt.asUintN(64, crc ^ 0xffffffffffffffffn);
 };
 
@@ -54,21 +65,36 @@ const destinationProofBase64 = () => {
   ]).toString('base64');
 };
 
-describe('current SCCP bridge surface', () => {
-  test('exposes only the closed first-release domain inventory', () => {
-    expect(BRIDGE_DOMAINS.map((domain) => domain.id)).toEqual([0, 1, 2, 3, 5]);
+describe('bridge capability inventory', () => {
+  it('exposes only the closed SCCP V1 domain set', () => {
+    expect(BRIDGE_DOMAINS.map((domain) => domain.id)).toEqual([
+      SCCP_DOMAIN_SORA,
+      SCCP_DOMAIN_ETH,
+      SCCP_DOMAIN_BSC,
+      SCCP_DOMAIN_SOLANA,
+      SCCP_DOMAIN_TRON
+    ]);
+    expect(BRIDGE_DOMAINS.some((domain) => domain.id === 4)).toBe(false);
   });
 
-  test('requires canonical message ids and positive heights', () => {
+  it('resolves known domains without inventing support for unknown ids', () => {
+    expect(resolveBridgeDomain(SCCP_DOMAIN_SOLANA)?.key).toBe('solana');
+    expect(bridgeDomainLabel(SCCP_DOMAIN_TRON)).toBe('TRON');
+    expect(resolveBridgeDomain(99)).toBeNull();
+    expect(bridgeDomainLabel(99)).toBe('Domain 99');
+  });
+
+  test('requires canonical message ids and positive decimal heights', () => {
     const messageId = 'ab'.repeat(32);
     expect(normalizeBridgeMessageId(messageId)).toBe(messageId);
     expect(() => normalizeBridgeMessageId(`0x${messageId}`)).toThrow('canonical');
     expect(() => normalizeBridgeMessageId(messageId.toUpperCase())).toThrow('canonical');
     expect(normalizeBridgeHeight('17')).toBe(17);
+    expect(() => normalizeBridgeHeight('17tail')).toThrow('positive');
     expect(() => normalizeBridgeHeight('0')).toThrow('positive');
   });
 
-  test('builds only the destination-proof preparation DTO', () => {
+  test('builds only the current destination-proof DTO', () => {
     const destinationProof = destinationProofBase64();
     expect(
       buildBridgeProofSubmitRequest({
@@ -86,7 +112,7 @@ describe('current SCCP bridge surface', () => {
     });
   });
 
-  test('submits the exact proof DTO through canonical account authorization', async () => {
+  test('submits proof DTOs through canonical account authorization', async () => {
     const request = buildBridgeProofSubmitRequest({
       authority: AUTHORITY,
       destinationProofBase64: destinationProofBase64()
