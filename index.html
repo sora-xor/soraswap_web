@@ -8,10 +8,183 @@
       name="description"
       content="Direct Torii frontend for SoraSwap on Sora Nexus."
     />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <style>
+      :root {
+        color-scheme: dark;
+        background: #090d0f;
+      }
+
+      html,
+      body,
+      #app {
+        min-height: 100%;
+        margin: 0;
+      }
+
+      body {
+        background: #090d0f;
+        font-family:
+          Sora,
+          Inter,
+          ui-sans-serif,
+          system-ui,
+          -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          sans-serif;
+      }
+
+      .ipfs-boot {
+        min-height: 100svh;
+        display: grid;
+        place-items: center;
+        padding: 32px;
+        box-sizing: border-box;
+        color: #f7faf9;
+        background:
+          linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+          linear-gradient(145deg, #090d0f 0%, #132224 54%, #0d1112 100%);
+        background-size:
+          42px 42px,
+          42px 42px,
+          auto;
+      }
+
+      .ipfs-boot__inner {
+        width: min(560px, 100%);
+        display: grid;
+        justify-items: center;
+        gap: 18px;
+        text-align: center;
+      }
+
+      .ipfs-boot__mark {
+        width: 92px;
+        height: 92px;
+        display: grid;
+        place-items: center;
+        border: 1px solid rgba(247, 250, 249, 0.16);
+        border-radius: 24px;
+        background: #101820;
+        box-shadow: 0 24px 80px rgba(0, 0, 0, 0.34);
+        animation: soraswap-mark-pulse 2.4s ease-in-out infinite;
+      }
+
+      .ipfs-boot__brand {
+        margin: 0;
+        font-size: 56px;
+        line-height: 0.95;
+        font-weight: 760;
+        letter-spacing: 0;
+      }
+
+      .ipfs-boot__status {
+        margin: 0;
+        color: rgba(247, 250, 249, 0.78);
+        font-size: 16px;
+        line-height: 1.6;
+      }
+
+      .ipfs-boot__rail {
+        width: min(240px, 80vw);
+        height: 3px;
+        margin-top: 8px;
+        overflow: hidden;
+        border-radius: 999px;
+        background: rgba(247, 250, 249, 0.14);
+      }
+
+      .ipfs-boot__rail::before {
+        content: "";
+        display: block;
+        width: 46%;
+        height: 100%;
+        border-radius: inherit;
+        background: linear-gradient(90deg, #f26430, #f6c85f, #4fb3bf);
+        animation: soraswap-boot-rail 1.2s ease-in-out infinite;
+      }
+
+      .ipfs-boot__endpoint {
+        margin: 0;
+        color: rgba(247, 250, 249, 0.56);
+        font-family:
+          ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          Monaco,
+          Consolas,
+          "Liberation Mono",
+          monospace;
+        font-size: 13px;
+        line-height: 1.5;
+      }
+
+      @keyframes soraswap-mark-pulse {
+        0%,
+        100% {
+          transform: translateY(0);
+          box-shadow: 0 24px 80px rgba(0, 0, 0, 0.34);
+        }
+
+        50% {
+          transform: translateY(-4px);
+          box-shadow: 0 30px 90px rgba(79, 179, 191, 0.24);
+        }
+      }
+
+      @keyframes soraswap-boot-rail {
+        0% {
+          transform: translateX(-110%);
+        }
+
+        100% {
+          transform: translateX(240%);
+        }
+      }
+
+      @media (max-width: 640px) {
+        .ipfs-boot {
+          padding: 24px;
+        }
+
+        .ipfs-boot__brand {
+          font-size: 40px;
+        }
+
+        .ipfs-boot__status {
+          font-size: 15px;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .ipfs-boot__mark,
+        .ipfs-boot__rail::before {
+          animation: none;
+        }
+      }
+    </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <main class="ipfs-boot" role="status" aria-live="polite">
+        <section class="ipfs-boot__inner" aria-label="SoraSwap is loading">
+          <div class="ipfs-boot__mark" aria-hidden="true">
+            <svg width="58" height="58" viewBox="0 0 64 64" role="img">
+              <rect width="64" height="64" rx="14" fill="#101820" />
+              <path d="M16 39c5 4 11 6 18 6 8 0 14-3 17-8-5 2-10 3-16 3-8 0-14-2-19-6z" fill="#f6c85f" />
+              <path d="M13 27c4-5 10-8 18-8 7 0 14 2 20 7-5-1-11-1-18 0-8 1-15 3-20 7z" fill="#4fb3bf" />
+              <circle cx="21" cy="24" r="4" fill="#f26430" />
+            </svg>
+          </div>
+          <h1 class="ipfs-boot__brand">SoraSwap</h1>
+          <p class="ipfs-boot__status">Loading the testnet interface from IPFS.</p>
+          <div class="ipfs-boot__rail" aria-hidden="true"></div>
+          <p class="ipfs-boot__endpoint">test.soraswap.org</p>
+        </section>
+      </main>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
-  </html>
-
+</html>

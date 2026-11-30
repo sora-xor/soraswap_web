@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { buildPath, parseRoute } from '@/viewRoutes';
+import { buildPath, getRoutePathFromLocation, parseRoute, resolveHashRoutingEntryPath } from '@/viewRoutes';
 
 describe('viewRoutes', () => {
   test('parses swap route with token pair', () => {
@@ -27,5 +27,24 @@ describe('viewRoutes', () => {
       })
     ).toContain('/swap/xor/usdt');
   });
-});
 
+  test('reads direct app paths even when a hash build is served from IPFS', () => {
+    expect(
+      getRoutePathFromLocation({
+        hash: '',
+        pathname: '/launchpad/'
+      } as Location)
+    ).toBe('/launchpad');
+    expect(
+      getRoutePathFromLocation({
+        hash: '',
+        pathname: '/ipfs/QmTest/launchpad/red-ledger'
+      } as Location)
+    ).toBe('/launchpad/red-ledger');
+  });
+
+  test('keeps hash routes on the application entry path', () => {
+    expect(resolveHashRoutingEntryPath('/launchpad')).toBe('/');
+    expect(resolveHashRoutingEntryPath('/ipfs/QmTest/launchpad/red-ledger')).toBe('/ipfs/QmTest/');
+  });
+});

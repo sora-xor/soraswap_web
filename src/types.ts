@@ -10,7 +10,7 @@ export type BridgeLookupKind = BridgeProofKind | 'finality';
 export interface AppRuntimeConfig {
   toriiUrl: string;
   dataspace: string;
-  connectChainId: string;
+  connectNetworkId: string;
   connectAppName: string;
   connectAppUrl: string;
   refreshMs: number;
@@ -20,7 +20,7 @@ export interface RuntimePreset {
   id: RuntimePresetId;
   label: string;
   description: string;
-  config: Pick<AppRuntimeConfig, 'toriiUrl' | 'dataspace' | 'connectChainId'>;
+  config: Pick<AppRuntimeConfig, 'toriiUrl' | 'dataspace' | 'connectNetworkId'>;
 }
 
 export interface RouteState {
@@ -316,6 +316,8 @@ export interface WatchAccountState {
 }
 
 export interface ConnectPreview {
+  networkId: string;
+  node: string;
   sid: string;
   sidBytesHex: string;
   nonceHex: string;
@@ -329,12 +331,15 @@ export interface ConnectPreview {
 
 export interface ConnectSessionResponse {
   sid: string;
+  network_id: string;
+  app_pk: string;
+  nonce: string;
   wallet_uri: string;
   app_uri: string;
   token_app: string;
   token_wallet: string;
-  token_management?: string;
-  token_relay?: string;
+  token_management: string;
+  token_relay: string;
   extra?: Record<string, unknown>;
   raw?: Record<string, unknown>;
 }
@@ -505,6 +510,7 @@ export interface ConnectFrameSummary {
 }
 
 export interface LiveConnectState {
+  signingPublicKeyHex: string | null;
   phase: ConnectLivePhase;
   socketState: ConnectSocketState;
   sessionId: string | null;

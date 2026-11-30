@@ -6,8 +6,8 @@ SoraSwap Web is the Vue 3 frontend for the SoraSwap DEX on Sora Nexus. It keeps 
 
 - Direct runtime reads from Torii: API versions, node capabilities, Connect status, contract instance discovery, account assets, and account transactions
 - Browser-safe Iroha Connect session bootstrap for wallet pairing
-- Connect preview/session bootstrap now comes from the sibling `@iroha/iroha-js/connect-browser` helper, while the encrypted live channel remains app-local
-- Runtime-configurable Torii endpoint, chain id, dataspace, and poll interval with TAIRA/local presets persisted in browser storage
+- The pinned Iroha browser SDK registers the session, verifies the wallet’s signed approval against Torii, and manages the encrypted connection.
+- Runtime-configurable Torii endpoint, genesis hash, dataspace, and poll interval with TAIRA/local presets persisted in browser storage
 - Generated SoraSwap manifest registry synced from `../soraswap` so the frontend can compare runtime discovery against expected contract metadata
 - Sora-specific red/black/white UI, hash-routing support, and IPFS-friendly asset resolution
 - Capability-gated execution surfaces for Spot, Perps, Options, Launchpad, DeFi, and Crosschain
@@ -24,13 +24,13 @@ The remaining blocker is canonical browser-side transaction assembly. The app no
 
 Copy `.env.example` to `.env.local` if you need build-time defaults.
 
-The More tab can override the runtime endpoint, dataspace, Connect chain id, app URL, and refresh interval without rebuilding the IPFS bundle.
+The More tab can override the runtime endpoint, dataspace, Connect network pin, app URL, and refresh interval without rebuilding the IPFS bundle.
 
 Default values:
 
 - `VITE_TORII_URL=https://taira.sora.org`
 - `VITE_SORASWAP_DATASPACE=universal`
-- `VITE_CONNECT_CHAIN_ID=809574f5-fee7-5e69-bfcf-52451e42d50f`
+- `VITE_CONNECT_NETWORK_ID=` for custom Torii endpoints. The public Taira endpoint always uses its pinned genesis hash.
 - `VITE_CONNECT_APP_NAME=SoraSwap`
 - `VITE_TORII_API_VERSION=1.1`
 

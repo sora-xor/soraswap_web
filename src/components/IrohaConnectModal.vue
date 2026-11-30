@@ -35,6 +35,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'disconnect'): void;
   (e: 'generate-connect'): void;
   (e: 'set-account', value: string): void;
 }>();
@@ -53,7 +54,7 @@ let sakuraRemovalTimers: number[] = [];
 const walletLaunchUri = computed(() => resolveConnectLaunchUri('wallet', props.connectPreview, props.connectResponse));
 const appLaunchUri = computed(() => resolveConnectLaunchUri('app', props.connectPreview, props.connectResponse));
 const sessionId = computed(() => props.connectPreview?.sid || props.connectResponse?.sid || '');
-const approvedAccount = computed(() => props.liveConnect.approvedAccountId || props.accountId || '');
+const approvedAccount = computed(() => props.liveConnect.approvedAccountId || '');
 const walletPublicKey = computed(() => props.liveConnect.walletPublicKeyHex || '');
 const statusKind = computed<'idle' | 'creating' | 'waiting' | 'connected' | 'failed'>(() => {
   if (props.connectBusy) return 'creating';
@@ -98,12 +99,12 @@ watch(
 
     try {
       const dataUrl = await QRCode.toDataURL(uri, {
-        errorCorrectionLevel: 'M',
-        margin: 1,
-        width: 360,
+        errorCorrectionLevel: 'L',
+        margin: 4,
+        width: 480,
         color: {
-          dark: '#e4232d',
-          light: '#fffafc'
+          dark: '#111111',
+          light: '#ffffff'
         }
       });
       if (generation === qrGeneration) {
@@ -292,9 +293,10 @@ onBeforeUnmount(() => {
                   :aria-disabled="!walletLaunchUri"
                 >
                   <component :is="Icons.External" :size="16" />
-                  Open wallet link
+                  Open Fearless
                 </a>
-                <button class="button is-soft" type="button" :disabled="!walletLaunchUri" @click="copy(walletLaunchUri, 'Wallet link')">
+                <button v-if="statusKind === 'connected'" class="button is-soft" type="button" @click="emit('disconnect')">Disconnect</button>
+                <button v-else class="button is-soft" type="button" :disabled="!walletLaunchUri" @click="copy(walletLaunchUri, 'Wallet link')">
                   <component :is="Icons.Copy" :size="16" />
                   Copy link
                 </button>

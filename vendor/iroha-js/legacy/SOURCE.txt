@@ -1,0 +1,1 @@
+Canonical hyperledger-iroha/iroha source 075d1f4b2e53f733ed827873fd9056caa2bb9dd8, javascript/iroha_js/src/sccp.js and index.d.ts (Apache-2.0). Maintains the existing terminal bridge codec.

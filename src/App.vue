@@ -19,7 +19,8 @@ import {
   prepareBridgeProofSubmit,
   submitBridgeProofDetached
 } from '@/services/bridge';
-import { createConnectPreview, registerConnectSession } from '@/services/connect';
+import { connectNetworkForRuntime, connectNodeForRuntime } from '@/services/env';
+import { createConnectPreview, registerConnectSession, retireConnectSession } from '@/services/connect';
 import { buildDetachedConnectSignatureRequest } from '@/services/connectSignature';
 import { submitContractCallDetached } from '@/services/contracts';
 import { resolveRuntimePreset, STORAGE_KEYS } from '@/services/env';
@@ -162,10 +163,12 @@ const walletState = walletWatch.state;
 const registryCoverage = computed(() =>
   summarizeRegistryCoverage(runtimeSnapshot.value.contracts?.instances || [])
 );
-const liveConnect = useLiveConnectSession(computed(() => runtimeConfig.value.toriiUrl), {
-  chainId: computed(() => runtimeConfig.value.connectChainId),
+const connectNode = computed(() => connectNodeForRuntime(runtimeConfig.value.toriiUrl));
+const connectNetwork = computed(() => connectNetworkForRuntime(runtimeConfig.value.toriiUrl, runtimeConfig.value.connectNetworkId));
+const liveConnect = useLiveConnectSession(connectNode, {
+  networkId: connectNetwork,
   appName: computed(() => runtimeConfig.value.connectAppName),
-  appUrl: computed(() => runtimeConfig.value.connectAppUrl)
+  appUrl: computed(() => window.location.hostname === 'test.soraswap.org' ? window.location.origin : runtimeConfig.value.connectAppUrl)
 });
 
 const connectPreview = ref<ConnectPreview | null>(null);
@@ -184,7 +187,7 @@ watch(
     [
       runtimeConfig.value.toriiUrl,
       runtimeConfig.value.dataspace,
-      runtimeConfig.value.connectChainId,
+      runtimeConfig.value.connectNetworkId,
       runtimeConfig.value.connectAppName,
       runtimeConfig.value.connectAppUrl
     ] as const,
@@ -202,16 +205,16 @@ const generateConnect = async () => {
   connectBusy.value = true;
   connectError.value = null;
   try {
-    const preview = createConnectPreview(
-      runtimeConfig.value.connectChainId,
-      runtimeConfig.value.toriiUrl
-    );
-    const response = await registerConnectSession(
-      runtimeConfig.value.toriiUrl,
-      preview.sid,
-      runtimeConfig.value.toriiUrl
+    const preview = await createConnectPreview(
+      connectNode.value,
+      connectNetwork.value
     );
     if (generation !== connectRequestGeneration) return;
+    const response = await registerConnectSession(preview.node, preview);
+    if (generation !== connectRequestGeneration) {
+      await retireConnectSession(preview, response);
+      return;
+    }
     connectPreview.value = preview;
     connectResponse.value = response;
     liveConnect.start(preview, response);
@@ -235,6 +238,16 @@ const openWalletConnect = () => {
   if (!connectBusy.value && needsFreshConnectSession()) {
     void generateConnect();
   }
+};
+
+const disconnectWallet = () => {
+  connectRequestGeneration += 1;
+  liveConnect.close(1000, 'wallet disconnected');
+  connectBusy.value = false;
+  connectError.value = null;
+  connectPreview.value = null;
+  connectResponse.value = null;
+  walletConnectOpen.value = false;
 };
 
 const closeWalletConnect = () => {
@@ -262,6 +275,9 @@ const writeGateReason = computed(() => {
 });
 
 const currentAuthorityPublicKey = computed(() => {
+  if (liveConnect.state.phase === 'approved' && liveConnect.state.approvedAccountId === walletState.value.accountId) {
+    return liveConnect.state.signingPublicKeyHex || '';
+  }
   if (!walletState.value.accountId) {
     return authorityPublicKeyHex.value.trim();
   }
@@ -277,7 +293,10 @@ const requestDetachedConnectSignature = async (
   draft: DetachedSignablePayload,
   domainTag: string
 ) => {
-  const publicKeyHex = resolveAuthorityPublicKeyHex(authority, authorityPublicKeyHex.value);
+  if (liveConnect.state.approvedAccountId !== authority || !liveConnect.state.signingPublicKeyHex) {
+    throw new Error('The signing authority must match the approved Connect account.');
+  }
+  const publicKeyHex = liveConnect.state.signingPublicKeyHex;
   const signature = await liveConnect.requestWalletSignature(
     buildDetachedConnectSignatureRequest(draft, domainTag)
   );
@@ -384,12 +403,19 @@ const resetRuntimeConfig = async () => {
   await refreshAll();
 };
 
+let watchedBeforePairing: string | null = null;
 watch(
   () => liveConnect.state.approvedAccountId,
-  (next) => {
-    if (!next || walletState.value.accountId) return;
-    walletWatch.setAccountId(next);
-  }
+  (next, previous) => {
+    if (next) {
+      watchedBeforePairing = walletState.value.accountId;
+      walletWatch.setAccountId(next);
+    } else if (previous && walletState.value.accountId === previous) {
+      walletWatch.setAccountId(watchedBeforePairing);
+      watchedBeforePairing = null;
+    }
+  },
+  { flush: 'sync' }
 );
 
 watch(
@@ -411,7 +437,7 @@ watch(
     :runtime-error="runtimeError"
     :torii-url="runtimeConfig.toriiUrl"
     :theme="theme"
-    :account-id="walletState.accountId"
+    :account-id="liveConnect.state.approvedAccountId"
     @change-view="changeView"
     @request-connect="openWalletConnect"
     @toggle-theme="theme = theme === 'night' ? 'paper' : 'night'"
@@ -519,6 +545,7 @@ watch(
     :live-connect="liveConnect.state"
     :runtime-config="runtimeConfig"
     @close="closeWalletConnect"
+    @disconnect="disconnectWallet"
     @generate-connect="generateConnect"
     @set-account="walletWatch.setAccountId"
   />
