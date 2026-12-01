@@ -1,4 +1,4 @@
 https://github.com/hyperledger-iroha/iroha/commit/13ec0d22533068e3ee42e95cd396f4e5549c1199
 Official archive: iroha-browser-sdk-13ec0d225330.tar.gz
 Archive SHA-256: bbcefae4546345280ce8589a7e45cdf4f6690ec2bcfd1e9b656dd5a0efbd13c0
-Browser runtime modules match the published archive byte for byte. Type declarations are from the same source commit.
+The bundled connect-browser.mjs includes the two-field approval-permissions.patch against this release. It copies only the wallet-signed Norito permissions field into the verified approval. Other runtime modules match the published archive byte for byte. The corresponding TypeScript declaration includes permissionBytes.

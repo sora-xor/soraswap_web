@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { walletSigningRestriction } from '@/services/connectSignature';
+import type { ConnectPermissions } from '@/types';
 import { computed, ref, watch } from 'vue';
 import ExecutionInspector from '@/components/ExecutionInspector.vue';
 import { formatBaseUnits, scaleDecimalToBaseUnits } from '@/services/amounts';
@@ -42,6 +44,8 @@ const props = defineProps<{
   dataspace: string;
   authorityAccountId: string | null;
   connectReady: boolean;
+  accountReadOnly: boolean;
+  grantedPermissions: ConnectPermissions | null;
   submitDraftViaConnect: (input: {
     request: ContractCallDraftRequest;
     draft: ContractCallResponse;
@@ -340,10 +344,14 @@ const currentSummary = computed(() => {
   return 'The list now comes from live launchpad state instead of a static campaign catalog.';
 });
 
+const signingRestriction = computed(() =>
+  walletSigningRestriction(props.accountReadOnly || props.connectReady, props.grantedPermissions, draftResponse.value, 'IROHA_TORII_CONTRACT_CALL')
+);
 const executionState = computed(() => {
   if (props.route.mode === 'list') return 'Choose a sale or create one';
   if (!props.authorityAccountId) return 'Account needed';
   if (!draftResponse.value) return 'Draft not prepared';
+  if (signingRestriction.value) return signingRestriction.value;
   if (!props.connectReady) return 'Wallet session needed';
   return 'Ready to sign';
 });
@@ -358,6 +366,7 @@ const nextActionHint = computed(() => {
   if (!draftResponse.value) {
     return 'Review the sale state and prepare the next contract-call draft.';
   }
+  if (signingRestriction.value) return signingRestriction.value;
   if (!props.connectReady) {
     return 'Open or resume the wallet session so the prepared launchpad draft can be signed.';
   }
@@ -366,7 +375,7 @@ const nextActionHint = computed(() => {
 const launchpadInspectorSummary = computed(() => [
   { label: 'Contract', value: launchpadContractKey, mono: true },
   { label: 'Authority', value: props.authorityAccountId || '--', mono: Boolean(props.authorityAccountId) },
-  { label: 'Wallet session', value: props.connectReady ? 'Ready' : 'Needed' },
+  { label: 'Wallet session', value: signingRestriction.value || (props.connectReady ? 'Ready' : 'Needed') },
   { label: 'Current slot', value: currentSlot.value === null ? '--' : String(currentSlot.value) }
 ]);
 const launchpadInspectorEntries = computed(() => [
@@ -377,6 +386,7 @@ const launchpadInspectorEntries = computed(() => [
 ]);
 
 const primaryActionLabel = computed(() => {
+  if (signingRestriction.value) return signingRestriction.value;
   if (props.route.mode === 'list') return 'Choose a sale';
   if (!props.authorityAccountId) return 'Connect wallet or watch account';
   if (!draftResponse.value) return draftBusy.value ? 'Preparing draft…' : 'Prepare draft';
@@ -614,6 +624,7 @@ const submitViaConnect = async () => {
 };
 
 const handlePrimaryAction = async () => {
+  if (signingRestriction.value) return;
   if (props.route.mode === 'list') return;
   if (!props.authorityAccountId) {
     emit('open-connect');
@@ -844,7 +855,7 @@ const handlePrimaryAction = async () => {
           <button class="button is-ghost" type="button" @click="previewPayload">
             Preview payload
           </button>
-          <button class="button" type="button" :disabled="draftBusy || submitBusy" @click="handlePrimaryAction">
+          <button class="button" type="button" :disabled="!!signingRestriction || draftBusy || submitBusy" @click="handlePrimaryAction">
             {{ primaryActionLabel }}
           </button>
         </div>
@@ -889,7 +900,7 @@ const handlePrimaryAction = async () => {
           </div>
           <div>
             <span>Connect</span>
-            <strong>{{ connectReady ? 'ready' : 'needed' }}</strong>
+            <strong>{{ signingRestriction || (connectReady ? 'ready' : 'needed') }}</strong>
           </div>
           <div>
             <span>Mode</span>

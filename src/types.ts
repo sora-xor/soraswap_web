@@ -510,6 +510,7 @@ export interface ConnectFrameSummary {
 }
 
 export interface LiveConnectState {
+  grantedPermissions: ConnectPermissions | null;
   signingPublicKeyHex: string | null;
   phase: ConnectLivePhase;
   socketState: ConnectSocketState;

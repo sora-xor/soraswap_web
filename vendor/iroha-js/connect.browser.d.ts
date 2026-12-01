@@ -145,6 +145,8 @@ export interface BrowserConnectApproval {
   readonly signingPublicKey: Uint8Array;
   /** Ephemeral X25519 key used only for the encrypted Connect transport. */
   readonly walletPublicKey: Uint8Array;
+  /** Exact Norito Option<Permissions> bytes authenticated in the wallet approval preimage. */
+  readonly permissionBytes: Uint8Array;
   readonly signature: Uint8Array;
 }
 

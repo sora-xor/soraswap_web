@@ -14,6 +14,8 @@ const props = defineProps<{
   toriiUrl: string;
   theme: ThemeMode;
   accountId: string | null;
+  socketOpen: boolean;
+  accountReadOnly: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -38,12 +40,14 @@ const mobileTabs = computed(() =>
     .filter((item): item is (typeof navItems)[number] => Boolean(item))
 );
 const activeItem = computed(() => navItems.find((item) => item.id === props.activeView) || navItems[0]);
-const connectLabel = computed(() => (props.accountId ? shorten(props.accountId, 10, 8) : 'Connect'));
+const connectLabel = computed(() => props.accountId
+  ? `${shorten(props.accountId, 10, 8)}${props.accountReadOnly ? ' · Read-only' : ''}`
+  : 'Connect');
 const apiVersionLabel = computed(
   () => props.runtime?.versions?.default_version || props.runtime?.versions?.current_version || 'n/a'
 );
-const contractsCount = computed(() => props.runtime?.contracts?.total ?? 0);
-const connectEnabled = computed(() => Boolean(props.runtime?.connectStatus?.enabled));
+const contractsCount = computed(() => props.runtime?.contracts?.total ?? 'Unavailable');
+const connectEnabled = computed(() => props.socketOpen || props.runtime?.connectStatus?.enabled);
 const registrySourceLabel = getRegistrySourceLabel();
 const endpointHost = computed(() => {
   try {
@@ -128,8 +132,8 @@ const goToView = (view: ViewType) => emit('change-view', view);
           </div>
           <div class="status-chip">
             <span>Connect</span>
-            <strong :class="connectEnabled ? 'text-success' : 'text-danger'">
-              {{ connectEnabled ? 'Live' : 'Offline' }}
+            <strong :class="{ 'text-success': connectEnabled === true, 'text-danger': connectEnabled === false }">
+              {{ connectEnabled === true ? 'Live' : connectEnabled === false ? 'Offline' : 'Unavailable' }}
             </strong>
           </div>
           <div class="status-chip">
@@ -150,7 +154,7 @@ const goToView = (view: ViewType) => emit('change-view', view);
         </div>
       </div>
 
-      <div v-if="runtimeError" class="notice is-danger shell-inline-notice">{{ runtimeError }}</div>
+      <div v-if="runtimeError" class="notice is-warn shell-inline-notice">{{ runtimeError }}</div>
     </aside>
 
     <div class="app-workspace">
@@ -193,8 +197,8 @@ const goToView = (view: ViewType) => emit('change-view', view);
           </div>
           <div class="status-chip">
             <span>Connect</span>
-            <strong :class="connectEnabled ? 'text-success' : 'text-danger'">
-              {{ connectEnabled ? 'Live' : 'Offline' }}
+            <strong :class="{ 'text-success': connectEnabled === true, 'text-danger': connectEnabled === false }">
+              {{ connectEnabled === true ? 'Live' : connectEnabled === false ? 'Offline' : 'Unavailable' }}
             </strong>
           </div>
           <div class="status-chip">
@@ -214,7 +218,7 @@ const goToView = (view: ViewType) => emit('change-view', view);
           </div>
         </div>
 
-        <div v-if="runtimeError" class="notice is-danger shell-inline-notice">{{ runtimeError }}</div>
+        <div v-if="runtimeError" class="notice is-warn shell-inline-notice">{{ runtimeError }}</div>
       </header>
 
       <main class="app-main-glass">

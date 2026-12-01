@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import QRCode from 'qrcode';
+import { hasConnectSigningGrant } from '@/services/connectSignature';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { Icons } from '@/components/ui/Icons';
 import { resolveConnectLaunchUri } from '@/services/connect';
@@ -68,7 +69,9 @@ const statusKind = computed<'idle' | 'creating' | 'waiting' | 'connected' | 'fai
 
 const statusText = computed(() => {
   if (statusKind.value === 'creating') return 'Creating session';
-  if (statusKind.value === 'connected') return 'Wallet connected';
+  if (statusKind.value === 'connected') {
+    return hasConnectSigningGrant(props.liveConnect.grantedPermissions) ? 'Wallet connected' : 'Wallet connected · read-only';
+  }
   if (statusKind.value === 'failed') return 'Connection needs attention';
   if (statusKind.value === 'waiting') return 'Waiting for wallet approval';
   return 'Create a session';

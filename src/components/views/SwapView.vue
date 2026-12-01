@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { walletSigningRestriction } from '@/services/connectSignature';
+import type { ConnectPermissions } from '@/types';
 import { computed, ref, watch } from 'vue';
 import ExecutionInspector from '@/components/ExecutionInspector.vue';
 import { Icons } from '@/components/ui/Icons';
@@ -86,11 +88,12 @@ const props = defineProps<{
   payToken?: string;
   receiveToken?: string;
   writeGateReason: string;
-  contractsTotal: number;
   toriiUrl: string;
   dataspace: string;
   authorityAccountId: string | null;
   connectReady: boolean;
+  accountReadOnly: boolean;
+  grantedPermissions: ConnectPermissions | null;
   walletAssets: AccountAssetItem[];
   submitDraftViaConnect: (input: {
     request: ContractCallDraftRequest;
@@ -805,20 +808,26 @@ const nextActionHint = computed(() => {
   if (!draftResponse.value) {
     return 'Prepare the trade once the pair and amount look right.';
   }
+  if (signingRestriction.value) return signingRestriction.value;
   if (!props.connectReady) {
     return 'Open a wallet session to sign the prepared draft.';
   }
   return 'The draft is ready. Sign it from your wallet when you are ready to submit.';
 });
+const signingRestriction = computed(() =>
+  walletSigningRestriction(props.accountReadOnly || props.connectReady, props.grantedPermissions, draftResponse.value, 'IROHA_TORII_CONTRACT_CALL')
+);
 const executionState = computed(() => {
   if (!props.authorityAccountId) return 'Account needed';
   if (mode.value === 'Spot' && !liveSpotPairLabel.value && !spotPoolConfigError.value) return 'Resolving live pair';
   if (mode.value === 'Spot' && !spotQuoteBaseUnits.value && !spotQuoteError.value) return 'Quoting live pool';
   if (!draftResponse.value) return 'Trade not prepared';
+  if (signingRestriction.value) return signingRestriction.value;
   if (!props.connectReady) return 'Wallet session needed';
   return 'Ready to sign';
 });
 const primaryActionLabel = computed(() => {
+  if (signingRestriction.value) return signingRestriction.value;
   if (!props.authorityAccountId) return 'Connect wallet or watch account';
   if (!draftResponse.value) return draftBusy.value ? 'Preparing trade…' : 'Prepare trade';
   if (!props.connectReady) return 'Open wallet session';
@@ -864,7 +873,7 @@ const marketHighlights = computed(() => {
 });
 const tradeInspectorSummary = computed(() => [
   { label: 'Account', value: props.authorityAccountId || '--', mono: Boolean(props.authorityAccountId) },
-  { label: 'Wallet session', value: props.connectReady ? 'Ready' : 'Needed' },
+  { label: 'Wallet session', value: signingRestriction.value || (props.connectReady ? 'Ready' : 'Needed') },
   { label: 'Prepared trade', value: draftResponse.value ? 'Yes' : 'No' },
   { label: 'Pipeline', value: submitPipelineJson.value ? 'Visible' : 'Waiting' }
 ]);
@@ -1143,6 +1152,7 @@ const submitViaConnect = async () => {
 };
 
 const handlePrimaryAction = async () => {
+  if (signingRestriction.value) return;
   if (!props.authorityAccountId) {
     emit('open-connect');
     return;
@@ -1463,7 +1473,7 @@ const selectOptionsTicket = (ticketId: string) => {
 
         <div class="action-row action-row--trade">
           <button class="button is-ghost" type="button" @click="previewPayload">Preview payload</button>
-          <button class="button" type="button" :disabled="draftBusy || submitBusy" @click="handlePrimaryAction">
+          <button class="button" type="button" :disabled="!!signingRestriction || draftBusy || submitBusy" @click="handlePrimaryAction">
             {{ primaryActionLabel }}
           </button>
         </div>

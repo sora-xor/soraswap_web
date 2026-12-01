@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { NetworkId, type BrowserConnectAppSession, type BrowserConnectApproval } from '@iroha/iroha-js/connect-browser';
 import { useLiveConnectSession } from '@/composables/useLiveConnectSession';
 import { openConnectAppSession, retireConnectSession } from '@/services/connect';
-import { makePreview, makeResponse, NETWORK_ID, TORII_URL } from './fixtures/connect';
+import { makePreview, makeResponse, permissionBytes, NETWORK_ID, TORII_URL } from './fixtures/connect';
 
 vi.mock('@/services/connect', () => ({ openConnectAppSession: vi.fn(), retireConnectSession: vi.fn(async () => {}) }));
 
@@ -18,6 +18,7 @@ const deferred = <T>() => {
 };
 
 const approved: BrowserConnectApproval = {
+  permissionBytes: permissionBytes(['sign_raw', 'sign_transaction']),
   networkId: NetworkId.parse(NETWORK_ID),
   accountId: 'approved-account', signingPublicKey: new Uint8Array(32).fill(0x11),
   walletPublicKey: new Uint8Array(32).fill(0x22), signature: new Uint8Array(64).fill(0x33)
@@ -69,6 +70,36 @@ describe('canonical Connect session adapter', () => {
     await live.requestWalletSignature({ type: 'tx', txBytesBase64: 'qrvM' });
     expect(session.signTransaction).toHaveBeenCalledWith(new Uint8Array([0xaa, 0xbb, 0xcc]));
     expect(live.state.pendingRequest).toBe(false);
+  });
+
+  test.each([Uint8Array.of(0), permissionBytes([]), permissionBytes(['accounts.read'])])('retains account-only identity and rejects every signing operation before transport', async (bytes) => {
+    const { live, session, approval } = setup();
+    approval.resolve({ ...approved, permissionBytes: bytes });
+    await vi.waitFor(() => expect(live.state.phase).toBe('approved'));
+    expect(live.state.approvedAccountId).toBe(approved.accountId);
+    await expect(live.requestWalletSignature({ type: 'raw', domainTag: 'test', bytesBase64: 'AA==' })).rejects.toThrow('did not grant');
+    await expect(live.requestWalletSignature({ type: 'tx', txBytesBase64: 'AA==' })).rejects.toThrow('did not grant');
+    expect(session.signRaw).not.toHaveBeenCalled();
+    expect(session.signTransaction).not.toHaveBeenCalled();
+  });
+
+  test('honors only the signed method and exact permitted resources', async () => {
+    const { live, session, approval } = setup();
+    approval.resolve({ ...approved, permissionBytes: permissionBytes(['sign_raw'], ['ALLOWED']) });
+    await vi.waitFor(() => expect(live.state.phase).toBe('approved'));
+    await expect(live.requestWalletSignature({ type: 'raw', domainTag: 'OTHER', bytesBase64: 'AA==' })).rejects.toThrow('did not grant');
+    await expect(live.requestWalletSignature({ type: 'tx', txBytesBase64: 'AA==' })).rejects.toThrow('did not grant');
+    await live.requestWalletSignature({ type: 'raw', domainTag: 'ALLOWED', bytesBase64: 'AA==' });
+    expect(session.signRaw).toHaveBeenCalledTimes(1);
+    expect(session.signTransaction).not.toHaveBeenCalled();
+  });
+
+  test('fails closed on malformed signed permissions', async () => {
+    const { live, approval } = setup();
+    approval.resolve({ ...approved, permissionBytes: Uint8Array.of(0, 1) });
+    await vi.waitFor(() => expect(live.state.phase).toBe('error'));
+    expect(live.state.approvedAccountId).toBeNull();
+    expect(live.state.approvalVerified).toBe(false);
   });
 
   test('revokes approval and signing eligibility when the socket closes', async () => {

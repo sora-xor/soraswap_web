@@ -123,7 +123,7 @@ const useApprovedAccount = () => {
 
         <div v-if="copyState" class="notice is-success">{{ copyState }}</div>
         <div v-if="connectError" class="notice is-danger">{{ connectError }}</div>
-        <div v-if="runtimeError" class="notice is-danger">{{ runtimeError }}</div>
+        <div v-if="runtimeError" class="notice is-warn">{{ runtimeError }}</div>
         <div v-if="liveConnect.lastError" class="notice is-danger">{{ liveConnect.lastError }}</div>
 
         <section class="panel drawer-card drawer-card--primary">
@@ -280,11 +280,11 @@ const useApprovedAccount = () => {
             <div class="summary-list summary-list--dense">
               <div>
                 <span>Connect</span>
-                <strong>{{ runtime?.connectStatus?.enabled ? 'Live' : 'Offline' }}</strong>
+                <strong>{{ liveConnect.socketState === 'open' || runtime?.connectStatus?.enabled === true ? 'Live' : runtime?.connectStatus?.enabled === false ? 'Offline' : 'Unavailable' }}</strong>
               </div>
               <div>
                 <span>Contracts</span>
-                <strong>{{ runtime?.contracts?.total ?? 0 }}</strong>
+                <strong>{{ runtime?.contracts?.total ?? 'Unavailable' }}</strong>
               </div>
               <div>
                 <span>API</span>

@@ -21,7 +21,7 @@ import {
 } from '@/services/bridge';
 import { connectNetworkForRuntime, connectNodeForRuntime } from '@/services/env';
 import { createConnectPreview, registerConnectSession, retireConnectSession } from '@/services/connect';
-import { buildDetachedConnectSignatureRequest } from '@/services/connectSignature';
+import { buildDetachedConnectSignatureRequest, hasConnectSigningGrant } from '@/services/connectSignature';
 import { submitContractCallDetached } from '@/services/contracts';
 import { resolveRuntimePreset, STORAGE_KEYS } from '@/services/env';
 import { summarizeRegistryCoverage } from '@/services/registry';
@@ -171,6 +171,9 @@ const liveConnect = useLiveConnectSession(connectNode, {
   appUrl: computed(() => window.location.hostname === 'test.soraswap.org' ? window.location.origin : runtimeConfig.value.connectAppUrl)
 });
 
+const accountReadOnly = computed(() => liveConnect.state.phase === 'approved' &&
+  !hasConnectSigningGrant(liveConnect.state.grantedPermissions));
+
 const connectPreview = ref<ConnectPreview | null>(null);
 const connectResponse = ref<ConnectSessionResponse | null>(null);
 const connectBusy = ref(false);
@@ -267,7 +270,8 @@ const refreshAll = async () => {
 };
 
 const writeGateReason = computed(() => {
-  const total = runtimeSnapshot.value.contracts?.total ?? 0;
+  const total = runtimeSnapshot.value.contracts?.total;
+  if (total == null) return 'Contract discovery is unavailable on this endpoint.';
   if (total === 0) {
     return `No live "${runtimeConfig.value.dataspace}" contract instances were discovered on ${runtimeConfig.value.toriiUrl}.`;
   }
@@ -438,6 +442,8 @@ watch(
     :torii-url="runtimeConfig.toriiUrl"
     :theme="theme"
     :account-id="liveConnect.state.approvedAccountId"
+    :socket-open="liveConnect.state.socketState === 'open'"
+    :account-read-only="accountReadOnly"
     @change-view="changeView"
     @request-connect="openWalletConnect"
     @toggle-theme="theme = theme === 'night' ? 'paper' : 'night'"
@@ -459,7 +465,9 @@ watch(
           :torii-url="runtimeConfig.toriiUrl"
           :dataspace="runtimeConfig.dataspace"
           :authority-account-id="walletState.accountId"
-          :connect-ready="liveConnect.state.phase === 'approved'"
+          :connect-ready="liveConnect.state.phase === 'approved' && liveConnect.state.approvedAccountId === walletState.accountId"
+          :account-read-only="accountReadOnly"
+          :granted-permissions="liveConnect.state.grantedPermissions"
           :submit-draft-via-connect="submitDraftViaConnect"
           @open-connect="openWalletConnect"
         />
@@ -468,11 +476,12 @@ watch(
           :pay-token="routeState.swapFrom"
           :receive-token="routeState.swapTo"
           :write-gate-reason="writeGateReason"
-          :contracts-total="runtimeSnapshot.contracts?.total ?? 0"
           :torii-url="runtimeConfig.toriiUrl"
           :dataspace="runtimeConfig.dataspace"
           :authority-account-id="walletState.accountId"
-          :connect-ready="liveConnect.state.phase === 'approved'"
+          :connect-ready="liveConnect.state.phase === 'approved' && liveConnect.state.approvedAccountId === walletState.accountId"
+          :account-read-only="accountReadOnly"
+          :granted-permissions="liveConnect.state.grantedPermissions"
           :wallet-assets="walletState.assets"
           :submit-draft-via-connect="submitDraftViaConnect"
           @update-route="({ swapFrom, swapTo, replace }) => changeView('swap', { swapFrom, swapTo }, replace)"
@@ -485,7 +494,9 @@ watch(
           :torii-url="runtimeConfig.toriiUrl"
           :dataspace="runtimeConfig.dataspace"
           :authority-account-id="walletState.accountId"
-          :connect-ready="liveConnect.state.phase === 'approved'"
+          :connect-ready="liveConnect.state.phase === 'approved' && liveConnect.state.approvedAccountId === walletState.accountId"
+          :account-read-only="accountReadOnly"
+          :granted-permissions="liveConnect.state.grantedPermissions"
           :submit-draft-via-connect="submitDraftViaConnect"
           @navigate="({ replace, ...meta }) => changeView('launchpad', { launchpadMode: meta.mode, launchpadId: meta.id }, replace)"
           @open-connect="openWalletConnect"
@@ -494,7 +505,9 @@ watch(
           v-else-if="activeView === 'crosschain'"
           :torii-url="runtimeConfig.toriiUrl"
           :authority-account-id="walletState.accountId"
-          :connect-ready="liveConnect.state.phase === 'approved'"
+          :connect-ready="liveConnect.state.phase === 'approved' && liveConnect.state.approvedAccountId === walletState.accountId"
+          :account-read-only="accountReadOnly"
+          :granted-permissions="liveConnect.state.grantedPermissions"
           :submit-bridge-proof-via-connect="submitBridgeProofViaConnect"
           @open-connect="openWalletConnect"
         />

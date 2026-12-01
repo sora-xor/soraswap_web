@@ -68,8 +68,9 @@ export const isPipelineStatusComplete = (
 ) => kind === 'Applied' || kind === 'Rejected' || kind === 'Expired' || (acceptCommitted && kind === 'Committed');
 
 export const toriiClient = {
-  async fetchApiVersions(baseUrl: string) {
+  async fetchApiVersions(baseUrl: string, signal?: AbortSignal) {
     const response = await fetch(buildUrl(baseUrl, '/v1/api/versions'), {
+      signal,
       headers: {
         Accept: 'application/json'
       }
@@ -87,21 +88,21 @@ export const toriiClient = {
     return parseApiVersionHeaders(response.headers);
   },
 
-  fetchConnectStatus(baseUrl: string) {
-    return fetchJson<ConnectStatus>(buildUrl(baseUrl, '/v1/connect/status'));
+  fetchConnectStatus(baseUrl: string, signal?: AbortSignal) {
+    return fetchJson<ConnectStatus>(buildUrl(baseUrl, '/v1/connect/status'), { signal });
   },
 
-  fetchNodeCapabilities(baseUrl: string) {
-    return fetchJson<NodeCapabilities>(buildUrl(baseUrl, '/v1/node/capabilities'));
+  fetchNodeCapabilities(baseUrl: string, signal?: AbortSignal) {
+    return fetchJson<NodeCapabilities>(buildUrl(baseUrl, '/v1/node/capabilities'), { signal });
   },
 
   fetchExplorerMetrics(baseUrl: string) {
     return fetchJson<ExplorerMetrics>(buildUrl(baseUrl, '/v1/explorer/metrics'));
   },
 
-  fetchContractInstances(baseUrl: string, dataspace: string) {
+  fetchContractInstances(baseUrl: string, dataspace: string, signal?: AbortSignal) {
     return fetchJson<ContractInstancesResponse>(
-      buildUrl(baseUrl, `/v1/contracts/instances/${encodePathSegment(dataspace)}`)
+      buildUrl(baseUrl, `/v1/contracts/instances/${encodePathSegment(dataspace)}`), { signal }
     );
   },
 

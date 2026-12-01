@@ -1,4 +1,4 @@
-import type { ContractCallResponse, DetachedSignablePayload } from '@/types';
+import type { ConnectPermissions, ContractCallResponse, DetachedSignablePayload } from '@/types';
 
 export type ConnectWalletSignatureRequest =
   | {
@@ -10,6 +10,40 @@ export type ConnectWalletSignatureRequest =
       type: 'tx';
       txBytesBase64: string;
     };
+
+export const hasConnectSigningGrant = (grant: ConnectPermissions | null) => {
+  if (!grant) return false;
+  if (grant.methods.includes('sign_transaction') && grant.resources === null) return true;
+  return grant.methods.includes('sign_raw') && (grant.resources === null || grant.resources.length > 0);
+};
+
+export const permitsConnectSignature = (
+  grant: ConnectPermissions | null,
+  type: ConnectWalletSignatureRequest['type'],
+  domainTag?: string
+) => {
+  if (!grant?.methods.includes(type === 'tx' ? 'sign_transaction' : 'sign_raw')) return false;
+  // A scoped raw grant authorizes only its domain. This terminal has no mapping
+  // from opaque transaction bytes to a restricted resource.
+  return grant.resources === null || (type === 'raw' && !!domainTag && grant.resources.includes(domainTag));
+};
+
+export const walletSigningRestriction = (
+  approved: boolean,
+  grant: ConnectPermissions | null,
+  draft: DetachedSignablePayload | null,
+  domainTag: string
+) => {
+  if (!approved) return '';
+  if (!permitsConnectSignature(grant, 'tx') && !permitsConnectSignature(grant, 'raw', domainTag)) {
+    return 'Wallet connected · read-only';
+  }
+  if (draft) {
+    const type = draft.signing_message_b64?.trim() ? 'raw' : 'tx';
+    if (!permitsConnectSignature(grant, type, domainTag)) return 'Wallet did not grant this signing method';
+  }
+  return '';
+};
 
 export const buildDetachedConnectSignatureRequest = (
   draft: DetachedSignablePayload,

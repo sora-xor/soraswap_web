@@ -516,6 +516,16 @@ const decodePermissionsPayload = (bytes: Uint8Array, label: string): ConnectPerm
   };
 };
 
+// Only accept the canonical, length-prefixed Norito layout for authorization.
+export const decodeSignedConnectPermissions = (bytes: Uint8Array): ConnectPermissions | null => {
+  const permissions = decodeOptionPayload(bytes, 'approve.permissions', decodePermissionsPayload);
+  const canonical = encodeOption(permissions, encodePermissionsPayload);
+  if (bytes.length !== canonical.length || !canonical.every((byte, index) => byte === bytes[index])) {
+    throw new Error('Invalid signed Connect permissions encoding.');
+  }
+  return permissions;
+};
+
 const decodeSignInProofPayload = (bytes: Uint8Array, label: string): ConnectSignInProof => {
   const cursor = createCursor(bytes);
   const domain = decodeStringPayload(readField(cursor, `${label}.domain`), `${label}.domain`);

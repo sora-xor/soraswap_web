@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { walletSigningRestriction } from '@/services/connectSignature';
+import type { ConnectPermissions } from '@/types';
 import { computed, ref, watch } from 'vue';
 import ExecutionInspector from '@/components/ExecutionInspector.vue';
 import {
@@ -35,6 +37,8 @@ const props = defineProps<{
   toriiUrl: string;
   authorityAccountId: string | null;
   connectReady: boolean;
+  accountReadOnly: boolean;
+  grantedPermissions: ConnectPermissions | null;
   submitBridgeProofViaConnect: (input: {
     kind: BridgeProofKind;
     bundle: SccpBurnProofResponse | SccpGovernanceProofResponse;
@@ -229,7 +233,11 @@ const burnSummary = computed(() => (burnProof.value ? summarizeBurnProof(burnPro
 const governanceSummary = computed(() =>
   governanceProof.value ? summarizeGovernanceProof(governanceProof.value) : null
 );
+const signingRestriction = computed(() =>
+  walletSigningRestriction(props.accountReadOnly || props.connectReady, props.grantedPermissions, null, 'IROHA_TORII_BRIDGE_PROOF')
+);
 const submitActionLabel = computed(() => {
+  if (signingRestriction.value) return signingRestriction.value;
   if (submitBusy.value) return 'Submitting proof on Sora...';
   if (!proofResult.value) return 'Load a proof first';
   if (!props.authorityAccountId) return 'Connect a Sora account';
@@ -262,7 +270,7 @@ const finalityJson = computed(() =>
 );
 const bridgeInspectorSummary = computed(() => [
   { label: 'Sora account', value: props.authorityAccountId || '--', mono: Boolean(props.authorityAccountId) },
-  { label: 'Wallet session', value: props.connectReady ? 'Ready' : 'Needed' },
+  { label: 'Wallet session', value: signingRestriction.value || (props.connectReady ? 'Ready' : 'Needed') },
   { label: 'Route', value: routeSummaryLabel.value },
   { label: 'Tracker', value: transferTrackerStatus.value }
 ]);
@@ -476,6 +484,7 @@ const replayLookup = async (lookup: BridgeLookupRecord) => {
 };
 
 const submitLoadedProof = async () => {
+  if (signingRestriction.value) return;
   if (!proofResult.value) {
     submitError.value = 'Load a burn or governance proof before submitting it on Sora.';
     return;
@@ -876,7 +885,7 @@ const submitLoadedProof = async () => {
               </div>
               <div>
                 <span>Wallet session</span>
-                <strong>{{ connectReady ? 'Ready for detached signing' : 'Connect required' }}</strong>
+                <strong>{{ signingRestriction || (connectReady ? 'Ready for detached signing' : 'Connect required') }}</strong>
               </div>
               <div>
                 <span>Submit model</span>
@@ -886,7 +895,7 @@ const submitLoadedProof = async () => {
           </div>
 
           <div class="action-row">
-            <button class="button" type="button" :disabled="submitBusy" @click="submitLoadedProof">
+            <button class="button" type="button" :disabled="!!signingRestriction || submitBusy" @click="submitLoadedProof">
               {{ submitActionLabel }}
             </button>
           </div>

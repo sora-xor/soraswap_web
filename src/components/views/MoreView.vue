@@ -140,7 +140,7 @@ const openUri = (value: string) => {
 
     <div v-if="copyState" class="notice is-success">{{ copyState }}</div>
     <div v-if="connectError" class="notice is-danger">{{ connectError }}</div>
-    <div v-if="runtimeError" class="notice is-danger">{{ runtimeError }}</div>
+    <div v-if="runtimeError" class="notice is-warn">{{ runtimeError }}</div>
     <div v-if="liveConnect.lastError" class="notice is-danger">{{ liveConnect.lastError }}</div>
     <div class="notice is-warn">{{ writeGateReason }}</div>
     <div v-if="liveConnect.phase === 'approved' && liveConnect.approvedAccountId" class="notice is-success">
@@ -266,11 +266,11 @@ const openUri = (value: string) => {
           </div>
           <div>
             <span>Connect enabled</span>
-            <strong>{{ runtime?.connectStatus?.enabled ? 'yes' : 'no' }}</strong>
+            <strong>{{ liveConnect.socketState === 'open' || runtime?.connectStatus?.enabled === true ? 'yes' : runtime?.connectStatus?.enabled === false ? 'no' : 'Unavailable' }}</strong>
           </div>
           <div>
             <span>Dataspace instances</span>
-            <strong>{{ runtime?.contracts?.total ?? 0 }}</strong>
+            <strong>{{ runtime?.contracts?.total ?? 'Unavailable' }}</strong>
           </div>
           <div>
             <span>API version</span>
@@ -390,14 +390,14 @@ const openUri = (value: string) => {
         </div>
         <div>
           <span>Discovered on endpoint</span>
-          <strong>{{ registryDiscoveredTotal }}</strong>
+          <strong>{{ runtime?.contracts ? registryDiscoveredTotal : 'Unavailable' }}</strong>
         </div>
         <div>
           <span>Code-hash verified</span>
-          <strong>{{ registryVerifiedTotal }}</strong>
+          <strong>{{ runtime?.contracts ? registryVerifiedTotal : 'Unavailable' }}</strong>
         </div>
       </div>
-      <div v-if="registryMissingContractAddresses.length" class="code-block mono">
+      <div v-if="runtime?.contracts && registryMissingContractAddresses.length" class="code-block mono">
         {{ registryMissingContractAddresses.join('\n') }}
       </div>
     </section>

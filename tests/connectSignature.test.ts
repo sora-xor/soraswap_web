@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import {
+  hasConnectSigningGrant,
+  walletSigningRestriction,
   buildContractCallConnectSignatureRequest,
   buildDetachedConnectSignatureRequest
 } from '@/services/connectSignature';
@@ -76,5 +78,17 @@ describe('connect signature request selection', () => {
         'IROHA_TORII_CONTRACT_CALL'
       )
     ).toThrow(/did not include a detached signing message or signable transaction bytes/i);
+  });
+});
+
+describe('signing controls', () => {
+  const txOnly = { methods: ['sign_transaction'], resources: null, events: [] };
+  test('distinguishes account-only approval from disconnected and matches a prepared draft', () => {
+    expect(hasConnectSigningGrant({ methods: ['sign_transaction'], events: [], resources: ['some-restriction'] })).toBe(false);
+    expect(walletSigningRestriction(false, null, null, 'SPEC')).toBe('');
+    expect(walletSigningRestriction(true, null, null, 'SPEC')).toContain('read-only');
+    expect(walletSigningRestriction(true, txOnly, null, 'SPEC')).toBe('');
+    expect(walletSigningRestriction(true, txOnly, { signing_message_b64: 'AQ==' }, 'SPEC')).toContain('did not grant');
+    expect(walletSigningRestriction(true, txOnly, { transaction_scaffold_b64: 'AQ==' }, 'SPEC')).toBe('');
   });
 });

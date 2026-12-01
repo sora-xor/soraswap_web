@@ -6,7 +6,8 @@ import {
 import { getCurrentScope, onScopeDispose, reactive, toValue, watch, type MaybeRefOrGetter } from 'vue';
 import { openConnectAppSession, retireConnectSession } from '@/services/connect';
 import type { ConnectPreview, ConnectSessionResponse, ConnectWalletSignature, LiveConnectState } from '@/types';
-import type { ConnectWalletSignatureRequest } from '@/services/connectSignature';
+import { permitsConnectSignature, type ConnectWalletSignatureRequest } from '@/services/connectSignature';
+import { decodeSignedConnectPermissions } from '@/services/connectWire';
 
 const createInitialState = (): LiveConnectState => ({
   phase: 'idle',
@@ -14,6 +15,7 @@ const createInitialState = (): LiveConnectState => ({
   sessionId: null,
   approvedAccountId: null,
   signingPublicKeyHex: null,
+  grantedPermissions: null,
   walletPublicKeyHex: null,
   openSent: false,
   pendingRequest: false,
@@ -47,6 +49,7 @@ export const useLiveConnectSession = (
   const clearApproval = () => {
     state.approvedAccountId = null;
     state.signingPublicKeyHex = null;
+    state.grantedPermissions = null;
     state.walletPublicKeyHex = null;
     state.approvalVerified = false;
     state.pendingRequest = false;
@@ -115,6 +118,7 @@ export const useLiveConnectSession = (
     });
     void session.waitForApproval().then((approval) => {
       if (!isCurrent() || session.socket.readyState !== 1 || state.phase !== 'awaiting_approval') return;
+      state.grantedPermissions = decodeSignedConnectPermissions(approval.permissionBytes);
       state.approvedAccountId = approval.accountId;
       state.signingPublicKeyHex = toHex(approval.signingPublicKey);
       state.walletPublicKeyHex = toHex(approval.walletPublicKey);
@@ -143,6 +147,9 @@ export const useLiveConnectSession = (
     const currentGeneration = generation;
     if (!session || session.socket.readyState !== 1 || state.phase !== 'approved' || !state.approvalVerified) {
       throw new Error('Approve the Connect session before requesting signatures.');
+    }
+    if (!permitsConnectSignature(state.grantedPermissions, request.type, request.type === 'raw' ? request.domainTag : undefined)) {
+      throw new Error('Wallet did not grant permission for this signing request.');
     }
     if (state.pendingRequest) throw new Error('Another wallet signature request is already in flight.');
     state.pendingRequest = true;
