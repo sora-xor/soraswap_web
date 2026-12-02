@@ -2,11 +2,13 @@
 
 SoraSwap Web is the Vue 3 frontend for the SoraSwap DEX on Sora Nexus. Its first release targets the Taira testnet and the `universal` dataspace. It keeps the six-tab Tonswap shell, replaces TON-specific services with direct Torii reads, and deploys as a static SoraFS/IPFS bundle without middleware or centralized servers.
 
+Fearless can open a registered Connect link from Safari or scan the pairing QR. The wallet signs its grants. Account sharing, transaction signatures and authenticated Torii requests have independent permissions. Swaps require a release registry for the selected network, a funded wallet, and both signing permissions.
+
 ## Current scope
 
 - Direct runtime reads from Torii: public endpoint health, account assets and transactions, contract state and views, pipeline status, and SCCP discovery
 - Browser-safe Iroha Connect session bootstrap for wallet pairing
-- Connect bootstrap, approval verification, exact-network canonical request authorization, and transaction signing come from the browser-safe sibling `@iroha/iroha-js` Connect client
+- Connect bootstrap, approval verification, exact-network canonical request authorization, and transaction signing come from the pinned browser-safe `@iroha/iroha-js` Connect client
 - Runtime-configurable Torii endpoint and poll interval with TAIRA/local presets persisted in browser storage; the endpoint NetworkId is proven from block 1
 - Deployment-evidence SoraSwap release registry with an explicit unavailable state; no network or contract identifiers are shipped when current evidence is absent
 - Sora-specific red/black/white UI, hash-routing support, and IPFS-friendly asset resolution

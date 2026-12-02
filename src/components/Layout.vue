@@ -15,6 +15,7 @@ const props = defineProps<{
   theme: ThemeMode;
   watchAccountId: string | null;
   approvedAccountId: string | null;
+  swapSigningReady: boolean;
   connectPhase: ConnectLivePhase;
 }>();
 
@@ -55,7 +56,7 @@ const endpointLatencyLabel = computed(() =>
   props.runtime?.endpoint ? `${props.runtime.endpoint.latencyMs} ms` : '--'
 );
 const connectPhaseLabel = computed(() =>
-  props.connectPhase.split('_').map((part) => `${part.charAt(0).toUpperCase()}${part.slice(1)}`).join(' ')
+  props.approvedAccountId && !props.swapSigningReady ? 'Read-only' : props.connectPhase.split('_').map((part) => `${part.charAt(0).toUpperCase()}${part.slice(1)}`).join(' ')
 );
 const connectPhaseClass = computed(() => {
   if (props.connectPhase === 'approved') return 'text-success';

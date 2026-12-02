@@ -1,5 +1,4 @@
-import { NetworkId } from '@iroha/iroha-js/canonical-request';
-import { deriveContractAddress } from '@iroha/iroha-js/smart-contract-deployment';
+import { NetworkId, deriveContractAddress } from '@iroha/iroha-js';
 
 const DEPLOYMENT_RECORD_FIELDS = new Set([
   'abi_hash_hex',

@@ -7,7 +7,7 @@ import {
 } from '@/services/connect';
 
 const originalFetch = globalThis.fetch;
-const NETWORK_ID = 'hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0';
+const NETWORK_ID = 'hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774';
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
@@ -111,7 +111,15 @@ describe('connect helpers', () => {
           wallet_uri: 'iroha://connect?sid=session&role=wallet&token=wallet-token'
         }
       )
-    ).toBe('irohaconnect://connect?sid=session&role=wallet&token=wallet-token');
+    ).toBe('fearless://connect?sid=session&role=wallet&token=wallet-token');
+  });
+
+  test('refuses a different valid genesis before creating a Taira session', async () => {
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock;
+    await expect(createRegisteredConnectSession('https://taira.sora.org',
+      'hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0')).rejects.toThrow('pinned Taira');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   test('requests only transaction signing and exact canonical Torii signing', () => {

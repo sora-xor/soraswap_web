@@ -1,0 +1,5 @@
+Browser SDK source: hyperledger-iroha/iroha 13ec0d22533068e3ee42e95cd396f4e5549c1199.
+Tag: connect-browser-v0.0.3-minamoto.1. The checked-in approval-permissions.patch exposes the verified wallet-signed Norito permission bytes.
+The browser, Connect, canonical HTTP, Torii and contract entry points are bundled together so they share network and inspected-identity objects.
+The release tools and SCCP codec use the master-era SDK recorded in legacy/SOURCE.txt.
+To reproduce the vendored runtime, use npm ci, then run IROHA_REPO=/path/to/iroha npm run sync:iroha-sdk.

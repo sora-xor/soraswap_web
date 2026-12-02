@@ -1,11 +1,11 @@
 import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
+  buildCanonicalJsonRequest,
   ToriiClient,
   signEd25519,
 } from '@iroha/iroha-js';
 import { browserTransactionPayloadHashHex } from '@iroha/iroha-js/browser';
-import { buildCanonicalJsonRequest } from '@iroha/iroha-js/canonical-request';
 import { readCanonicalClientConfig } from './canonical-client-config.mjs';
 import { validateCurrentDeploymentRecord } from './deployment-record.mjs';
 
@@ -146,7 +146,7 @@ const buildSmokeRequest = (authority, contractAddress, creationTimeMs, transacti
   ...(transactionTtlMs ? { transaction_ttl_ms: transactionTtlMs } : {}),
 });
 
-const validateDraft = (draft, deployment) => {
+const validateDraft = (draft, deployment, networkPrefix) => {
   assertDraftDeploymentBinding(draft, deployment);
   const transactionPayloadB64 = String(draft.transaction_payload_b64 || '');
   const signingMessageB64 = String(draft.signing_message_b64 || '');
@@ -160,7 +160,7 @@ const validateDraft = (draft, deployment) => {
   ) {
     throw new Error('contract-call draft did not return canonical payload and signing-message base64');
   }
-  if (signingMessage.toString('hex') !== browserTransactionPayloadHashHex(transactionPayload)) {
+  if (signingMessage.toString('hex') !== browserTransactionPayloadHashHex(transactionPayload, networkPrefix)) {
     throw new Error('contract-call signing message is not the exact transaction-payload hash');
   }
   const quotedFeePayment = draft.operation_receipt?.fee_payment;
@@ -183,7 +183,7 @@ const ensureApplied = async (client, hashHex, label) => {
 };
 
 const main = async () => {
-  const { authority, publicKey, privateKey, networkId, toriiUrl } = await readClientConfig();
+  const { authority, publicKey, privateKey, networkId, toriiUrl, chainDiscriminant } = await readClientConfig();
   const client = new ToriiClient(toriiUrl);
   const hubDeployment = await resolveLocalContractDeployment('n3x.n3x_hub');
 
@@ -210,7 +210,7 @@ const main = async () => {
     privateKey,
     body: buildSmokeRequest(authority, hubDeployment.contractAddress),
   });
-  const validatedDraft = validateDraft(detachedDraft, hubDeployment);
+  const validatedDraft = validateDraft(detachedDraft, hubDeployment, chainDiscriminant);
   const detachedSignature = signEd25519(
     validatedDraft.signingMessage,
     privateKey,

@@ -1,0 +1,2 @@
+hyperledger-iroha/iroha e4adfd548228390fa8534e6f5084cf1c69523778, javascript/iroha_js (Apache-2.0).
+The SCCP runtime and declarations preserve the SoraSwap master bridge format. The Node bundle provides the address, signing and deployment helpers used by the local registry and release scripts.

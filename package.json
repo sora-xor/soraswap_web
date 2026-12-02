@@ -20,7 +20,7 @@
     "verify:taira-release": "npm run prepare:taira-registry && VITE_TORII_URL=https://taira.sora.org npm run doctor:testnet",
     "dev": "vite",
     "build": "vite build",
-    "build:ipfs": "VITE_BASE=./ VITE_ROUTER_MODE=hash vite build",
+    "build:ipfs": "VITE_BASE=./ VITE_ROUTER_MODE=hash vite build && node scripts/ipfs/prepare-build.mjs",
     "ipfs:publish": "node ./scripts/ipfs/publish.mjs",
     "sorafs:package": "node ./scripts/sorafs/deploy.mjs package",
     "sorafs:proposal": "node ./scripts/sorafs/deploy.mjs proposal",
@@ -36,7 +36,7 @@
     "test:unit": "vitest run"
   },
   "dependencies": {
-    "@iroha/iroha-js": "file:../../iroha/javascript/iroha_js",
+    "@iroha/iroha-js": "file:vendor/iroha-js",
     "@noble/hashes": "^1.8.0",
     "lucide-vue-next": "^0.552.0",
     "qrcode": "^1.5.4",

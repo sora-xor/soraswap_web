@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NetworkId } from '@iroha/iroha-js/canonical-request';
+import { NetworkId } from '@iroha/iroha-js';
 import { validateCurrentContractManifest } from './contract-manifest.mjs';
 import { validateCurrentDeploymentRecord } from './deployment-record.mjs';
 

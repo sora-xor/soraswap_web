@@ -1,7 +1,6 @@
+import { AccountAddress, publicKeyFromPrivate, NetworkId } from '@iroha/iroha-js';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { AccountAddress, publicKeyFromPrivate } from '@iroha/iroha-js';
-import { NetworkId } from '@iroha/iroha-js/canonical-request';
 
 const TAIRA_CHAIN_DISCRIMINANT = 369;
 const LOCAL_CHAIN_DISCRIMINANT = 753;

@@ -34,6 +34,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'disconnect'): void;
   (e: 'generate-connect'): void;
   (e: 'set-account', value: string): void;
 }>();
@@ -292,7 +293,7 @@ onBeforeUnmount(() => {
                   :aria-disabled="!walletLaunchUri"
                 >
                   <component :is="Icons.External" :size="16" />
-                  Open wallet link
+                  Open Fearless
                 </a>
                 <button class="button is-soft" type="button" :disabled="!walletPairingUri" @click="copy(walletPairingUri, 'Pairing link')">
                   <component :is="Icons.Copy" :size="16" />
@@ -326,6 +327,9 @@ onBeforeUnmount(() => {
 
             <div class="connect-account-panel">
               <span>Connected account</span>
+              <button v-if="approvedAccount" type="button" class="button is-ghost" @click="emit('disconnect')">Disconnect</button>
+              <p v-if="approvedAccount && !liveConnect.canSignTransactions">Connected for account viewing. This wallet has not granted transaction signing.</p>
+              <p v-else-if="approvedAccount && !liveConnect.canAuthorizeTorii">Transaction signing approved. An authorized Torii signing key is required for swaps.</p>
               <strong class="mono">{{ approvedAccount || 'No wallet connected' }}</strong>
               <div class="connect-account-actions">
                 <button

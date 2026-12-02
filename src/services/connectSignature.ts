@@ -25,7 +25,7 @@ export const bytesToBase64 = (value: Uint8Array) => {
 const bytesToHex = (value: Uint8Array) =>
   Array.from(value, (byte) => byte.toString(16).padStart(2, '0')).join('');
 
-export const validatedPreparedTransactionSigningMaterial = (draft: DetachedSignablePayload) => {
+export const validatedPreparedTransactionSigningMaterial = (draft: DetachedSignablePayload, networkPrefix: number) => {
   const transactionPayload = draft.transaction_payload_b64;
   const signingMessage = draft.signing_message_b64;
   if (!transactionPayload || !signingMessage) {
@@ -36,7 +36,7 @@ export const validatedPreparedTransactionSigningMaterial = (draft: DetachedSigna
   if (signingBytes.length !== 32) {
     throw new Error('Torii preparation signing prehash must be exactly 32 bytes.');
   }
-  const expectedHashHex = browserTransactionPayloadHashHex(transactionBytes).toLowerCase();
+  const expectedHashHex = browserTransactionPayloadHashHex(transactionBytes, networkPrefix).toLowerCase();
   if (bytesToHex(signingBytes) !== expectedHashHex) {
     throw new Error('Torii preparation signing prehash does not match its transaction payload.');
   }
@@ -46,13 +46,14 @@ export const validatedPreparedTransactionSigningMaterial = (draft: DetachedSigna
   };
 };
 
-export const validatedTransactionPayloadBytes = (draft: DetachedSignablePayload) =>
-  validatedPreparedTransactionSigningMaterial(draft).transactionBytes;
+export const validatedTransactionPayloadBytes = (draft: DetachedSignablePayload, networkPrefix: number) =>
+  validatedPreparedTransactionSigningMaterial(draft, networkPrefix).transactionBytes;
 
 export const verifyPreparedTransactionSignature = async (
   draft: DetachedSignablePayload,
   signature: Uint8Array,
-  signingPublicKey: Uint8Array
+  signingPublicKey: Uint8Array,
+  networkPrefix: number
 ) => {
   if (signature.length !== 64) {
     throw new Error('Connect returned a signature that is not exactly 64 bytes.');
@@ -60,7 +61,7 @@ export const verifyPreparedTransactionSignature = async (
   if (signingPublicKey.length !== 32) {
     throw new Error('Connect approved signing key is not exactly 32 bytes.');
   }
-  const { signingMessageBytes } = validatedPreparedTransactionSigningMaterial(draft);
+  const { signingMessageBytes } = validatedPreparedTransactionSigningMaterial(draft, networkPrefix);
   if (!globalThis.crypto?.subtle) {
     throw new Error('WebCrypto is required to verify Connect transaction signatures.');
   }

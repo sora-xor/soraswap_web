@@ -29,6 +29,7 @@ export const useToriiRuntime = (
       };
     } catch (caught) {
       if (generation !== requestGeneration) return;
+      snapshot.value = { endpoint: null, lastUpdatedAt: Date.now() };
       error.value = caught instanceof Error ? caught.message : String(caught);
     } finally {
       if (generation === requestGeneration) {

@@ -1,0 +1,40 @@
+{
+  "name": "@iroha/iroha-js",
+  "version": "0.0.3-minamoto.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./connect-browser": {
+      "types": "./connect.browser.d.ts",
+      "import": "./connect-browser.mjs"
+    },
+    "./torii-browser": {
+      "types": "./torii-browser.d.ts",
+      "import": "./torii-browser.mjs"
+    },
+    "./sccp": {
+      "types": "./legacy/index.d.ts",
+      "import": "./legacy/sccp.mjs"
+    },
+    "./browser": {
+      "types": "./browser.d.ts",
+      "import": "./browser.mjs"
+    },
+    "./canonical-request": {
+      "types": "./canonical-request.d.ts",
+      "import": "./canonical-request.mjs"
+    },
+    "./contract-payload": {
+      "types": "./contract-payload.d.ts",
+      "import": "./contract-payload.mjs"
+    },
+    "./smart-contract-deployment": {
+      "types": "./smart-contract-deployment.d.ts",
+      "import": "./smart-contract-deployment.mjs"
+    },
+    ".": {
+      "types": "./index.d.ts",
+      "node": "./legacy/node.mjs"
+    }
+  }
+}

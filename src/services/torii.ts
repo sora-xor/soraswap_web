@@ -1039,17 +1039,28 @@ export const toriiClient = {
     if (genesis.height !== 1) {
       throw new TypeError('Torii explorer genesis block response is not bound to height 1.');
     }
-    if (typeof genesis.hash !== 'string' || !LOWER_HEX_32_PATTERN.test(genesis.hash)) {
+    if (typeof genesis.hash !== 'string') {
       throw new TypeError(
         'Torii explorer genesis block hash must be an exact lowercase 32-byte hash.'
       );
+    }
+    const tagged = genesis.hash.startsWith('hash:');
+    if (!tagged && !LOWER_HEX_32_PATTERN.test(genesis.hash)) {
+      throw new TypeError('Torii explorer genesis block hash must be an exact lowercase 32-byte hash or checksummed NetworkId.');
+    }
+    const network = tagged ? NetworkId.parse(genesis.hash) : NetworkId.fromBytes(decodeHashBytes(genesis.hash));
+    if (tagged) {
+      const capabilities = objectRecord(await fetchJson<unknown>(buildUrl(baseUrl, '/v1/accounts/capabilities')), 'Torii account capabilities');
+      if (genesis.prev_block_hash !== null || network.toString() !== capabilities.network_id) {
+        throw new Error('Torii account capabilities do not match the genesis NetworkId.');
+      }
     }
     return {
       healthy: true as const,
       ready: true as const,
       latencyMs: Math.max(0, Date.now() - startedAt),
-      genesisHashHex: genesis.hash,
-      networkId: NetworkId.fromBytes(decodeHashBytes(genesis.hash)).toString()
+      genesisHashHex: Array.from(network.toBytes(), byte => byte.toString(16).padStart(2, '0')).join(''),
+      networkId: network.toString()
     };
   },
 

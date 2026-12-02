@@ -1,5 +1,9 @@
 import type { AppRuntimeConfig, RuntimePreset } from '@/types';
 
+export const TAIRA_TORII_URL = 'https://taira.sora.org';
+export const TAIRA_CONNECT_NETWORK = 'hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774';
+const canonicalTorii = (url: string) => url === 'https://test.soraswap.org' ? TAIRA_TORII_URL : url;
+
 export const SORASWAP_DATASPACE_ALIAS = 'universal' as const;
 export const SORASWAP_DATASPACE_ID = '0' as const;
 
@@ -27,7 +31,7 @@ export const normalizeRuntimeConfig = (
 ): AppRuntimeConfig => {
   const defaults = DEFAULT_RUNTIME_CONFIG();
   return {
-    toriiUrl: trimTrailingSlash((input?.toriiUrl || defaults.toriiUrl).trim()) || defaults.toriiUrl,
+    toriiUrl: canonicalTorii(trimTrailingSlash((input?.toriiUrl || defaults.toriiUrl).trim())) || defaults.toriiUrl,
     connectAppName: (input?.connectAppName || defaults.connectAppName).trim() || defaults.connectAppName,
     connectAppUrl: (input?.connectAppUrl || defaults.connectAppUrl).trim() || defaults.connectAppUrl,
     refreshMs: parsePositiveInt(input?.refreshMs, defaults.refreshMs)

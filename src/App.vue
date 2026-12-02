@@ -17,7 +17,7 @@ import {
   prepareBridgeProofSubmit,
   submitBridgeProofDetached
 } from '@/services/bridge';
-import { createRegisteredConnectSession } from '@/services/connect';
+import { createRegisteredConnectSession, retireConnectSession } from '@/services/connect';
 import { bytesToBase64 } from '@/services/connectSignature';
 import { submitContractCallDetached } from '@/services/contracts';
 import { resolveRuntimePreset, STORAGE_KEYS } from '@/services/env';
@@ -195,15 +195,24 @@ const generateConnect = async () => {
     if (!networkId) {
       throw new Error('Torii block 1 must prove the endpoint NetworkId before creating a Connect session.');
     }
+    const endpoint = runtimeConfig.value.toriiUrl;
     const registered = await createRegisteredConnectSession(
-      runtimeConfig.value.toriiUrl,
+      endpoint,
       networkId,
       runtimeConfig.value.toriiUrl
     );
-    if (generation !== connectRequestGeneration) return;
+    if (generation !== connectRequestGeneration) {
+      void retireConnectSession(endpoint, registered).catch(() => {});
+      return;
+    }
     connectPreview.value = registered.preview;
     connectResponse.value = registered.response;
-    liveConnect.start(registered);
+    try {
+      liveConnect.start(registered);
+    } catch (error) {
+      liveConnect.close('Could not open wallet connection');
+      throw error;
+    }
   } catch (caught) {
     if (generation !== connectRequestGeneration) return;
     connectError.value = caught instanceof Error ? caught.message : String(caught);
@@ -238,6 +247,11 @@ const closeWalletConnect = () => {
   liveConnect.close('connect modal closed');
 };
 
+const disconnectWallet = () => {
+  liveConnect.close('Disconnected by user');
+  closeWalletConnect();
+};
+
 const refreshAll = async () => {
   await Promise.all([runtime.refresh(), walletWatch.refresh()]);
 };
@@ -256,7 +270,7 @@ const writeGateReason = computed(() => {
 });
 
 const mutationAuthority = computed(() =>
-  liveConnect.state.phase === 'approved'
+  liveConnect.state.phase === 'approved' && liveConnect.state.canSignTransactions && liveConnect.state.canAuthorizeTorii
     ? liveConnect.state.approvedAccountId
     : null
 );
@@ -451,11 +465,15 @@ const resetRuntimeConfig = async () => {
   await refreshAll();
 };
 
+let previousWatchAccount: string | null = null;
 watch(
   () => liveConnect.state.approvedAccountId,
-  (next) => {
-    if (!next || walletState.value.accountId) return;
-    walletWatch.setAccountId(next);
+  (next, prior) => {
+    if (prior && walletState.value.accountId === prior) walletWatch.setAccountId(previousWatchAccount);
+    if (next) {
+      previousWatchAccount = walletState.value.accountId;
+      walletWatch.setAccountId(next);
+    }
   }
 );
 
@@ -478,7 +496,8 @@ watch(
     :torii-url="runtimeConfig.toriiUrl"
     :theme="theme"
     :watch-account-id="walletState.accountId"
-    :approved-account-id="mutationAuthority"
+    :approved-account-id="liveConnect.state.approvedAccountId"
+    :swap-signing-ready="connectReady"
     :connect-phase="liveConnect.state.phase"
     @change-view="changeView"
     @request-connect="openWalletConnect"
@@ -582,6 +601,7 @@ watch(
     :connect-error="connectError"
     :live-connect="liveConnect.state"
     :runtime-config="runtimeConfig"
+    @disconnect="disconnectWallet"
     @close="closeWalletConnect"
     @generate-connect="generateConnect"
     @set-account="walletWatch.setAccountId"

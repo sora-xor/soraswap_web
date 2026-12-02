@@ -1,6 +1,4 @@
-import { AccountAddress } from '@iroha/iroha-js';
-import { NetworkId } from '@iroha/iroha-js/canonical-request';
-import { deriveContractAddress } from '@iroha/iroha-js/smart-contract-deployment';
+import { AccountAddress, NetworkId, deriveContractAddress } from '@iroha/iroha-js';
 
 export const FIXTURE_GENESIS_HASH =
   'd78dd3be4dcd8150ca50b9fa0184a77e16c1042e2e4ce60bdd588c42a49e6c43';

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { NetworkId } from '@iroha/iroha-js/canonical-request';
+import { NetworkId } from '@iroha/iroha-js';
 
 import {
   DEFAULT_IROHA_DIR,

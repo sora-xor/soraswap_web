@@ -1,0 +1,18 @@
+--- a/javascript/iroha_js/src/connect.browser.js
++++ b/javascript/iroha_js/src/connect.browser.js
+@@ -1516,6 +1516,7 @@
+     ...(approval.nativeIdentity === undefined ? {} : { nativeIdentity: approval.nativeIdentity }),
+     signingPublicKey: Uint8Array.from(approval.signingPublicKey),
+     walletPublicKey: Uint8Array.from(approval.walletPublicKey),
++    permissionBytes: Uint8Array.from(approval.permissionBytes),
+     signature: Uint8Array.from(approval.signature),
+   });
+ }
+@@ -1761,6 +1762,7 @@
+             ...(nativeIdentity === undefined ? {} : { nativeIdentity }),
+             signingPublicKey: Uint8Array.from(signingPublicKey),
+             walletPublicKey: Uint8Array.from(control.walletPublicKey),
++            permissionBytes: Uint8Array.from(control.permissions),
+             signature: Uint8Array.from(control.signature.signature),
+           });
+           approval.resolve();

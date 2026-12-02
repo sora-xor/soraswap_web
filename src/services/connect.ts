@@ -4,6 +4,7 @@ import {
   createConnectAppSession,
   createConnectCanonicalRequestAuth,
   createConnectSessionPreview,
+  deleteConnectSession,
   registerConnectSession as registerConnectSessionBase,
   resolveConnectLaunchUriForProtocol,
   toHex
@@ -12,6 +13,7 @@ import type {
   BrowserConnectSessionPreview,
   BrowserConnectSessionResponse
 } from '@iroha/iroha-js/connect-browser';
+import { TAIRA_CONNECT_NETWORK, TAIRA_TORII_URL } from './env';
 import type { ConnectPreview, ConnectSessionResponse } from '@/types';
 
 export {
@@ -65,9 +67,17 @@ export const createRegisteredConnectSession = async (
   networkIdLiteral: string,
   node?: string
 ): Promise<RegisteredConnectSession> => {
+  const endpoint = new URL(toriiUrl);
+  if (endpoint.protocol !== 'https:' && !shouldAllowInsecureConnectWebSocket(toriiUrl)) {
+    throw new Error('Connect requires HTTPS for public Torii endpoints.');
+  }
+  const networkId = NetworkId.parse(networkIdLiteral.trim());
+  if (endpoint.origin === TAIRA_TORII_URL && networkId.toString() !== TAIRA_CONNECT_NETWORK) {
+    throw new Error('Torii genesis does not match the pinned Taira Connect NetworkId.');
+  }
   const normalizedNode = node?.trim() || null;
   const sdkPreview = createConnectSessionPreview({
-    networkId: NetworkId.parse(networkIdLiteral.trim()),
+    networkId,
     node: normalizedNode
   });
   const sdkResponse = await registerConnectSessionBase(toriiUrl, sdkPreview, {
@@ -84,4 +94,7 @@ export const createRegisteredConnectSession = async (
 export const resolveWalletConnectLaunchUri = (
   preview: Pick<ConnectPreview, 'walletUri'> | null,
   session: Pick<ConnectSessionResponse, 'wallet_uri'> | null
-) => resolveConnectLaunchUriForProtocol('wallet', preview, session);
+) => resolveConnectLaunchUriForProtocol('wallet', preview, session, 'fearless');
+
+export const retireConnectSession = (baseUrl: string, session: RegisteredConnectSession) =>
+  deleteConnectSession(baseUrl, session.sdkResponse.sid, { tokenManagement: session.sdkResponse.token_management });

@@ -1,6 +1,6 @@
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { buildCanonicalJsonRequest } from '@iroha/iroha-js/canonical-request';
+import { buildCanonicalJsonRequest, NetworkId as SigningNetworkId } from '@iroha/iroha-js';
 import {
   NetworkId,
   createConnectSessionPreview,
@@ -244,17 +244,26 @@ export const probeToriiPublicSurface = async (baseUrl, options = {}) => {
     throw new Error('Explorer genesis block response is not bound to height 1');
   }
   const blockHash = requireExactString(block.hash, 'Explorer genesis block hash');
-  if (!LOWER_HEX_32.test(blockHash)) {
-    throw new Error('Explorer genesis block hash must be exactly 32 lowercase hexadecimal bytes');
+  let networkId;
+  if (blockHash.startsWith('hash:')) {
+    networkId = NetworkId.parse(blockHash);
+    const caps = await fetchJson(new URL('/v1/accounts/capabilities', base), options);
+    if (block.prev_block_hash !== null || caps.network_id !== networkId.toString()) {
+      throw new Error('Torii account capabilities do not match its genesis block');
+    }
+  } else {
+    if (!LOWER_HEX_32.test(blockHash)) {
+      throw new Error('Explorer genesis block hash must be exactly 32 lowercase hexadecimal bytes');
+    }
+    networkId = NetworkId.fromBytes(Buffer.from(blockHash, 'hex'));
   }
-  const networkId = NetworkId.fromBytes(Buffer.from(blockHash, 'hex'));
 
   return {
     health,
     readiness,
     apiVersion,
     openApiRouteCount: Object.keys(openApi.paths).length,
-    genesisBlockHash: blockHash,
+    genesisBlockHash: Buffer.from(networkId.toBytes()).toString('hex'),
     networkId,
     networkIdLiteral: networkId.toString(),
   };
@@ -563,7 +572,7 @@ export const probeContractDraft = async (baseUrl, canonicalAuth, deployment, opt
   };
   const signedRequest = await buildCanonicalJsonRequest({
     accountId: request.authority,
-    networkId: auth.networkId,
+    networkId: SigningNetworkId.parse(auth.networkId.toString()),
     method: 'POST',
     path: '/v1/contracts/call',
     body: request,

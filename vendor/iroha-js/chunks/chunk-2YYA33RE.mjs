@@ -1,0 +1,1 @@
+var e=0xffffffffffffffffn,r=0xc96c5795d7870f42n,o=(()=>{let t=new Array(256);for(let n=0;n<t.length;n+=1){let f=BigInt(n);for(let c=0;c<8;c+=1)f=(f&1n)===0n?f>>1n:f>>1n^r;t[n]=f}return t})();function _(t){let n=e;for(let f of t){let c=Number((n^BigInt(f))&0xffn);n=o[c]^n>>8n}return BigInt.asUintN(64,n^e)}export{_ as a};

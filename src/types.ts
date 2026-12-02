@@ -1,12 +1,14 @@
 import type {
   ContractCallResponse as IrohaContractCallResponse,
-  NoritoFeePaymentIntent,
+  NoritoFeePaymentIntent
+} from '@iroha/iroha-js';
+import type {
   SccpBridgeProofSubmitPayload,
   SccpBridgeSubmitResponse,
   SccpMessageBundle,
   SccpProofRequest,
   ToriiPipelineTransactionStatus
-} from '@iroha/iroha-js';
+} from '@iroha/iroha-js/sccp';
 
 export type ViewType = 'wallet' | 'defi' | 'swap' | 'launchpad' | 'crosschain' | 'more';
 export type TradeMode = 'Spot' | 'Perps' | 'Options';
@@ -355,6 +357,8 @@ export interface LiveConnectState {
   sessionId: string | null;
   approvedAccountId: string | null;
   signingPublicKeyHex: string | null;
+  canSignTransactions: boolean;
+  canAuthorizeTorii: boolean;
   pendingRequest: boolean;
   lastError: string | null;
   lastUpdatedAt: number | null;
@@ -414,7 +418,9 @@ export interface ContractStateQuery {
   decode?: 'json';
 }
 
-export type ContractCallResponse = IrohaContractCallResponse;
+export type ContractCallResponse = Omit<IrohaContractCallResponse, 'pipeline_status'> & {
+  pipeline_status?: PipelineTransactionStatusResponse | null;
+};
 
 export interface ContractCallSubmissionResponse extends ContractCallResponse {
   submitted: true;
@@ -685,10 +691,10 @@ export interface AssetDefinitionResponse {
   alias_binding?: AssetAliasBinding;
 }
 
-export type PipelineStatusScope = ToriiPipelineTransactionStatus['scope'];
+export type PipelineStatusScope = ToriiPipelineTransactionStatus['scope'] | 'auto';
 export type PipelineTransactionKind = 'Queued' | 'Approved' | 'Committed' | 'Applied' | 'Rejected' | 'Expired';
 export type PipelineStatusOutcome = 'pending' | 'succeeded' | 'failed';
-export type PipelineTransactionStatusResponse = ToriiPipelineTransactionStatus;
+export type PipelineTransactionStatusResponse = Omit<ToriiPipelineTransactionStatus, 'scope'> & { scope: PipelineStatusScope };
 
 export interface PipelineStatusPollResult {
   status: PipelineTransactionStatusResponse | null;
