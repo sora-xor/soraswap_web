@@ -1,4 +1,5 @@
 import { fetchContractState } from '@/services/contracts';
+import { resolveContractAliasForRole } from '@/services/registry';
 import type {
   ContractStateEntry,
   LiveAutomationJob,
@@ -17,6 +18,28 @@ interface LogicalStateEntry {
 }
 
 const DEFAULT_PREFIX_LIMIT = 1000;
+const CONTRACT_STATE_PATH_CHUNK_SIZE = 80;
+const LAUNCHPAD_SALE_STATE_FIELDS = [
+  'SaleAsset',
+  'PaymentAsset',
+  'Treasury',
+  'UnitPrice',
+  'SoftCap',
+  'HardCap',
+  'Raised',
+  'Sold',
+  'SeedInventory',
+  'SeedPaymentUsed',
+  'SeedSaleUsed',
+  'ClaimInventory',
+  'ClaimedSupply',
+  'RefundedPayment',
+  'Closed',
+  'Successful',
+  'Seeded',
+  'ClaimStartSlot',
+  'ClaimEndSlot'
+] as const;
 
 const logicalKeySuffix = (path: string, prefix: string) => {
   const expectedPrefix = `${prefix}/`;
@@ -50,16 +73,45 @@ const normalizeFlag = (value: unknown) => normalizeNumberLike(value) !== '0';
 const sortByKey = <T extends { id: string }>(items: T[]) =>
   [...items].sort((left, right) => left.id.localeCompare(right.id));
 
-const fetchLogicalMapEntries = async (baseUrl: string, prefix: string): Promise<LogicalStateEntry[]> => {
+const requireContractAlias = (role: 'launchpadSaleFactory') => {
+  const contractAlias = resolveContractAliasForRole(role);
+  if (!contractAlias) {
+    throw new Error(`Missing deployed contract alias for ${role}.`);
+  }
+  return contractAlias;
+};
+
+const requireStringLike = (label: string, value: unknown) => {
+  const normalized = normalizeStringLike(value);
+  if (!normalized) {
+    throw new Error(`Missing ${label} in launchpad contract state.`);
+  }
+  return normalized;
+};
+
+const chunkItems = <T>(items: T[], size: number) => {
+  const chunks: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size));
+  }
+  return chunks;
+};
+
+const fetchLogicalMapEntries = async (
+  baseUrl: string,
+  prefix: string,
+  contractAlias?: string
+): Promise<LogicalStateEntry[]> => {
   let offset = 0;
   const entries: LogicalStateEntry[] = [];
 
   while (true) {
     const response = await fetchContractState(baseUrl, {
+      contract_alias: contractAlias,
       prefix,
       offset,
       limit: DEFAULT_PREFIX_LIMIT,
-      include_value: false,
+      include_value: true,
       decode: 'json'
     });
 
@@ -81,74 +133,93 @@ const fetchLogicalMapEntries = async (baseUrl: string, prefix: string): Promise<
   return entries;
 };
 
-const fetchLogicalMap = async (baseUrl: string, prefix: string) =>
-  new Map((await fetchLogicalMapEntries(baseUrl, prefix)).map((entry) => [entry.key, entry.value]));
+const fetchLogicalMap = async (baseUrl: string, prefix: string, contractAlias?: string) =>
+  new Map((await fetchLogicalMapEntries(baseUrl, prefix, contractAlias)).map((entry) => [entry.key, entry.value]));
+
+const fetchContractStatePaths = async (baseUrl: string, paths: string[], contractAlias: string) => {
+  const values = new Map<string, unknown>();
+
+  for (const chunk of chunkItems(paths, CONTRACT_STATE_PATH_CHUNK_SIZE)) {
+    const response = await fetchContractState(baseUrl, {
+      contract_alias: contractAlias,
+      paths: chunk.join(','),
+      include_value: true,
+      decode: 'json'
+    });
+
+    response.entries.forEach((entry: ContractStateEntry) => {
+      if (entry.found) {
+        values.set(entry.path, entry.value_json);
+      }
+    });
+  }
+
+  return values;
+};
+
+const launchpadSaleFromState = (id: string, saleState: Map<string, unknown>): LiveLaunchpadSale | null => {
+  if (!saleState.has(`SaleAsset/${id}`) || !saleState.has(`PaymentAsset/${id}`)) {
+    return null;
+  }
+  const getSaleState = (field: (typeof LAUNCHPAD_SALE_STATE_FIELDS)[number]) => saleState.get(`${field}/${id}`);
+  return {
+    id,
+    saleAssetId: requireStringLike(`SaleAsset/${id}`, getSaleState('SaleAsset')),
+    paymentAssetId: requireStringLike(`PaymentAsset/${id}`, getSaleState('PaymentAsset')),
+    treasuryAccountId: requireStringLike(`Treasury/${id}`, getSaleState('Treasury')),
+    unitPrice: normalizeNumberLike(getSaleState('UnitPrice')),
+    softCap: normalizeNumberLike(getSaleState('SoftCap')),
+    hardCap: normalizeNumberLike(getSaleState('HardCap')),
+    raised: normalizeNumberLike(getSaleState('Raised')),
+    sold: normalizeNumberLike(getSaleState('Sold')),
+    seedInventory: normalizeNumberLike(getSaleState('SeedInventory')),
+    seededPaymentUsed: normalizeNumberLike(getSaleState('SeedPaymentUsed')),
+    seededSaleUsed: normalizeNumberLike(getSaleState('SeedSaleUsed')),
+    claimInventory: normalizeNumberLike(getSaleState('ClaimInventory')),
+    claimedSupply: normalizeNumberLike(getSaleState('ClaimedSupply')),
+    refundedPayment: normalizeNumberLike(getSaleState('RefundedPayment')),
+    closed: normalizeFlag(getSaleState('Closed')),
+    successful: normalizeFlag(getSaleState('Successful')),
+    seeded: normalizeFlag(getSaleState('Seeded')),
+    claimStartSlot: normalizeNumberLike(getSaleState('ClaimStartSlot')),
+    claimEndSlot: normalizeNumberLike(getSaleState('ClaimEndSlot'))
+  };
+};
+
+export const loadLaunchpadSale = async (baseUrl: string, id: string): Promise<LiveLaunchpadSale | null> => {
+  const saleId = id.trim();
+  if (!saleId) {
+    throw new Error('Sale id is required.');
+  }
+  const launchpadContractAlias = requireContractAlias('launchpadSaleFactory');
+  const saleState = await fetchContractStatePaths(
+    baseUrl,
+    LAUNCHPAD_SALE_STATE_FIELDS.map((field) => `${field}/${saleId}`),
+    launchpadContractAlias
+  );
+  return launchpadSaleFromState(saleId, saleState);
+};
 
 export const loadLaunchpadSales = async (baseUrl: string): Promise<LiveLaunchpadSale[]> => {
-  const [
-    saleAsset,
-    paymentAsset,
-    treasury,
-    unitPrice,
-    softCap,
-    hardCap,
-    raised,
-    sold,
-    seedInventory,
-    seededPaymentUsed,
-    seededSaleUsed,
-    claimInventory,
-    claimedSupply,
-    refundedPayment,
-    closed,
-    successful,
-    seeded,
-    claimStartSlot,
-    claimEndSlot
-  ] = await Promise.all([
-    fetchLogicalMap(baseUrl, 'SaleAsset'),
-    fetchLogicalMap(baseUrl, 'PaymentAsset'),
-    fetchLogicalMap(baseUrl, 'Treasury'),
-    fetchLogicalMap(baseUrl, 'UnitPrice'),
-    fetchLogicalMap(baseUrl, 'SoftCap'),
-    fetchLogicalMap(baseUrl, 'HardCap'),
-    fetchLogicalMap(baseUrl, 'Raised'),
-    fetchLogicalMap(baseUrl, 'Sold'),
-    fetchLogicalMap(baseUrl, 'SeedInventory'),
-    fetchLogicalMap(baseUrl, 'SeedPaymentUsed'),
-    fetchLogicalMap(baseUrl, 'SeedSaleUsed'),
-    fetchLogicalMap(baseUrl, 'ClaimInventory'),
-    fetchLogicalMap(baseUrl, 'ClaimedSupply'),
-    fetchLogicalMap(baseUrl, 'RefundedPayment'),
-    fetchLogicalMap(baseUrl, 'Closed'),
-    fetchLogicalMap(baseUrl, 'Successful'),
-    fetchLogicalMap(baseUrl, 'Seeded'),
-    fetchLogicalMap(baseUrl, 'ClaimStartSlot'),
-    fetchLogicalMap(baseUrl, 'ClaimEndSlot')
-  ]);
+  const launchpadContractAlias = requireContractAlias('launchpadSaleFactory');
+  const saleByIndex = await fetchLogicalMap(baseUrl, 'SaleByIndex', launchpadContractAlias);
+  const saleIds = Array.from(saleByIndex.entries())
+    .sort(([left], [right]) => Number(left) - Number(right) || left.localeCompare(right))
+    .map(([, sale]) => normalizeStringLike(sale))
+    .filter((sale): sale is string => Boolean(sale));
 
-  const sales = Array.from(saleAsset.keys()).map((id) => ({
-    id,
-    saleAssetId: normalizeStringLike(saleAsset.get(id)) || '',
-    paymentAssetId: normalizeStringLike(paymentAsset.get(id)) || '',
-    treasuryAccountId: normalizeStringLike(treasury.get(id)),
-    unitPrice: normalizeNumberLike(unitPrice.get(id)),
-    softCap: normalizeNumberLike(softCap.get(id)),
-    hardCap: normalizeNumberLike(hardCap.get(id)),
-    raised: normalizeNumberLike(raised.get(id)),
-    sold: normalizeNumberLike(sold.get(id)),
-    seedInventory: normalizeNumberLike(seedInventory.get(id)),
-    seededPaymentUsed: normalizeNumberLike(seededPaymentUsed.get(id)),
-    seededSaleUsed: normalizeNumberLike(seededSaleUsed.get(id)),
-    claimInventory: normalizeNumberLike(claimInventory.get(id)),
-    claimedSupply: normalizeNumberLike(claimedSupply.get(id)),
-    refundedPayment: normalizeNumberLike(refundedPayment.get(id)),
-    closed: normalizeFlag(closed.get(id)),
-    successful: normalizeFlag(successful.get(id)),
-    seeded: normalizeFlag(seeded.get(id)),
-    claimStartSlot: normalizeNumberLike(claimStartSlot.get(id)),
-    claimEndSlot: normalizeNumberLike(claimEndSlot.get(id))
-  }));
+  if (saleIds.length === 0) {
+    return [];
+  }
+
+  const saleState = await fetchContractStatePaths(
+    baseUrl,
+    saleIds.flatMap((sale) => LAUNCHPAD_SALE_STATE_FIELDS.map((field) => `${field}/${sale}`)),
+    launchpadContractAlias
+  );
+  const sales = saleIds
+    .map((id) => launchpadSaleFromState(id, saleState))
+    .filter((sale): sale is LiveLaunchpadSale => Boolean(sale));
 
   return sortByKey(sales);
 };
@@ -157,6 +228,7 @@ export const loadLaunchpadAllocations = async (
   baseUrl: string,
   buyerAccountId: string
 ): Promise<LiveLaunchpadAllocation[]> => {
+  const launchpadContractAlias = requireContractAlias('launchpadSaleFactory');
   const [
     allocationBuyer,
     allocationSale,
@@ -165,12 +237,12 @@ export const loadLaunchpadAllocations = async (
     allocationClaimed,
     allocationRefunded
   ] = await Promise.all([
-    fetchLogicalMap(baseUrl, 'AllocationBuyer'),
-    fetchLogicalMap(baseUrl, 'AllocationSale'),
-    fetchLogicalMap(baseUrl, 'AllocationPaymentAmount'),
-    fetchLogicalMap(baseUrl, 'AllocationSaleAmount'),
-    fetchLogicalMap(baseUrl, 'AllocationClaimed'),
-    fetchLogicalMap(baseUrl, 'AllocationRefunded')
+    fetchLogicalMap(baseUrl, 'AllocationBuyer', launchpadContractAlias),
+    fetchLogicalMap(baseUrl, 'AllocationSale', launchpadContractAlias),
+    fetchLogicalMap(baseUrl, 'AllocationPaymentAmount', launchpadContractAlias),
+    fetchLogicalMap(baseUrl, 'AllocationSaleAmount', launchpadContractAlias),
+    fetchLogicalMap(baseUrl, 'AllocationClaimed', launchpadContractAlias),
+    fetchLogicalMap(baseUrl, 'AllocationRefunded', launchpadContractAlias)
   ]);
 
   const allocations = Array.from(allocationBuyer.entries())

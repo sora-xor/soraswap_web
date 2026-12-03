@@ -18,16 +18,10 @@ const sourceCandidates = [
     dir: path.join(soraswapRoot, 'deployments/local'),
     recursive: false,
     requiresDeployMetadata: true
-  },
-  {
-    env: 'compiled',
-    dir: path.join(soraswapRoot, 'artifacts/compiled'),
-    recursive: true,
-    requiresDeployMetadata: false
   }
 ];
 
-const defaultSourceOrder = ['testnet', 'compiled'];
+const defaultSourceOrder = ['testnet'];
 
 const normalizeHashHex = (value) => value.replace(/^hash:/i, '').replace(/#.*$/, '').toLowerCase();
 
@@ -122,10 +116,12 @@ const main = async () => {
     const deploy = await readDeployMetadata(filePath);
     const contractKey = String(deploy?.contract_key || contractKeyFromPath(source.dir, filePath)).trim();
     const contractAddress = deploy?.contract_address ? String(deploy.contract_address).trim() : undefined;
+    const contractAlias = deploy?.contract_alias ? String(deploy.contract_alias).trim() : undefined;
     contracts.push({
       moduleId: moduleIdFromContractKey(contractKey),
       contractKey,
       ...(contractAddress ? { contractAddress } : {}),
+      ...(contractAlias ? { contractAlias } : {}),
       codeHashHex: normalizeHashHex(String(deploy?.code_hash_hex || manifest.code_hash)),
       abiHashHex: normalizeHashHex(String(deploy?.abi_hash_hex || manifest.abi_hash)),
       ...(deploy?.dataspace ? { dataspace: String(deploy.dataspace).trim() } : {}),

@@ -1,8 +1,8 @@
 import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
-import { x25519 } from '@noble/curves/ed25519';
-import { blake2b } from '@noble/hashes/blake2b';
-import { hkdf } from '@noble/hashes/hkdf';
-import { sha256 } from '@noble/hashes/sha256';
+import { x25519 } from '@noble/curves/ed25519.js';
+import { blake2b } from '@noble/hashes/blake2.js';
+import { hkdf } from '@noble/hashes/hkdf.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import type {
   ConnectControlPayload,
   ConnectDirection,
@@ -96,7 +96,12 @@ const encodeOption = <T>(value: T | null | undefined, encodeItem: (value: T) => 
   return concatBytes(Uint8Array.of(1), encodeU64(payload.length), payload);
 };
 
-const encodeByteArray = (bytes: Uint8Array) => concatBytes(...Array.from(bytes, (value) => encodeField(Uint8Array.of(value))));
+const encodeByteArray = (bytes: Uint8Array, length: number, label: string) => {
+  if (bytes.length !== length) {
+    throw new RangeError(`${label} must be ${length} bytes`);
+  }
+  return concatBytes(...Array.from(bytes, (value) => encodeField(Uint8Array.of(value))));
+};
 
 const hexCharCode = (value: number) => (value < 10 ? 48 + value : 87 + value);
 
@@ -241,8 +246,8 @@ const encodeWalletSignaturePayload = (payload: {
 }) => {
   const signatureBytes = base64ToBytes(payload.signatureBase64);
   return encodeStruct([
-    encodeU32(payload.algorithmCode),
-    encodeVec(Array.from(signatureBytes), (value) => Uint8Array.of(value))
+    Uint8Array.of(payload.algorithmCode),
+    encodeByteVec(signatureBytes)
   ]);
 };
 
@@ -250,7 +255,7 @@ const encodeControlPayload = (payload: ConnectControlPayload) => {
   switch (payload.type) {
     case 'open': {
       const body = encodeStruct([
-        encodeByteArray(hexToBytes(payload.appPublicKeyHex)),
+        encodeByteArray(hexToBytes(payload.appPublicKeyHex), 32, 'open.app_pk'),
         encodeOption(
           payload.appMeta,
           (appMeta) => encodeAppMetaPayload(appMeta.name, appMeta.url, appMeta.iconHash)
@@ -262,7 +267,7 @@ const encodeControlPayload = (payload: ConnectControlPayload) => {
     }
     case 'approve': {
       const body = encodeStruct([
-        encodeByteArray(hexToBytes(payload.walletPublicKeyHex)),
+        encodeByteArray(hexToBytes(payload.walletPublicKeyHex), 32, 'approve.wallet_pk'),
         encodeString(payload.accountId),
         encodeOption(payload.permissions, encodePermissionsPayload),
         encodeOption(payload.proof, encodeSignInProofPayload),
@@ -304,7 +309,7 @@ export const encodeControlConnectFrame = (input: {
 }) => {
   const controlPayload = encodeControlPayload(input.control);
   return encodeStruct([
-    encodeByteArray(base64UrlToBytes(input.sid)),
+    encodeByteArray(base64UrlToBytes(input.sid), 32, 'frame.sid'),
     encodeDirection(input.direction),
     encodeU64(input.seq),
     concatBytes(encodeU32(0), encodeU64(controlPayload.length), controlPayload)
@@ -443,20 +448,39 @@ const decodeBoolPayload = (bytes: Uint8Array, label: string) => {
   return bytes[0] !== 0;
 };
 
-const decodeBytePayload = (bytes: Uint8Array, label: string) => {
-  if (bytes.length !== 1) throw new Error(`${label} byte payload must be 1 byte`);
-  return bytes[0];
-};
-
 const decodeFixedByteArrayPayload = (bytes: Uint8Array, itemCount: number, label: string) => {
+  if (bytes.length === itemCount) {
+    return new Uint8Array(bytes);
+  }
   const cursor = createCursor(bytes);
   const out = new Uint8Array(itemCount);
   for (let index = 0; index < itemCount; index += 1) {
     const field = readField(cursor, `${label}[${index}]`);
-    out[index] = decodeBytePayload(field, `${label}[${index}]`);
+    if (field.length !== 1) {
+      throw new Error(`${label}[${index}] byte payload must be 1 byte`);
+    }
+    out[index] = field[0] ?? 0;
   }
   ensureExact(cursor, label);
   return out;
+};
+
+const decodeLegacyByteVecPayload = (bytes: Uint8Array, label: string) =>
+  Uint8Array.from(
+    decodeVecPayload(bytes, label, (field, itemLabel) => {
+      if (field.length !== 1) {
+        throw new Error(`${itemLabel} byte payload must be 1 byte`);
+      }
+      return field[0] ?? 0;
+    })
+  );
+
+const decodeCompatByteVecPayload = (bytes: Uint8Array, label: string) => {
+  try {
+    return decodeByteVecPayload(bytes, label);
+  } catch {
+    return decodeLegacyByteVecPayload(bytes, label);
+  }
 };
 
 const decodeVecPayload = <T>(bytes: Uint8Array, label: string, decodeItem: (value: Uint8Array, label: string) => T) => {
@@ -536,23 +560,25 @@ const decodeSignInProofPayload = (bytes: Uint8Array, label: string): ConnectSign
 const decodeWalletSignaturePayload = (bytes: Uint8Array, label: string) => {
   const cursor = createCursor(bytes);
   const algorithmField = readField(cursor, `${label}.algorithm`);
-  const algorithmCode = new DataView(
-    algorithmField.buffer,
-    algorithmField.byteOffset,
-    algorithmField.byteLength
-  ).getUint32(0, true);
-  const signatureBytes = decodeVecPayload(
-    readField(cursor, `${label}.signature`),
-    `${label}.signature`,
-    decodeBytePayload
-  );
+  let algorithmCode = 0;
+  if (algorithmField.length === 1) {
+    algorithmCode = algorithmField[0] ?? 0;
+  } else if (algorithmField.length === 4) {
+    algorithmCode = new DataView(
+      algorithmField.buffer,
+      algorithmField.byteOffset,
+      algorithmField.byteLength
+    ).getUint32(0, true);
+  } else {
+    throw new Error(`${label}.algorithm must be 1 byte`);
+  }
+  const signatureBytes = decodeCompatByteVecPayload(readField(cursor, `${label}.signature`), `${label}.signature`);
   ensureExact(cursor, label);
-  const signature = Uint8Array.from(signatureBytes);
   return {
     algorithmCode,
     algorithmLabel: algorithmLabel(algorithmCode),
-    signatureHex: bytesToHex(signature),
-    signatureBase64: bytesToBase64(signature)
+    signatureHex: bytesToHex(signatureBytes),
+    signatureBase64: bytesToBase64(signatureBytes)
   };
 };
 
@@ -1009,7 +1035,7 @@ export const encodeCiphertextConnectFrame = (input: {
     encodeByteVec(input.aead)
   ]);
   return encodeStruct([
-    encodeByteArray(base64UrlToBytes(input.sid)),
+    encodeByteArray(base64UrlToBytes(input.sid), 32, 'frame.sid'),
     encodeDirection(input.direction),
     encodeU64(input.seq),
     concatBytes(encodeU32(1), encodeU64(ciphertextBody.length), ciphertextBody)

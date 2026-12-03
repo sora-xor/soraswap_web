@@ -12,6 +12,9 @@ import type {
 } from '@/types';
 import { readResponseMessage } from '@/services/norito';
 
+export const LIVE_CONTRACT_CALL_GAS_LIMIT = 2_000_000;
+export const LIVE_DLMM_VIEW_GAS_LIMIT = 50_000;
+
 const fetchJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
   const response = await fetch(url, {
     ...init,
@@ -60,6 +63,9 @@ export const fetchContractState = (baseUrl: string, query: ContractStateQuery) =
   return fetchJson<ContractStateResponse>(url.toString());
 };
 
+const contractTarget = (target: string) =>
+  target.includes('::') ? { contract_alias: target } : { contract_address: target };
+
 const asFiniteNumber = (label: string, value: unknown) => {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     throw new Error(`${label} returned an unexpected numeric value from pool_config.`);
@@ -80,12 +86,12 @@ const asIntegerString = (label: string, value: unknown) => {
 export const fetchDlmmPoolConfig = async (
   baseUrl: string,
   authority: string,
-  contractAddress: string,
-  gasLimit = 5000
+  contractAddressOrAlias: string,
+  gasLimit = LIVE_DLMM_VIEW_GAS_LIMIT
 ): Promise<DlmmPoolConfig> => {
   const response = await viewContract(baseUrl, {
     authority,
-    contract_address: contractAddress,
+    ...contractTarget(contractAddressOrAlias),
     entrypoint: 'pool_config',
     gas_limit: gasLimit
   });
@@ -116,12 +122,12 @@ export const fetchDlmmPoolConfig = async (
 export const fetchDlmmMirrorState = async (
   baseUrl: string,
   authority: string,
-  contractAddress: string,
-  gasLimit = 5000
+  contractAddressOrAlias: string,
+  gasLimit = LIVE_DLMM_VIEW_GAS_LIMIT
 ): Promise<DlmmMirrorState> => {
   const response = await viewContract(baseUrl, {
     authority,
-    contract_address: contractAddress,
+    ...contractTarget(contractAddressOrAlias),
     entrypoint: 'mirror_state',
     gas_limit: gasLimit
   });
@@ -166,7 +172,7 @@ export const fetchDlmmMirrorState = async (
 export const quoteDlmmActiveBin = async (
   baseUrl: string,
   authority: string,
-  contractAddress: string,
+  contractAddressOrAlias: string,
   input: {
     reserveBase: string;
     reserveQuote: string;
@@ -178,11 +184,11 @@ export const quoteDlmmActiveBin = async (
     minReserveBase: string;
     minReserveQuote: string;
   },
-  gasLimit = 5000
+  gasLimit = LIVE_DLMM_VIEW_GAS_LIMIT
 ) => {
   const response = await viewContract(baseUrl, {
     authority,
-    contract_address: contractAddress,
+    ...contractTarget(contractAddressOrAlias),
     entrypoint: 'quote_bin',
     payload: {
       reserve_base: input.reserveBase,
@@ -204,12 +210,12 @@ export const quoteDlmmActiveBin = async (
 export const fetchFarmConfig = async (
   baseUrl: string,
   authority: string,
-  contractAddress: string,
+  contractAddressOrAlias: string,
   gasLimit = 5000
 ): Promise<FarmConfig> => {
   const response = await viewContract(baseUrl, {
     authority,
-    contract_address: contractAddress,
+    ...contractTarget(contractAddressOrAlias),
     entrypoint: 'farm_config',
     gas_limit: gasLimit
   });
@@ -238,12 +244,12 @@ export const fetchFarmConfig = async (
 export const fetchCoverManagerConfig = async (
   baseUrl: string,
   authority: string,
-  contractAddress: string,
+  contractAddressOrAlias: string,
   gasLimit = 5000
 ): Promise<CoverManagerConfig> => {
   const response = await viewContract(baseUrl, {
     authority,
-    contract_address: contractAddress,
+    ...contractTarget(contractAddressOrAlias),
     entrypoint: 'manager_config',
     gas_limit: gasLimit
   });

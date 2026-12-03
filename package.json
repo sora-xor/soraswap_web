@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
+  },
   "scripts": {
     "sync:iroha-sdk": "node scripts/sync-iroha-js-sdk.mjs",
     "sync:registry": "node scripts/sync-soraswap-registry.mjs",
@@ -17,7 +20,7 @@
     "verify:siblings": "npm run sync:iroha-sdk && npm run build:iroha-cli && npm run compile:soraswap && npm run sync:registry && npm run doctor:testnet",
     "dev": "vite",
     "build": "vite build",
-    "build:ipfs": "VITE_BASE=./ vite build",
+    "build:ipfs": "VITE_BASE=./ VITE_ROUTER_MODE=hash vite build && node scripts/ipfs/prepare-build.mjs",
     "ipfs:publish": "node ./scripts/ipfs/publish.mjs",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
@@ -26,19 +29,19 @@
   },
   "dependencies": {
     "@iroha/iroha-js": "file:../iroha/javascript/iroha_js",
-    "@noble/ciphers": "^2.1.1",
-    "@noble/curves": "^1.9.7",
-    "@noble/hashes": "^1.8.0",
-    "lucide-vue-next": "^0.552.0",
+    "@lucide/vue": "^1.61.0",
+    "@noble/ciphers": "^2.4.0",
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0",
     "qrcode": "^1.5.4",
-    "vue": "^3.5.13"
+    "vue": "^3.5.44"
   },
   "devDependencies": {
-    "@types/node": "^22.14.0",
-    "@vitejs/plugin-vue": "^5.2.1",
-    "typescript": "^5.8.2",
-    "vite": "^6.2.0",
-    "vitest": "^4.0.7",
-    "vue-tsc": "^2.2.8"
+    "@types/node": "^22.20.5",
+    "@vitejs/plugin-vue": "^6.0.10",
+    "typescript": "~6.0.3",
+    "vite": "^8.3.5",
+    "vitest": "^5.0.5",
+    "vue-tsc": "^3.3.13"
   }
 }

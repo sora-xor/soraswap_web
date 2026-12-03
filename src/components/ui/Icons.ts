@@ -22,7 +22,7 @@ import {
   Wallet,
   Waypoints,
   X
-} from 'lucide-vue-next';
+} from '@lucide/vue';
 
 export const Icons = {
   Wallet,

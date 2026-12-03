@@ -10,6 +10,7 @@ const viewToPath: Record<ViewType, string> = {
   more: '/more'
 };
 
+const routeRoots = new Set([...Object.keys(viewToPath), 'swap', 'launchpad', 'crosschain']);
 const swapTokenSymbols = new Set(TOKEN_SYMBOLS);
 
 const normalizeSwapToken = (token?: string) => {
@@ -57,6 +58,27 @@ const normalizeHashPath = (hash: string) => {
   return cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
 };
 
+const routeSegmentIndex = (segments: string[]) => segments.findIndex((segment) => routeRoots.has(segment));
+
+const appRoutePathFromPathname = (pathname: string) => {
+  const path = normalize(pathname);
+  const segments = path.split('/').filter(Boolean);
+  const index = routeSegmentIndex(segments);
+  if (index < 0) return path;
+  return `/${segments.slice(index).join('/')}`;
+};
+
+const hashEntryPathFromPathname = (pathname: string) => {
+  const path = normalize(pathname);
+  const segments = path.split('/').filter(Boolean);
+  const index = routeSegmentIndex(segments);
+  if (index < 0) return pathname || withBase('/') || '/';
+  const prefix = segments.slice(0, index);
+  if (prefix.length === 0) return withBase('/') || '/';
+  const root = `/${prefix.join('/')}/`;
+  return withBase(root);
+};
+
 export const isHashRouting = () => {
   if (typeof window !== 'undefined' && /^#\/.+/.test(window.location.hash || '')) {
     return true;
@@ -68,8 +90,11 @@ export const isHashRouting = () => {
   return /(?:^|\.)ipfs\./i.test(host) || /(?:^|\.)ipns\./i.test(host) || path.includes('/ipfs/') || path.includes('/ipns/');
 };
 
-export const getRoutePathFromLocation = (location: Location) =>
-  isHashRouting() ? normalizeHashPath(location.hash) : location.pathname;
+export const getRoutePathFromLocation = (location: Location) => {
+  const hashPath = normalizeHashPath(location.hash);
+  if (isHashRouting() && hashPath !== '/') return hashPath;
+  return appRoutePathFromPathname(location.pathname);
+};
 
 export const parseRoute = (pathname: string): RouteState => {
   const path = normalize(pathname);
@@ -142,18 +167,5 @@ export const basePathForView = (view: ViewType) => {
 };
 
 export const resolveHashRoutingEntryPath = (pathname: string) => {
-  const path = normalize(pathname);
-  const segments = path.split('/').filter(Boolean);
-  if (
-    segments[0] === 'wallet' ||
-    segments[0] === 'defi' ||
-    segments[0] === 'swap' ||
-    segments[0] === 'launchpad' ||
-    segments[0] === 'crosschain' ||
-    segments[0] === 'more'
-  ) {
-    const rooted = withBase('/');
-    return rooted || '/';
-  }
-  return pathname || withBase('/') || '/';
+  return hashEntryPathFromPathname(pathname);
 };

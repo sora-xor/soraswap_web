@@ -25,6 +25,8 @@ const LIVE_SIGN_REQUEST_RAW_ENVELOPE_HEX =
   '4e5254300000f35017c774558f19f35017c774558f19006c00000000000000d9148a06a682358f00080000000000000002000000000000005400000000000000010000001800000000000000100000000000000046495f50524f504f53414c5f5349474e28000000000000002000000000000000086a72f402ddccae0559eacfefdd1403c3eb889eb3b920f0a614ede8888405d1';
 
 const preview: ConnectPreview = {
+  networkId: "hash:5C3E66C94E079079FF4FC46F59810B9C4EC7B2646DD45CE937831C0FDCE20C9B#44D9",
+  node: null,
   sid: toBase64Url(new Uint8Array(32).fill(0xab)),
   sidBytesHex: 'ab'.repeat(32),
   nonceHex: '11'.repeat(16),
@@ -116,8 +118,9 @@ describe('connect wire codec', () => {
 
   test('derives stable direction keys and approval preimages', () => {
     const keys = deriveConnectDirectionKeys(preview, '44'.repeat(32));
-    expect(keys.appKey).toHaveLength(32);
-    expect(keys.walletKey).toHaveLength(32);
+    // Pin the pre-upgrade Noble 1.x output to catch changes in the wire keys.
+    expect(bytesToHex(keys.appKey)).toBe('bb3f3408240a901190f02fc953edaaaf47b1d957013abb40c28b0279c0722f4c');
+    expect(bytesToHex(keys.walletKey)).toBe('25cb0ab7536f028d2b62503a96be85eef188b5e143072afb11b747e3562f5226');
 
     const preimage = buildApprovePreimage({
       sid: preview.sid,
@@ -190,6 +193,22 @@ describe('connect wire codec', () => {
     }
     expect(decrypted.payload.domainTag).toBe('IROHA_TORII_CONTRACT_CALL');
     expect(decrypted.payload.bytesBase64).toBe('qlU=');
+  });
+
+  test('rejects modified ciphertext and mismatched authenticated sequence numbers', () => {
+    const key = new Uint8Array(32).fill(0x55);
+    const aead = encryptConnectEnvelope(key, preview.sid, 'app_to_wallet', 1, {
+      type: 'sign_request_raw',
+      domainTag: 'IROHA_TORII_CONTRACT_CALL',
+      bytesHex: 'aa55',
+      bytesBase64: 'qlU=',
+      bytesLength: 2
+    });
+    const modified = aead.slice();
+    modified[0] ^= 1;
+
+    expect(() => decryptConnectEnvelope(key, preview.sid, 'app_to_wallet', 1, modified)).toThrow();
+    expect(() => decryptConnectEnvelope(key, preview.sid, 'app_to_wallet', 2, aead)).toThrow();
   });
 
   test('roundtrips encrypted sign_request_tx envelopes', () => {

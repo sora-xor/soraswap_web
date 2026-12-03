@@ -98,12 +98,12 @@ watch(
 
     try {
       const dataUrl = await QRCode.toDataURL(uri, {
-        errorCorrectionLevel: 'M',
-        margin: 1,
-        width: 360,
+        errorCorrectionLevel: 'L',
+        margin: 4,
+        width: 480,
         color: {
-          dark: '#e4232d',
-          light: '#fffafc'
+          dark: '#111111',
+          light: '#ffffff'
         }
       });
       if (generation === qrGeneration) {

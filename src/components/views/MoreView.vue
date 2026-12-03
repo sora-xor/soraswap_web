@@ -52,7 +52,7 @@ const accountInput = ref(props.accountId || '');
 const authorityPublicKeyInput = ref(props.authorityPublicKeyHex || '');
 const toriiUrlInput = ref(props.runtimeConfig.toriiUrl);
 const dataspaceInput = ref(props.runtimeConfig.dataspace);
-const chainIdInput = ref(props.runtimeConfig.connectChainId);
+const networkIdInput = ref(props.runtimeConfig.connectNetworkId);
 const appNameInput = ref(props.runtimeConfig.connectAppName);
 const appUrlInput = ref(props.runtimeConfig.connectAppUrl);
 const refreshMsInput = ref(String(props.runtimeConfig.refreshMs));
@@ -77,7 +77,7 @@ watch(
   (next) => {
     toriiUrlInput.value = next.toriiUrl;
     dataspaceInput.value = next.dataspace;
-    chainIdInput.value = next.connectChainId;
+    networkIdInput.value = next.connectNetworkId;
     appNameInput.value = next.connectAppName;
     appUrlInput.value = next.connectAppUrl;
     refreshMsInput.value = String(next.refreshMs);
@@ -109,7 +109,7 @@ const saveRuntimeConfig = () => {
   emit('save-runtime-config', {
     toriiUrl: toriiUrlInput.value,
     dataspace: dataspaceInput.value,
-    connectChainId: chainIdInput.value,
+    connectNetworkId: networkIdInput.value,
     connectAppName: appNameInput.value,
     connectAppUrl: appUrlInput.value,
     refreshMs: Number.isFinite(refreshMs) ? refreshMs : props.runtimeConfig.refreshMs
@@ -164,8 +164,8 @@ const openUri = (value: string) => {
             <input v-model="dataspaceInput" class="input mono" placeholder="universal" />
           </label>
           <label class="field">
-            <span>Connect chain id</span>
-            <input v-model="chainIdInput" class="input mono" placeholder="809574f5-fee7-5e69-bfcf-52451e42d50f" />
+            <span>Connect network pin (optional)</span>
+            <input v-model="networkIdInput" class="input mono" placeholder="hash:…#… (discover from Torii when empty)" />
           </label>
           <label class="field">
             <span>Refresh ms</span>
@@ -385,7 +385,7 @@ const openUri = (value: string) => {
           <strong>{{ registrySourceLabel }}</strong>
         </div>
         <div>
-          <span>Deploy-address-backed contracts</span>
+          <span>Alias-backed contracts</span>
           <strong>{{ registryExpectedTotal }}</strong>
         </div>
         <div>

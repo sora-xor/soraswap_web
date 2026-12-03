@@ -1,11 +1,13 @@
 import { describe, expect, test } from 'vitest';
 import {
+  buildDlmmAddLiquidityIntent,
   buildDefiIntent,
   buildLaunchpadContributeIntent,
   buildLaunchpadCreateIntent,
+  buildLaunchpadCreateTokenSaleIntent,
   buildSwapIntent
 } from '@/services/intents';
-import { resolveContractAddressForRole } from '@/services/registry';
+import { resolveContractAliasForRole } from '@/services/registry';
 
 const signedOracle = {
   perpsOracleAttestation: {
@@ -23,7 +25,7 @@ const signedOptionsOracle = {
 
 describe('intent builders', () => {
   test('buildSwapIntent emits router spot payloads', () => {
-    const spotRouterContractAddress = resolveContractAddressForRole('spotRouter');
+    const spotRouterContractAlias = resolveContractAliasForRole('spotRouter');
     const intent = buildSwapIntent({
       mode: 'Spot',
       authorityAccountId: 'i105authority',
@@ -45,7 +47,7 @@ describe('intent builders', () => {
     });
 
     expect(intent.contractKey).toBe('dlmm.dlmm_router');
-    expect(intent.contractAddress).toBe(spotRouterContractAddress);
+    expect(intent.contractAlias).toBe(spotRouterContractAlias);
     expect(intent.entrypoint).toBe('route_swap');
     expect(intent.payload).toEqual({
       amount_in: '100',
@@ -54,8 +56,32 @@ describe('intent builders', () => {
     });
   });
 
+  test('buildDlmmAddLiquidityIntent emits pool position payloads', () => {
+    const spotPoolContractAlias = resolveContractAliasForRole('spotPool');
+    const intent = buildDlmmAddLiquidityIntent({
+      positionId: 'ui_lp_20260530120000',
+      binId: '0',
+      baseAmount: '100',
+      quoteAmount: '250',
+      minSharesOut: '1',
+      dataspace: 'universal',
+      gate: 'gate'
+    });
+
+    expect(intent.contractKey).toBe('dlmm.dlmm_pool');
+    expect(intent.contractAlias).toBe(spotPoolContractAlias);
+    expect(intent.entrypoint).toBe('add_position_liquidity');
+    expect(intent.payload).toEqual({
+      position_id: 'ui_lp_20260530120000',
+      bin_id: '0',
+      base_amount: '100',
+      quote_amount: '250',
+      min_shares_out: '1'
+    });
+  });
+
   test('buildLaunchpadCreateIntent maps to current init_sale fields', () => {
-    const launchpadContractAddress = resolveContractAddressForRole('launchpadSaleFactory');
+    const launchpadContractAlias = resolveContractAliasForRole('launchpadSaleFactory');
     const intent = buildLaunchpadCreateIntent({
       saleId: 'sora-index',
       saleAssetId: 'sale-asset-id',
@@ -71,7 +97,7 @@ describe('intent builders', () => {
     });
 
     expect(intent.contractKey).toBe('launchpad.sale_factory');
-    expect(intent.contractAddress).toBe(launchpadContractAddress);
+    expect(intent.contractAlias).toBe(launchpadContractAlias);
     expect(intent.entrypoint).toBe('init_sale');
     expect(intent.payload).toEqual({
       sale: 'sora-index',
@@ -86,28 +112,110 @@ describe('intent builders', () => {
     });
   });
 
-  test('buildLaunchpadContributeIntent omits caller identity from authority-bound ABI', () => {
-    const launchpadContractAddress = resolveContractAddressForRole('launchpadSaleFactory');
+  test('buildLaunchpadCreateTokenSaleIntent maps token launch inventory to create_token_sale', () => {
+    const launchpadContractAlias = resolveContractAliasForRole('launchpadSaleFactory');
+    const intent = buildLaunchpadCreateTokenSaleIntent({
+      saleId: 'sora-index',
+      saleAssetId: 'sindex#soraswap.universal',
+      paymentAssetId: 'xor-id',
+      treasuryAccountId: 'i105treasury',
+      initialSupply: '125000',
+      claimInventory: '120000',
+      seedInventory: '5000',
+      unitPrice: '1',
+      softCap: '1000',
+      hardCap: '120000',
+      claimStartSlot: '10',
+      claimEndSlot: '20',
+      dataspace: 'universal',
+      gate: 'gate'
+    });
+
+    expect(intent.contractKey).toBe('launchpad.sale_factory');
+    expect(intent.contractAlias).toBe(launchpadContractAlias);
+    expect(intent.entrypoint).toBe('create_token_sale');
+    expect(intent.payload).toEqual({
+      sale: 'sora-index',
+      sale_asset: 'sindex#soraswap.universal',
+      payment_asset: 'xor-id',
+      treasury: 'i105treasury',
+      initial_supply: '125000',
+      claim_inventory: '120000',
+      seed_inventory: '5000',
+      unit_price: '1',
+      soft_cap: '1000',
+      hard_cap: '120000',
+      claim_start_slot: '10',
+      claim_end_slot: '20'
+    });
+  });
+
+  test('buildLaunchpadCreateTokenSaleIntent rejects zero soft cap like the live contract', () => {
+    expect(() =>
+      buildLaunchpadCreateTokenSaleIntent({
+        saleId: 'sora-index',
+        saleAssetId: 'sindex#soraswap.universal',
+        paymentAssetId: 'xor-id',
+        treasuryAccountId: 'i105treasury',
+        initialSupply: '125000',
+        claimInventory: '120000',
+        seedInventory: '5000',
+        unitPrice: '1',
+        softCap: '0',
+        hardCap: '120000',
+        claimStartSlot: '10',
+        claimEndSlot: '20',
+        dataspace: 'universal',
+        gate: 'gate'
+      })
+    ).toThrow('Soft cap must be greater than zero.');
+  });
+
+  test('buildLaunchpadCreateTokenSaleIntent enforces token inventory constraints', () => {
+    expect(() =>
+      buildLaunchpadCreateTokenSaleIntent({
+        saleId: 'sora-index',
+        saleAssetId: 'sindex#soraswap.universal',
+        paymentAssetId: 'xor-id',
+        treasuryAccountId: 'i105treasury',
+        initialSupply: '1000',
+        claimInventory: '500',
+        seedInventory: '100',
+        unitPrice: '1',
+        softCap: '1',
+        hardCap: '1000',
+        claimStartSlot: '0',
+        claimEndSlot: '0',
+        dataspace: 'universal',
+        gate: 'gate'
+      })
+    ).toThrow('Claim inventory must cover hard cap divided by unit price.');
+  });
+
+  test('buildLaunchpadContributeIntent maps recorded allocation ABI', () => {
+    const launchpadContractAlias = resolveContractAliasForRole('launchpadSaleFactory');
     const intent = buildLaunchpadContributeIntent({
       authorityAccountId: 'i105authority',
       saleId: 'sora-index',
+      allocationId: 'ui_alloc_20260530120000',
       paymentAmount: '1000',
       dataspace: 'universal',
       gate: 'gate'
     });
 
     expect(intent.contractKey).toBe('launchpad.sale_factory');
-    expect(intent.contractAddress).toBe(launchpadContractAddress);
-    expect(intent.entrypoint).toBe('contribute');
+    expect(intent.contractAlias).toBe(launchpadContractAlias);
+    expect(intent.entrypoint).toBe('contribute_recorded');
     expect(intent.payload).toEqual({
       sale: 'sora-index',
+      allocation: 'ui_alloc_20260530120000',
       payment_amount: '1000'
     });
   });
 
   test('buildDefiIntent maps n3x mint and farm claim to authority-bound payloads', () => {
-    const n3xContractAddress = resolveContractAddressForRole('n3xHub');
-    const farmContractAddress = resolveContractAddressForRole('farm');
+    const n3xContractAlias = resolveContractAliasForRole('n3xHub');
+    const farmContractAlias = resolveContractAliasForRole('farm');
     const mintIntent = buildDefiIntent({
       kind: 'n3x_mint',
       authorityAccountId: 'i105authority',
@@ -126,7 +234,7 @@ describe('intent builders', () => {
     });
 
     expect(mintIntent.contractKey).toBe('n3x.n3x_hub');
-    expect(mintIntent.contractAddress).toBe(n3xContractAddress);
+    expect(mintIntent.contractAlias).toBe(n3xContractAlias);
     expect(mintIntent.entrypoint).toBe('deposit_and_mint');
     expect(mintIntent.payload).toEqual({
       usdt_in: '100',
@@ -134,7 +242,7 @@ describe('intent builders', () => {
       kusd_in: '25'
     });
     expect(claimIntent.contractKey).toBe('farms.farm');
-    expect(claimIntent.contractAddress).toBe(farmContractAddress);
+    expect(claimIntent.contractAlias).toBe(farmContractAlias);
     expect(claimIntent.entrypoint).toBe('claim');
     expect(claimIntent.payload).toEqual({
       position: 'core-lp'
@@ -142,8 +250,8 @@ describe('intent builders', () => {
   });
 
   test('buildSwapIntent maps perps and options to current entrypoints', () => {
-    const perpsContractAddress = resolveContractAddressForRole('perpsEngine');
-    const optionsContractAddress = resolveContractAddressForRole('optionsFactory');
+    const perpsContractAlias = resolveContractAliasForRole('perpsEngine');
+    const optionsContractAlias = resolveContractAliasForRole('optionsFactory');
     const perpsIntent = buildSwapIntent({
       mode: 'Perps',
       authorityAccountId: 'i105authority',
@@ -185,7 +293,7 @@ describe('intent builders', () => {
     });
 
     expect(perpsIntent.contractKey).toBe('perps.perps_engine');
-    expect(perpsIntent.contractAddress).toBe(perpsContractAddress);
+    expect(perpsIntent.contractAlias).toBe(perpsContractAlias);
     expect(perpsIntent.entrypoint).toBe('open_position');
     expect(perpsIntent.payload).toEqual({
       market_id: '1',
@@ -196,7 +304,7 @@ describe('intent builders', () => {
       oracle_signature: '0xabcdef12'
     });
     expect(optionsIntent.contractKey).toBe('options.factory');
-    expect(optionsIntent.contractAddress).toBe(optionsContractAddress);
+    expect(optionsIntent.contractAlias).toBe(optionsContractAlias);
     expect(optionsIntent.entrypoint).toBe('buy_shout');
     expect(optionsIntent.payload).toEqual({
       series_id: '2',

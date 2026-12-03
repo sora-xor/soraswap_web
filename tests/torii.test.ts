@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { isPipelineStatusComplete, toriiClient, waitForPipelineTransactionStatus } from '@/services/torii';
+import {
+  isPipelineStatusComplete,
+  toriiClient,
+  waitForAccountTransactionCommit,
+  waitForPipelineTransactionStatus
+} from '@/services/torii';
 
 const originalFetch = globalThis.fetch;
 const MISSING_VAULT_ERROR_HEX =
@@ -46,6 +51,137 @@ describe('pipeline status helpers', () => {
     ).rejects.toThrow(
       '400 Bad Request: missing contract payload field `vault` for entrypoint `deposit_and_mint_with_assets`'
     );
+  });
+
+  test('fetchGovernanceContractBinding reads one deployed contract binding by address', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          found: true,
+          contract_address: 'tairac1sale',
+          dataspace: 'universal',
+          code_hash_hex: 'abc123'
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        }
+      )
+    );
+    globalThis.fetch = fetchMock;
+
+    await expect(
+      toriiClient.fetchGovernanceContractBinding('https://taira.sora.org', 'tairac1sale')
+    ).resolves.toEqual({
+      found: true,
+      contract_address: 'tairac1sale',
+      dataspace: 'universal',
+      code_hash_hex: 'abc123'
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://taira.sora.org/v1/gov/contracts/tairac1sale',
+      expect.objectContaining({
+        headers: { Accept: 'application/json' }
+      })
+    );
+  });
+
+  test('fetchGovernanceContractBinding treats a missing binding as not found', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(new Response('', { status: 404 }));
+
+    await expect(
+      toriiClient.fetchGovernanceContractBinding('https://taira.sora.org', 'tairac1missing')
+    ).resolves.toEqual({
+      found: false,
+      contract_address: 'tairac1missing'
+    });
+  });
+
+  test('resolveContractAlias posts the on-chain contract alias target', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          contract_alias: 'sale_factory::launchpad.universal',
+          contract_address: 'tairac1sale',
+          dataspace: 'universal'
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        }
+      )
+    );
+    globalThis.fetch = fetchMock;
+
+    await expect(
+      toriiClient.resolveContractAlias('https://taira.sora.org', 'sale_factory::launchpad.universal')
+    ).resolves.toEqual({
+      contract_alias: 'sale_factory::launchpad.universal',
+      contract_address: 'tairac1sale',
+      dataspace: 'universal'
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://taira.sora.org/v1/contracts/aliases/resolve',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ contract_alias: 'sale_factory::launchpad.universal' })
+      })
+    );
+  });
+
+  test('fetchAccountAssets normalizes live Taira asset rows', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              account_id: 'alice#wonderland',
+              asset: '7Dsw1EgqCsPmv9HpEztf26xEL2qo',
+              asset_alias: 'usdt#soraswap.universal',
+              asset_name: 'usdt',
+              quantity: '996300',
+              scope: 'global'
+            },
+            {
+              account_id: 'alice#wonderland',
+              asset_definition_id: '5N3DQmQr8sx9bKRU87WVkqQR6D2j',
+              quantity: '1000000'
+            },
+            {
+              account_id: 'alice#wonderland',
+              asset_name: 'broken'
+            }
+          ],
+          total: 3
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        }
+      )
+    );
+    globalThis.fetch = fetchMock;
+
+    await expect(toriiClient.fetchAccountAssets('https://taira.sora.org', 'alice#wonderland')).resolves.toEqual({
+      items: [
+        {
+          account_id: 'alice#wonderland',
+          asset_id: '7Dsw1EgqCsPmv9HpEztf26xEL2qo',
+          asset_alias: 'usdt#soraswap.universal',
+          asset_name: 'usdt',
+          quantity: '996300',
+          scope: 'global'
+        },
+        {
+          account_id: 'alice#wonderland',
+          asset_id: '5N3DQmQr8sx9bKRU87WVkqQR6D2j',
+          quantity: '1000000'
+        }
+      ],
+      total: 3
+    });
   });
 
   test('isPipelineStatusComplete respects Applied and optional Committed', () => {
@@ -110,6 +246,132 @@ describe('pipeline status helpers', () => {
       status: applied,
       completed: true,
       attempts: 3
+    });
+  });
+
+  test('waitForAccountTransactionCommit polls account history until a new committed transaction is returned', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [],
+            total: 0
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                authority: 'alice#wonderland',
+                entrypoint_hash: 'a'.repeat(64),
+                result_ok: true,
+                timestamp_ms: 950
+              },
+              {
+                authority: 'alice#wonderland',
+                entrypoint_hash: 'b'.repeat(64),
+                result_ok: true,
+                timestamp_ms: 1100
+              }
+            ],
+            total: 2
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          }
+        )
+      );
+
+    globalThis.fetch = fetchMock;
+
+    const result = await waitForAccountTransactionCommit('https://taira.sora.org', 'alice#wonderland', {
+      afterTimestampMs: 1000,
+      timestampToleranceMs: 0,
+      maxAttempts: 3,
+      baseDelayMs: 0,
+      maxDelayMs: 0
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'https://taira.sora.org/v1/accounts/alice%23wonderland/transactions?limit=50',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Accept: 'application/json' })
+      })
+    );
+    expect(result).toEqual({
+      status: {
+        kind: 'Transaction',
+        content: {
+          hash: 'b'.repeat(64),
+          status: {
+            kind: 'Committed',
+            content: null
+          },
+          scope: 'global',
+          resolved_from: 'accounts/transactions'
+        }
+      },
+      completed: true,
+      attempts: 2
+    });
+  });
+
+  test('waitForAccountTransactionCommit reports rejected committed account transactions', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              authority: 'alice#wonderland',
+              entrypoint_hash: 'c'.repeat(64),
+              result_ok: false,
+              timestamp_ms: 1100
+            }
+          ],
+          total: 1
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        }
+      )
+    );
+
+    globalThis.fetch = fetchMock;
+
+    const result = await waitForAccountTransactionCommit('https://taira.sora.org', 'alice#wonderland', {
+      afterTimestampMs: 1000,
+      timestampToleranceMs: 0,
+      maxAttempts: 3,
+      baseDelayMs: 0,
+      maxDelayMs: 0
+    });
+
+    expect(result).toEqual({
+      status: {
+        kind: 'Transaction',
+        content: {
+          hash: 'c'.repeat(64),
+          status: {
+            kind: 'Rejected',
+            content: 'Committed account transaction result is not ok'
+          },
+          scope: 'global',
+          resolved_from: 'accounts/transactions'
+        }
+      },
+      completed: true,
+      attempts: 1
     });
   });
 });

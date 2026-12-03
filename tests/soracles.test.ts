@@ -33,7 +33,7 @@ describe('soracles service', () => {
     const attestation = await fetchLatestSoraSwapOracleAttestation('https://taira.sora.org', 'options_shout', '77');
 
     expect(fetchMock).toHaveBeenCalledWith(
-      'https://taira.sora.org/v1/soracles/soraswap/attestations/latest?domain=3&subject_id=77&status=0',
+      'https://taira.sora.org/v1/soracles/defi/attestations/latest?domain=3&subject_id=77&status=0',
       { headers: { Accept: 'application/json' } }
     );
     expect(attestation).toMatchObject({

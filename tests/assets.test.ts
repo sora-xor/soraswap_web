@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
   clearAssetAliasCache,
+  deriveCanonicalAssetDefinitionId,
   extractAssetDefinitionSelector,
   normalizeAssetDefinitionInput,
+  resolveAssetDefinitionMetadata,
   resolveTokenAssetDefinitionId,
   resolveTokenAssetMetadata
 } from '@/services/assets';
@@ -25,6 +27,11 @@ describe('asset id resolution helpers', () => {
     await expect(
       normalizeAssetDefinitionInput('https://taira.sora.org', '6qLb5RYJbzychndCXgFa9aZzjWyx', 'XOR asset')
     ).resolves.toBe('6qLb5RYJbzychndCXgFa9aZzjWyx');
+  });
+
+  test('derives canonical launchpad asset ids from token handles', () => {
+    expect(deriveCanonicalAssetDefinitionId('codextkn20260529152016')).toBe('64JNaHdQwttwAUmZkgbTCrW3KUuC');
+    expect(() => deriveCanonicalAssetDefinitionId('SINDEX')).toThrow('Token handle must be 3-64 lowercase');
   });
 
   test('resolves configured token aliases through Torii and caches the result', async () => {
@@ -70,8 +77,25 @@ describe('asset id resolution helpers', () => {
   });
 
   test('resolves token metadata through asset definitions and caches the result', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === '/v1/assets/aliases/resolve') {
+        return new Response(
+          JSON.stringify({
+            alias: 'xor#universal',
+            asset_definition_id: 'xor-id',
+            asset_name: 'xor',
+            source: 'world_state'
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json'
+            }
+          }
+        );
+      }
+      return new Response(
         JSON.stringify({
           id: 'xor-id',
           alias: 'xor#universal',
@@ -84,8 +108,8 @@ describe('asset id resolution helpers', () => {
             'Content-Type': 'application/json'
           }
         }
-      )
-    );
+      );
+    });
 
     globalThis.fetch = fetchMock;
 
@@ -103,6 +127,55 @@ describe('asset id resolution helpers', () => {
       scale: 2,
       name: 'XOR'
     });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  test('resolves asset metadata by normalizing aliases before fetching definitions', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === '/v1/assets/aliases/resolve') {
+        return new Response(
+          JSON.stringify({
+            alias: 'usdt#soraswap.universal',
+            asset_definition_id: 'usdt-id',
+            asset_name: 'usdt',
+            source: 'world_state'
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json'
+            }
+          }
+        );
+      }
+      expect(url.pathname).toBe('/v1/assets/definitions/usdt-id');
+      return new Response(
+        JSON.stringify({
+          id: 'usdt-id',
+          alias: 'usdt#soraswap.universal',
+          name: 'USDT',
+          spec: { scale: 6 }
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json'
+          }
+        }
+      );
+    });
+
+    globalThis.fetch = fetchMock;
+
+    await expect(
+      resolveAssetDefinitionMetadata('https://taira.sora.org', 'usdt#soraswap.universal', 'USDT asset')
+    ).resolves.toEqual({
+      id: 'usdt-id',
+      alias: 'usdt#soraswap.universal',
+      scale: 6,
+      name: 'USDT'
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

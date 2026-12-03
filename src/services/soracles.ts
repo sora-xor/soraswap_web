@@ -120,7 +120,7 @@ export const fetchLatestSoraSwapOracleAttestation = async (
   status = 0
 ): Promise<SoraSwapOracleAttestation> => {
   const response = await fetch(
-    buildUrl(toriiUrl, '/v1/soracles/soraswap/attestations/latest', {
+    buildUrl(toriiUrl, '/v1/soracles/defi/attestations/latest', {
       domain: DOMAIN_IDS[domain],
       subject_id: subjectId,
       status

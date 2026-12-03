@@ -14,11 +14,6 @@ import { useRuntimeConfig } from '@/composables/useRuntimeConfig';
 import { useToriiRuntime } from '@/composables/useToriiRuntime';
 import { useWalletWatch } from '@/composables/useWalletWatch';
 import { resolveAuthorityPublicKeyHex } from '@/services/accountAddress';
-import {
-  buildBridgeProofSubmitRequest,
-  prepareBridgeProofSubmit,
-  submitBridgeProofDetached
-} from '@/services/bridge';
 import { createConnectPreview, registerConnectSession } from '@/services/connect';
 import { buildDetachedConnectSignatureRequest } from '@/services/connectSignature';
 import { submitContractCallDetached } from '@/services/contracts';
@@ -28,8 +23,6 @@ import { waitForPipelineTransactionStatus } from '@/services/torii';
 import { buildPath, getRoutePathFromLocation, isHashRouting, parseRoute, resolveHashRoutingEntryPath } from '@/viewRoutes';
 import type {
   AppRuntimeConfig,
-  BridgeProofKind,
-  BridgeProofSubmitResult,
   ConnectPreview,
   ConnectSessionResponse,
   ContractCallDraftRequest,
@@ -38,8 +31,6 @@ import type {
   DetachedSignablePayload,
   RouteState,
   RuntimePresetId,
-  SccpBurnProofResponse,
-  SccpGovernanceProofResponse,
   ThemeMode,
   ViewType
 } from '@/types';
@@ -163,7 +154,7 @@ const registryCoverage = computed(() =>
   summarizeRegistryCoverage(runtimeSnapshot.value.contracts?.instances || [])
 );
 const liveConnect = useLiveConnectSession(computed(() => runtimeConfig.value.toriiUrl), {
-  chainId: computed(() => runtimeConfig.value.connectChainId),
+  networkId: computed(() => runtimeConfig.value.connectNetworkId),
   appName: computed(() => runtimeConfig.value.connectAppName),
   appUrl: computed(() => runtimeConfig.value.connectAppUrl)
 });
@@ -184,7 +175,7 @@ watch(
     [
       runtimeConfig.value.toriiUrl,
       runtimeConfig.value.dataspace,
-      runtimeConfig.value.connectChainId,
+      runtimeConfig.value.connectNetworkId,
       runtimeConfig.value.connectAppName,
       runtimeConfig.value.connectAppUrl
     ] as const,
@@ -202,14 +193,14 @@ const generateConnect = async () => {
   connectBusy.value = true;
   connectError.value = null;
   try {
-    const preview = createConnectPreview(
-      runtimeConfig.value.connectChainId,
-      runtimeConfig.value.toriiUrl
+    const preview = await createConnectPreview(
+      runtimeConfig.value.toriiUrl,
+      runtimeConfig.value.connectNetworkId
     );
+    if (generation !== connectRequestGeneration) return;
     const response = await registerConnectSession(
       runtimeConfig.value.toriiUrl,
-      preview.sid,
-      runtimeConfig.value.toriiUrl
+      preview
     );
     if (generation !== connectRequestGeneration) return;
     connectPreview.value = preview;
@@ -254,14 +245,25 @@ const refreshAll = async () => {
 };
 
 const writeGateReason = computed(() => {
-  const total = runtimeSnapshot.value.contracts?.total ?? 0;
-  if (total === 0) {
+  const contracts = runtimeSnapshot.value.contracts;
+  if (!contracts) {
+    if (runtimeLoading.value) {
+      return `Loading live "${runtimeConfig.value.dataspace}" contract registry from ${runtimeConfig.value.toriiUrl}.`;
+    }
+    if (runtimeError.value) {
+      return `Unable to refresh the live "${runtimeConfig.value.dataspace}" contract registry from ${runtimeConfig.value.toriiUrl}: ${runtimeError.value}`;
+    }
+  }
+  if (contracts?.total === 0) {
     return `No live "${runtimeConfig.value.dataspace}" contract instances were discovered on ${runtimeConfig.value.toriiUrl}.`;
   }
   return 'Torii drafts, encrypted Connect sign requests, and detached contract-call submit are available. Single-key Ed25519 authorities can be derived from canonical I105 account ids; otherwise set a public key override in More.';
 });
 
 const currentAuthorityPublicKey = computed(() => {
+  if (liveConnect.state.phase === 'approved' && liveConnect.state.approvedAccountId === walletState.value.accountId) {
+    return liveConnect.state.signingPublicKeyHex || '';
+  }
   if (!walletState.value.accountId) {
     return authorityPublicKeyHex.value.trim();
   }
@@ -277,7 +279,10 @@ const requestDetachedConnectSignature = async (
   draft: DetachedSignablePayload,
   domainTag: string
 ) => {
-  const publicKeyHex = resolveAuthorityPublicKeyHex(authority, authorityPublicKeyHex.value);
+  if (liveConnect.state.approvedAccountId !== authority || !liveConnect.state.signingPublicKeyHex) {
+    throw new Error('The signing authority must match the approved Connect account.');
+  }
+  const publicKeyHex = liveConnect.state.signingPublicKeyHex;
   const signature = await liveConnect.requestWalletSignature(
     buildDetachedConnectSignatureRequest(draft, domainTag)
   );
@@ -294,6 +299,12 @@ const submitDraftViaConnect = async (input: {
   request: ContractCallDraftRequest;
   draft: ContractCallResponse;
   domainTag: string;
+  pipeline?: {
+    enabled?: boolean;
+    maxAttempts?: number;
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+  };
 }): Promise<ContractCallSubmitResult> => {
   const signature = await requestDetachedConnectSignature(
     input.request.authority,
@@ -306,62 +317,33 @@ const submitDraftViaConnect = async (input: {
     public_key_hex: signature.publicKeyHex,
     signature_b64: signature.signatureBase64
   });
-  if (!response.tx_hash_hex) {
+  const initialPipelineStatus = response.pipeline_status ?? null;
+  if (initialPipelineStatus?.content.status.kind === 'Rejected') {
+    throw new Error(
+      initialPipelineStatus.content.status.content || 'Live account transaction was committed but rejected by Taira.'
+    );
+  }
+  if (!response.tx_hash_hex || input.pipeline?.enabled === false) {
     return {
       response,
-      pipelineStatus: null,
-      pipelineCompleted: false
+      pipelineStatus: initialPipelineStatus,
+      pipelineCompleted: initialPipelineStatus
+        ? ['Applied', 'Committed'].includes(initialPipelineStatus.content.status.kind)
+        : false
     };
   }
   const pipeline = await waitForPipelineTransactionStatus(runtimeConfig.value.toriiUrl, response.tx_hash_hex, {
-    maxAttempts: 6,
-    baseDelayMs: 250,
-    maxDelayMs: 2000
+    scope: 'global',
+    acceptCommitted: true,
+    maxAttempts: input.pipeline?.maxAttempts ?? 90,
+    baseDelayMs: input.pipeline?.baseDelayMs ?? 1000,
+    maxDelayMs: input.pipeline?.maxDelayMs ?? 3000
   });
-  return {
-    response,
-    pipelineStatus: pipeline.status,
-    pipelineCompleted: pipeline.completed
-  };
-};
-
-const submitBridgeProofViaConnect = async (input: {
-  kind: BridgeProofKind;
-  bundle: SccpBurnProofResponse | SccpGovernanceProofResponse;
-}): Promise<BridgeProofSubmitResult> => {
-  const authority = walletState.value.accountId;
-  if (!authority) {
-    throw new Error('Choose a Sora account before submitting a bridge proof.');
+  if (pipeline.status?.content.status.kind === 'Rejected') {
+    throw new Error(
+      pipeline.status.content.status.content || 'Live account transaction was committed but rejected by Taira.'
+    );
   }
-  const request = buildBridgeProofSubmitRequest({
-    authority,
-    kind: input.kind,
-    bundle: input.bundle
-  });
-  const draft = await prepareBridgeProofSubmit(runtimeConfig.value.toriiUrl, request);
-  const signature = await requestDetachedConnectSignature(
-    authority,
-    draft,
-    'IROHA_TORII_BRIDGE_PROOF'
-  );
-  const response = await submitBridgeProofDetached(runtimeConfig.value.toriiUrl, {
-    ...request,
-    creation_time_ms: draft.creation_time_ms,
-    public_key_hex: signature.publicKeyHex,
-    signature_b64: signature.signatureBase64
-  });
-  if (!response.tx_hash_hex) {
-    return {
-      response,
-      pipelineStatus: null,
-      pipelineCompleted: false
-    };
-  }
-  const pipeline = await waitForPipelineTransactionStatus(runtimeConfig.value.toriiUrl, response.tx_hash_hex, {
-    maxAttempts: 6,
-    baseDelayMs: 250,
-    maxDelayMs: 2000
-  });
   return {
     response,
     pipelineStatus: pipeline.status,
@@ -467,10 +449,6 @@ watch(
         <CrosschainView
           v-else-if="activeView === 'crosschain'"
           :torii-url="runtimeConfig.toriiUrl"
-          :authority-account-id="walletState.accountId"
-          :connect-ready="liveConnect.state.phase === 'approved'"
-          :submit-bridge-proof-via-connect="submitBridgeProofViaConnect"
-          @open-connect="openWalletConnect"
         />
         <MoreView
           v-else

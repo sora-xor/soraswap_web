@@ -1187,6 +1187,23 @@ a {
   text-transform: uppercase;
 }
 
+.check-field {
+  justify-content: end;
+  flex-direction: row;
+  align-items: center;
+  min-height: 74px;
+}
+
+.check-field input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+
+.check-field > span {
+  color: var(--text);
+}
+
 .input,
 .select {
   width: 100%;

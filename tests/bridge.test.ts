@@ -1,128 +1,77 @@
-import {
-  canonicalSccpBurnPayloadBytes,
-  canonicalSccpGovernancePayloadBytes,
-  sccpCommitmentLeafHash,
-  sccpGovernanceMessageId,
-  sccpParliamentCertificateHash,
-  sccpPayloadHash
-} from '@iroha/iroha-js/sccp';
-import { describe, expect, it } from 'vitest';
-import {
-  buildBridgeProofSubmitRequest,
-  commitmentRootsMatch,
-  deriveBurnMessageId,
-  summarizeBurnProof,
-  summarizeGovernanceProof
-} from '@/services/bridge';
-import type { SccpBurnProofResponse, SccpGovernanceProofResponse } from '@/types';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { fetchBridgeCapabilities, parseBridgeCapabilities } from '@/services/bridge';
 
-describe('bridge helpers', () => {
-  it('derives the canonical burn message id from SCCP payload fields', () => {
-    expect(
-      deriveBurnMessageId({
-        version: 1,
-        source_domain: 0,
-        dest_domain: 1,
-        nonce: '7',
-        sora_asset_id: `0x${'11'.repeat(32)}`,
-        amount: '42',
-        recipient: `0x${'22'.repeat(32)}`
-      })
-    ).toBe('0x514a58df512d89a0e83bf97514a4bb102ba38f5f1617ec62e4b253820032566b');
-  });
+const capabilities = () => ({
+  chain_id: 'sora-testnet',
+  committed_height: 42,
+  current_generation: { generation: 1, start_height: 1, deadline_ms: 2_000_000_000_000 },
+  parameters: {},
+  parliament_binding_ballot_available: false,
+  reconciliation_available: false
+});
 
-  it('summarizes a structurally valid burn bundle', () => {
-    const payload = {
-      version: 1,
-      source_domain: 0,
-      dest_domain: 1,
-      nonce: '7',
-      sora_asset_id: `0x${'11'.repeat(32)}`,
-      amount: '42',
-      recipient: `0x${'22'.repeat(32)}`
-    } as const;
-    const commitment = {
-      version: 1,
-      kind: 'Burn' as const,
-      target_domain: 1,
-      message_id: '0x514a58df512d89a0e83bf97514a4bb102ba38f5f1617ec62e4b253820032566b',
-      payload_hash: sccpPayloadHash(canonicalSccpBurnPayloadBytes(payload)),
-      parliament_certificate_hash: null
-    };
-    const proof: SccpBurnProofResponse = {
-      version: 1,
-      commitment_root: sccpCommitmentLeafHash(commitment),
-      commitment,
-      merkle_proof: { steps: [] },
-      payload: { ...payload },
-      finality_proof: '0x01'
-    };
+afterEach(() => vi.unstubAllGlobals());
 
-    const summary = summarizeBurnProof(proof);
-    expect(summary.validation.ok).toBe(true);
-    expect(Object.values(summary.validation.checks).every(Boolean)).toBe(true);
+describe('crosschain capability discovery', () => {
+  test('reads the native capability endpoint directly without sending a transaction', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(capabilities())));
+    vi.stubGlobal('fetch', fetchMock);
+    const controller = new AbortController();
 
-    expect(
-      buildBridgeProofSubmitRequest({
-        authority: 'alice@sora',
-        kind: 'burn',
-        bundle: proof,
-        creationTimeMs: 99
-      })
-    ).toEqual({
-      authority: 'alice@sora',
-      burn_bundle: proof,
-      creation_time_ms: 99
+    await expect(fetchBridgeCapabilities('https://taira.sora.org', controller.signal)).resolves.toEqual({
+      chainId: 'sora-testnet',
+      committedHeight: 42,
+      currentGeneration: 1,
+      initialized: true,
+      parliamentBindingBallotAvailable: false,
+      reconciliationAvailable: false
+    });
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('https://taira.sora.org/v1/sccp/capabilities', {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal
     });
   });
 
-  it('summarizes a structurally valid governance bundle', () => {
-    const parliamentCertificate = '0x1234';
-    const payload = {
-      Pause: {
-        version: 1,
-        target_domain: 1,
-        nonce: '9',
-        sora_asset_id: `0x${'44'.repeat(32)}`
-      }
-    } as const;
-    const commitment = {
-      version: 1,
-      kind: 'TokenPause' as const,
-      target_domain: 1,
-      message_id: sccpGovernanceMessageId(payload),
-      payload_hash: sccpPayloadHash(canonicalSccpGovernancePayloadBytes(payload)),
-      parliament_certificate_hash: sccpParliamentCertificateHash(parliamentCertificate)
-    };
-    const proof: SccpGovernanceProofResponse = {
-      version: 1,
-      commitment_root: sccpCommitmentLeafHash(commitment),
-      commitment,
-      merkle_proof: { steps: [] },
-      payload,
-      parliament_certificate: parliamentCertificate,
-      finality_proof: '0x02'
-    };
-
-    const summary = summarizeGovernanceProof(proof);
-    expect(summary.validation.ok).toBe(true);
-    expect(summary.validation.expectedCertificateHash).toBe(commitment.parliament_certificate_hash);
-
-    expect(
-      buildBridgeProofSubmitRequest({
-        authority: 'alice@sora',
-        kind: 'governance',
-        bundle: proof
-      })
-    ).toEqual({
-      authority: 'alice@sora',
-      governance_bundle: proof
-    });
+  test('distinguishes an uninitialized network from a missing capability response', () => {
+    expect(parseBridgeCapabilities({
+      ...capabilities(), parameters: null, current_generation: null, committed_height: 0
+    })).toMatchObject({ initialized: false, currentGeneration: null, committedHeight: 0 });
   });
 
-  it('matches hash-literal commitment roots against hex32 roots', () => {
-    const hex = `0x${'ab'.repeat(32)}`;
-    expect(commitmentRootsMatch(`hash:${'AB'.repeat(32)}#C50E`, hex)).toBe(true);
-    expect(commitmentRootsMatch(`hash:${'AB'.repeat(32)}#C50E`, `0x${'cd'.repeat(32)}`)).toBe(false);
+  test('reports positive prerequisites without treating them as transfer authorization', () => {
+    const result = parseBridgeCapabilities({
+      ...capabilities(), parliament_binding_ballot_available: true, reconciliation_available: true
+    });
+    expect(result.parliamentBindingBallotAvailable).toBe(true);
+    expect(result.reconciliationAvailable).toBe(true);
+    expect(result).not.toHaveProperty('canTransfer');
+  });
+
+  test.each([
+    null,
+    [],
+    {},
+    { ...capabilities(), chain_id: '' },
+    { ...capabilities(), committed_height: -1 },
+    { ...capabilities(), committed_height: Number.MAX_SAFE_INTEGER + 1 },
+    { ...capabilities(), parliament_binding_ballot_available: 'true' },
+    { ...capabilities(), reconciliation_available: 1 },
+    { ...capabilities(), reconciliation_available: undefined },
+    { ...capabilities(), parameters: undefined },
+    { ...capabilities(), current_generation: undefined },
+    { ...capabilities(), current_generation: { generation: 0 } },
+    { ...capabilities(), current_generation: { generation: '1' } }
+  ])('rejects malformed or incomplete capabilities %#', (payload) => {
+    expect(() => parseBridgeCapabilities(payload)).toThrow('invalid crosschain capabilities response');
+  });
+
+  test.each([404, 503])('surfaces HTTP %i without assuming bridge availability', async (status) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('Capability route unavailable', { status })));
+    await expect(fetchBridgeCapabilities('https://node.example')).rejects.toThrow(`${status}`);
+  });
+
+  test('validates successful HTTP payloads before displaying capability status', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ enabled: true }))));
+    await expect(fetchBridgeCapabilities('https://node.example')).rejects.toThrow('invalid crosschain capabilities response');
   });
 });

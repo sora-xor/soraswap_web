@@ -24,7 +24,7 @@ export type ContractRole =
   | 'spotPool'
   | 'spotRouter';
 
-const ROLE_FALLBACKS: Record<ContractRole, string> = {
+const ROLE_CONTRACT_KEYS: Record<ContractRole, string> = {
   automationQueue: 'automation.job_queue',
   coverPolicyManager: 'cover.policy_manager',
   farm: 'farms.farm',
@@ -64,8 +64,13 @@ const registryByContractAddress = new Map(
     .filter((entry): entry is SoraswapRegistryEntry & { contractAddress: string } => Boolean(entry.contractAddress))
     .map((entry) => [entry.contractAddress, entry])
 );
+const registryByContractAlias = new Map(
+  registryEntries
+    .filter((entry): entry is SoraswapRegistryEntry & { contractAlias: string } => Boolean(entry.contractAlias))
+    .map((entry) => [entry.contractAlias, entry])
+);
 const deployableEntries = registryEntries.filter(
-  (entry): entry is SoraswapRegistryEntry & { contractAddress: string } => Boolean(entry.contractAddress)
+  (entry): entry is SoraswapRegistryEntry & { contractAlias: string } => Boolean(entry.contractAlias)
 );
 
 export const normalizeHashHex = (value: string | null | undefined) =>
@@ -73,19 +78,25 @@ export const normalizeHashHex = (value: string | null | undefined) =>
 
 export const getSoraswapRegistry = () => generatedSoraswapRegistry;
 
-export const getRegistrySourceLabel = () =>
-  generatedSoraswapRegistry.sourceEnv === 'compiled'
-    ? 'compiled fallback'
-    : generatedSoraswapRegistry.sourceEnv;
+export const getDeployableRegistryEntries = (dataspace?: string) =>
+  deployableEntries.filter((entry) => !dataspace || entry.dataspace === dataspace);
+
+export const getRegistrySourceLabel = () => generatedSoraswapRegistry.sourceEnv;
 
 export const getRegistryEntry = (contractAddressOrKey: string) =>
   registryByContractAddress.get(contractAddressOrKey) ||
+  registryByContractAlias.get(contractAddressOrKey) ||
   registryByContractKey.get(contractAddressOrKey) ||
   null;
 
 export const resolveContractAddressForRole = (role: ContractRole) => {
-  const fallback = ROLE_FALLBACKS[role];
-  return registryByContractKey.get(fallback)?.contractAddress || null;
+  const contractKey = ROLE_CONTRACT_KEYS[role];
+  return registryByContractKey.get(contractKey)?.contractAddress || null;
+};
+
+export const resolveContractAliasForRole = (role: ContractRole) => {
+  const contractKey = ROLE_CONTRACT_KEYS[role];
+  return registryByContractKey.get(contractKey)?.contractAlias || null;
 };
 
 export const getModuleContractAddresses = (moduleId: string) =>
@@ -95,8 +106,11 @@ export const getModuleContractAddresses = (moduleId: string) =>
 
 export const findRuntimeContract = (
   instances: ContractInstance[] | null | undefined,
-  contractAddress: string
-) => (instances || []).find((item) => item.contract_id === contractAddress) || null;
+  contractAddressOrAlias: string
+) =>
+  (instances || []).find(
+    (item) => item.contract_id === contractAddressOrAlias || item.contract_alias === contractAddressOrAlias
+  ) || null;
 
 export const isRegistryRuntimeHashMatch = (
   entry: SoraswapRegistryEntry | null,
@@ -109,18 +123,25 @@ export const isRegistryRuntimeHashMatch = (
 export const summarizeRegistryCoverage = (
   instances: ContractInstance[] | null | undefined
 ): RegistryCoverageSummary => {
-  const discovered = deployableEntries.filter((entry) => findRuntimeContract(instances, entry.contractAddress));
-  const verified = discovered.filter((entry) =>
-    isRegistryRuntimeHashMatch(entry, findRuntimeContract(instances, entry.contractAddress))
+  const discovered = deployableEntries.filter((entry) =>
+    findRuntimeContract(instances, entry.contractAlias) ||
+    (entry.contractAddress ? findRuntimeContract(instances, entry.contractAddress) : null)
   );
-  const discoveredAddresses = new Set(discovered.map((entry) => entry.contractAddress));
+  const verified = discovered.filter((entry) =>
+    isRegistryRuntimeHashMatch(
+      entry,
+      findRuntimeContract(instances, entry.contractAlias) ||
+        (entry.contractAddress ? findRuntimeContract(instances, entry.contractAddress) : null)
+    )
+  );
+  const discoveredTargets = new Set(discovered.map((entry) => entry.contractAlias));
   return {
     expectedTotal: deployableEntries.length,
     discoveredTotal: discovered.length,
     verifiedTotal: verified.length,
     missingContractAddresses: deployableEntries
-      .map((entry) => entry.contractAddress)
-      .filter((contractAddress) => !discoveredAddresses.has(contractAddress))
+      .map((entry) => entry.contractAlias)
+      .filter((contractAlias) => !discoveredTargets.has(contractAlias))
   };
 };
 

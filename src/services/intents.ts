@@ -1,9 +1,9 @@
-import { resolveContractAddressForRole } from '@/services/registry';
+import { resolveContractAliasForRole } from '@/services/registry';
 import type { TradeMode } from '@/types';
 
 export interface ContractIntentSpec {
   contractKey: string;
-  contractAddress: string | null;
+  contractAlias: string | null;
   entrypoint: string;
   payload: Record<string, unknown>;
 }
@@ -47,6 +47,14 @@ export interface SwapIntentInput extends SharedIntentInput {
   optionsOracleAttestation?: SignedOracleAttestationInput;
 }
 
+export interface DlmmAddLiquidityIntentInput extends SharedIntentInput {
+  positionId: string;
+  binId: string;
+  baseAmount: string;
+  quoteAmount: string;
+  minSharesOut: string;
+}
+
 export interface LaunchpadCreateIntentInput extends SharedIntentInput {
   saleId: string;
   saleAssetId: string;
@@ -59,9 +67,16 @@ export interface LaunchpadCreateIntentInput extends SharedIntentInput {
   claimEndSlot: string;
 }
 
+export interface LaunchpadCreateTokenSaleIntentInput extends LaunchpadCreateIntentInput {
+  initialSupply: string;
+  claimInventory: string;
+  seedInventory: string;
+}
+
 export interface LaunchpadContributeIntentInput extends SharedIntentInput {
   authorityAccountId: string;
   saleId: string;
+  allocationId: string;
   paymentAmount: string;
 }
 
@@ -184,12 +199,12 @@ const resolveContractBinding = (contractKey: string) => {
   if (!role) {
     return {
       contractKey,
-      contractAddress: null
+      contractAlias: null
     };
   }
   return {
     contractKey,
-    contractAddress: resolveContractAddressForRole(role as keyof typeof ROLE_BY_CONTRACT_KEY)
+    contractAlias: resolveContractAliasForRole(role as keyof typeof ROLE_BY_CONTRACT_KEY)
   };
 };
 
@@ -225,6 +240,33 @@ const requireNonNegativeIntegerString = (label: string, value: string) => {
   return normalized;
 };
 
+const validateLaunchpadSaleCaps = (softCap: string, hardCap: string) => {
+  if (BigInt(hardCap) < BigInt(softCap)) {
+    throw new Error('Hard cap must be greater than or equal to soft cap.');
+  }
+};
+
+const validateLaunchpadTokenInventory = (input: {
+  initialSupply: string;
+  claimInventory: string;
+  seedInventory: string;
+  unitPrice: string;
+  hardCap: string;
+}) => {
+  const initialSupply = BigInt(input.initialSupply);
+  const claimInventory = BigInt(input.claimInventory);
+  const seedInventory = BigInt(input.seedInventory);
+  const unitPrice = BigInt(input.unitPrice);
+  const hardCap = BigInt(input.hardCap);
+
+  if (claimInventory + seedInventory > initialSupply) {
+    throw new Error('Claim inventory plus seed inventory must not exceed initial supply.');
+  }
+  if (claimInventory < hardCap / unitPrice) {
+    throw new Error('Claim inventory must cover hard cap divided by unit price.');
+  }
+};
+
 const HEX_BYTES_PATTERN = /^(?:0[xX])?[0-9a-fA-F]+$/;
 
 const requireHexBytes = (label: string, value: string) => {
@@ -247,12 +289,12 @@ const requireSignedOracleFields = (prefix: string, attestation?: SignedOracleAtt
 export const buildSwapIntent = (input: SwapIntentInput): ContractIntentSpec => {
   switch (input.mode) {
     case 'Spot': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.spotRouter);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.spotRouter);
       const inputAssetId = requireNonEmptyString('Input asset', input.payAssetId || '');
       const baseAssetId = requireNonEmptyString('Live DLMM base asset', input.spotBaseAssetId || '');
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'route_swap',
         payload: {
           amount_in: requirePositiveIntegerString('Amount in', input.amountIn),
@@ -262,14 +304,14 @@ export const buildSwapIntent = (input: SwapIntentInput): ContractIntentSpec => {
       };
     }
     case 'Perps': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.perpsEngine);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.perpsEngine);
       const action = input.perpsAction || 'open';
       const signedOracle = () => requireSignedOracleFields('Perps oracle', input.perpsOracleAttestation);
       const positionId = () => requirePositiveIntegerString('Position id', input.perpsPositionId);
       const marketId = () => requirePositiveIntegerString('Market id', input.perpsMarketId || '');
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint:
           action === 'modify'
             ? 'modify_position'
@@ -336,11 +378,11 @@ export const buildSwapIntent = (input: SwapIntentInput): ContractIntentSpec => {
       };
     }
     case 'Options': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.optionsFactory);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.optionsFactory);
       const action = input.optionsAction || 'buyShout';
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint:
           action === 'buyOutperformance'
             ? 'buy_outperformance'
@@ -370,20 +412,81 @@ export const buildSwapIntent = (input: SwapIntentInput): ContractIntentSpec => {
   }
 };
 
-export const buildLaunchpadCreateIntent = (input: LaunchpadCreateIntentInput): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+export const buildDlmmAddLiquidityIntent = (
+  input: DlmmAddLiquidityIntentInput
+): ContractIntentSpec => {
+  const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.spotPool);
   return {
     contractKey,
-    contractAddress,
+    contractAlias,
+    entrypoint: 'add_position_liquidity',
+    payload: {
+      position_id: requireNonEmptyString('Position id', input.positionId),
+      bin_id: requireIntegerString('Bin id', input.binId),
+      base_amount: requireNonNegativeIntegerString('Base amount', input.baseAmount),
+      quote_amount: requireNonNegativeIntegerString('Quote amount', input.quoteAmount),
+      min_shares_out: requirePositiveIntegerString('Minimum shares out', input.minSharesOut)
+    }
+  };
+};
+
+export const buildLaunchpadCreateIntent = (input: LaunchpadCreateIntentInput): ContractIntentSpec => {
+  const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const unitPrice = requirePositiveIntegerString('Unit price', input.unitPrice);
+  const softCap = requirePositiveIntegerString('Soft cap', input.softCap);
+  const hardCap = requirePositiveIntegerString('Hard cap', input.hardCap);
+  validateLaunchpadSaleCaps(softCap, hardCap);
+  return {
+    contractKey,
+    contractAlias,
     entrypoint: 'init_sale',
     payload: {
       sale: requireNonEmptyString('Sale id', input.saleId),
       sale_asset: requireNonEmptyString('Sale asset', input.saleAssetId),
       payment_asset: requireNonEmptyString('Payment asset', input.paymentAssetId),
       treasury: requireNonEmptyString('Treasury account', input.treasuryAccountId),
-      unit_price: requirePositiveIntegerString('Unit price', input.unitPrice),
-      soft_cap: requireNonNegativeIntegerString('Soft cap', input.softCap),
-      hard_cap: requirePositiveIntegerString('Hard cap', input.hardCap),
+      unit_price: unitPrice,
+      soft_cap: softCap,
+      hard_cap: hardCap,
+      claim_start_slot: requireNonNegativeIntegerString('Claim start slot', input.claimStartSlot),
+      claim_end_slot: requireNonNegativeIntegerString('Claim end slot', input.claimEndSlot)
+    }
+  };
+};
+
+export const buildLaunchpadCreateTokenSaleIntent = (
+  input: LaunchpadCreateTokenSaleIntentInput
+): ContractIntentSpec => {
+  const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const initialSupply = requirePositiveIntegerString('Initial supply', input.initialSupply);
+  const claimInventory = requireNonNegativeIntegerString('Claim inventory', input.claimInventory);
+  const seedInventory = requireNonNegativeIntegerString('Seed inventory', input.seedInventory);
+  const unitPrice = requirePositiveIntegerString('Unit price', input.unitPrice);
+  const softCap = requirePositiveIntegerString('Soft cap', input.softCap);
+  const hardCap = requirePositiveIntegerString('Hard cap', input.hardCap);
+  validateLaunchpadSaleCaps(softCap, hardCap);
+  validateLaunchpadTokenInventory({
+    initialSupply,
+    claimInventory,
+    seedInventory,
+    unitPrice,
+    hardCap
+  });
+  return {
+    contractKey,
+    contractAlias,
+    entrypoint: 'create_token_sale',
+    payload: {
+      sale: requireNonEmptyString('Sale id', input.saleId),
+      sale_asset: requireNonEmptyString('Sale asset', input.saleAssetId),
+      payment_asset: requireNonEmptyString('Payment asset', input.paymentAssetId),
+      treasury: requireNonEmptyString('Treasury account', input.treasuryAccountId),
+      initial_supply: initialSupply,
+      claim_inventory: claimInventory,
+      seed_inventory: seedInventory,
+      unit_price: unitPrice,
+      soft_cap: softCap,
+      hard_cap: hardCap,
       claim_start_slot: requireNonNegativeIntegerString('Claim start slot', input.claimStartSlot),
       claim_end_slot: requireNonNegativeIntegerString('Claim end slot', input.claimEndSlot)
     }
@@ -393,23 +496,24 @@ export const buildLaunchpadCreateIntent = (input: LaunchpadCreateIntentInput): C
 export const buildLaunchpadContributeIntent = (
   input: LaunchpadContributeIntentInput
 ): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
   return {
     contractKey,
-    contractAddress,
-    entrypoint: 'contribute',
+    contractAlias,
+    entrypoint: 'contribute_recorded',
     payload: {
       sale: requireNonEmptyString('Sale id', input.saleId),
+      allocation: requireNonEmptyString('Allocation id', input.allocationId),
       payment_amount: requirePositiveIntegerString('Payment amount', input.paymentAmount)
     }
   };
 };
 
 export const buildLaunchpadClaimIntent = (input: LaunchpadClaimIntentInput): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
   return {
     contractKey,
-    contractAddress,
+    contractAlias,
     entrypoint: 'claim_allocation',
     payload: {
       allocation: requireNonEmptyString('Allocation id', input.allocationId)
@@ -418,10 +522,10 @@ export const buildLaunchpadClaimIntent = (input: LaunchpadClaimIntentInput): Con
 };
 
 export const buildLaunchpadRefundIntent = (input: LaunchpadRefundIntentInput): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
   return {
     contractKey,
-    contractAddress,
+    contractAlias,
     entrypoint: 'refund_allocation',
     payload: {
       allocation: requireNonEmptyString('Allocation id', input.allocationId)
@@ -430,10 +534,10 @@ export const buildLaunchpadRefundIntent = (input: LaunchpadRefundIntentInput): C
 };
 
 export const buildLaunchpadCloseIntent = (input: LaunchpadCloseIntentInput): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
   return {
     contractKey,
-    contractAddress,
+    contractAlias,
     entrypoint: 'close_sale',
     payload: {
       sale: requireNonEmptyString('Sale id', input.saleId)
@@ -442,10 +546,10 @@ export const buildLaunchpadCloseIntent = (input: LaunchpadCloseIntentInput): Con
 };
 
 export const buildLaunchpadSeedIntent = (input: LaunchpadSeedIntentInput): ContractIntentSpec => {
-  const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
+  const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.launchpadSaleFactory);
   return {
     contractKey,
-    contractAddress,
+    contractAlias,
     entrypoint: 'finalize_sale_activation',
     payload: {
       sale: requireNonEmptyString('Sale id', input.saleId),
@@ -457,10 +561,10 @@ export const buildLaunchpadSeedIntent = (input: LaunchpadSeedIntentInput): Contr
 export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
   switch (input.kind) {
     case 'n3x_mint': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.n3xHub);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.n3xHub);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'deposit_and_mint',
         payload: {
           usdt_in: requireNonNegativeIntegerString('USDT in', input.usdtIn),
@@ -470,10 +574,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'n3x_redeem': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.n3xHub);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.n3xHub);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'burn_and_redeem',
         payload: {
           n3x_amount: requirePositiveIntegerString('n3x amount', input.n3xAmount)
@@ -481,10 +585,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'farm_stake': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.farm);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.farm);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'stake',
         payload: {
           position: input.position,
@@ -493,10 +597,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'farm_claim': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.farm);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.farm);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'claim',
         payload: {
           position: input.position
@@ -504,10 +608,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'cover_register': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.coverPolicyManager);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.coverPolicyManager);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'register_policy',
         payload: {
           lower_bound: requireIntegerString('Lower bound', input.lowerBound),
@@ -521,10 +625,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'cover_claim': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.coverPolicyManager);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.coverPolicyManager);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'route_claim',
         payload: {
           policy_id: requirePositiveIntegerString('Policy id', input.policyId)
@@ -532,10 +636,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'cover_expire': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.coverPolicyManager);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.coverPolicyManager);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'expire_policy',
         payload: {
           policy_id: requirePositiveIntegerString('Policy id', input.policyId)
@@ -543,10 +647,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'automation_enqueue': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'enqueue',
         payload: {
           job: requireNonEmptyString('Job id', input.job),
@@ -555,10 +659,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'automation_configure': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'configure_job',
         payload: {
           job: requireNonEmptyString('Job id', input.job),
@@ -569,10 +673,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'automation_pause': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'pause_job',
         payload: {
           job: requireNonEmptyString('Job id', input.job)
@@ -580,10 +684,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'automation_resume': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'resume_job',
         payload: {
           job: requireNonEmptyString('Job id', input.job)
@@ -591,10 +695,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'automation_retry': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'retry',
         payload: {
           job: requireNonEmptyString('Job id', input.job)
@@ -602,10 +706,10 @@ export const buildDefiIntent = (input: DefiIntentInput): ContractIntentSpec => {
       };
     }
     case 'automation_cancel': {
-      const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
+      const { contractKey, contractAlias } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.automationQueue);
       return {
         contractKey,
-        contractAddress,
+        contractAlias,
         entrypoint: 'cancel_job',
         payload: {
           job: requireNonEmptyString('Job id', input.job)

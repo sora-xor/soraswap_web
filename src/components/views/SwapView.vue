@@ -11,19 +11,20 @@ import {
 } from '@/services/assets';
 import { formatBaseUnits, scaleDecimalToBaseUnits } from '@/services/amounts';
 import {
+  LIVE_CONTRACT_CALL_GAS_LIMIT,
   fetchDlmmMirrorState,
   fetchDlmmPoolConfig,
   prepareContractCallDraft,
   quoteDlmmActiveBin
 } from '@/services/contracts';
 import { formatNumber } from '@/services/format';
-import { buildSwapIntent } from '@/services/intents';
+import { buildDlmmAddLiquidityIntent, buildSwapIntent } from '@/services/intents';
 import {
   loadOptionSeries,
   loadOptionTickets,
   loadPerpsPositions
 } from '@/services/liveSoraswap';
-import { resolveContractAddressForRole } from '@/services/registry';
+import { resolveContractAliasForRole } from '@/services/registry';
 import {
   fetchLatestSoraSwapOracleAttestation,
   type SoraSwapOracleAttestation
@@ -61,6 +62,9 @@ const STORAGE_KEYS = {
   recentPairs: 'soraswap.recentPairs',
   tradeMode: 'soraswap.tradeMode'
 } as const;
+
+const makeUiName = (prefix: string) =>
+  `${prefix}_${new Date().toISOString().replace(/\D/gu, '').slice(0, 14)}`;
 
 const readStoredJson = <T,>(key: string, fallback: T): T => {
   if (typeof window === 'undefined') return fallback;
@@ -156,6 +160,22 @@ const submitError = ref<string | null>(null);
 const submitResponseJson = ref('');
 const submitPipelineJson = ref('');
 const submitPipelineNote = ref('');
+const liquidityPositionId = ref(makeUiName('ui_lp'));
+const liquidityBinId = ref('');
+const liquidityBaseAmount = ref('1');
+const liquidityQuoteAmount = ref('1');
+const liquidityMinSharesOut = ref('1');
+const liquidityIntentJson = ref('');
+const liquidityDraftBusy = ref(false);
+const liquidityDraftError = ref<string | null>(null);
+const liquidityDraftResponseJson = ref('');
+const liquidityDraftRequest = ref<ContractCallDraftRequest | null>(null);
+const liquidityDraftResponse = ref<ContractCallResponse | null>(null);
+const liquiditySubmitBusy = ref(false);
+const liquiditySubmitError = ref<string | null>(null);
+const liquiditySubmitResponseJson = ref('');
+const liquiditySubmitPipelineJson = ref('');
+const liquiditySubmitPipelineNote = ref('');
 const tokenMetadataLoaded = ref(false);
 const tokenMetadata = ref<Record<string, TokenAssetMetadata | null>>(
   Object.fromEntries(tokens.map((token) => [token, null]))
@@ -223,16 +243,16 @@ watch(
       return;
     }
 
-    const spotPoolContractAddress = resolveContractAddressForRole('spotPool');
-    if (!spotPoolContractAddress) {
-      spotPoolConfigError.value = 'No deployed spot pool address is configured for this runtime.';
+    const spotPoolContractAlias = resolveContractAliasForRole('spotPool');
+    if (!spotPoolContractAlias) {
+      spotPoolConfigError.value = 'No deployed spot pool alias is configured for this runtime.';
       return;
     }
 
     try {
       const [config, mirrorState] = await Promise.all([
-        fetchDlmmPoolConfig(nextToriiUrl, authorityAccountId, spotPoolContractAddress),
-        fetchDlmmMirrorState(nextToriiUrl, authorityAccountId, spotPoolContractAddress)
+        fetchDlmmPoolConfig(nextToriiUrl, authorityAccountId, spotPoolContractAlias),
+        fetchDlmmMirrorState(nextToriiUrl, authorityAccountId, spotPoolContractAlias)
       ]);
       if (requestId !== spotPoolRequestId) return;
       spotPoolConfig.value = config;
@@ -311,6 +331,20 @@ const resetExecutionState = (clearIntent = false) => {
   }
 };
 
+const resetLiquidityExecutionState = (clearIntent = false) => {
+  liquidityDraftError.value = null;
+  liquidityDraftResponseJson.value = '';
+  liquidityDraftRequest.value = null;
+  liquidityDraftResponse.value = null;
+  liquiditySubmitError.value = null;
+  liquiditySubmitResponseJson.value = '';
+  liquiditySubmitPipelineJson.value = '';
+  liquiditySubmitPipelineNote.value = '';
+  if (clearIntent) {
+    liquidityIntentJson.value = '';
+  }
+};
+
 watch([payToken, receiveToken], ([from, to]) => {
   if (from === to) {
     receiveToken.value = from === DEFAULT_SWAP_TOKENS.receive ? DEFAULT_SWAP_TOKENS.pay : DEFAULT_SWAP_TOKENS.receive;
@@ -346,6 +380,30 @@ watch(
   () => {
     resetExecutionState(true);
   }
+);
+
+watch(
+  [
+    liquidityPositionId,
+    liquidityBinId,
+    liquidityBaseAmount,
+    liquidityQuoteAmount,
+    liquidityMinSharesOut,
+    () => props.authorityAccountId
+  ],
+  () => {
+    resetLiquidityExecutionState(true);
+  }
+);
+
+watch(
+  spotPoolConfig,
+  (config) => {
+    if (config && !liquidityBinId.value.trim()) {
+      liquidityBinId.value = String(config.activeBin);
+    }
+  },
+  { immediate: true }
 );
 
 const favoriteSet = computed(() => new Set(favoriteTokens.value));
@@ -689,9 +747,9 @@ watch(
       return;
     }
 
-    const spotRouterContractAddress = resolveContractAddressForRole('spotRouter');
-    if (!spotRouterContractAddress) {
-      spotQuoteError.value = 'No deployed spot router address is configured for this runtime.';
+    const spotRouterContractAlias = resolveContractAliasForRole('spotRouter');
+    if (!spotRouterContractAlias) {
+      spotQuoteError.value = 'No deployed spot router alias is configured for this runtime.';
       return;
     }
 
@@ -710,7 +768,7 @@ watch(
       }
 
       const amountInBaseUnits = scaleDecimalToBaseUnits(amountIn.value, payAssetMeta.scale ?? 0, `${payToken.value} amount`);
-      const quote = await quoteDlmmActiveBin(props.toriiUrl, props.authorityAccountId, spotRouterContractAddress, {
+      const quote = await quoteDlmmActiveBin(props.toriiUrl, props.authorityAccountId, spotRouterContractAlias, {
         reserveBase: mirrorState.reserveBase,
         reserveQuote: mirrorState.reserveQuote,
         amountIn: amountInBaseUnits,
@@ -838,6 +896,40 @@ const liveSpotReserveLabel = computed(() => {
   return `${baseReserve} ${baseToken || 'base'} / ${quoteReserve} ${quoteToken || 'quote'}`;
 });
 
+const poolBaseLabel = computed(() => {
+  const config = spotPoolConfig.value;
+  if (!config) return 'Base';
+  return tokenByDefinitionId.value[config.baseAssetId] || config.baseAssetId;
+});
+const poolQuoteLabel = computed(() => {
+  const config = spotPoolConfig.value;
+  if (!config) return 'Quote';
+  return tokenByDefinitionId.value[config.quoteAssetId] || config.quoteAssetId;
+});
+const liquidityPairLabel = computed(() =>
+  spotPoolConfig.value ? `${poolBaseLabel.value} / ${poolQuoteLabel.value}` : '--'
+);
+const liquidityExecutionState = computed(() => {
+  if (!props.authorityAccountId) return 'Account needed';
+  if (!spotPoolConfig.value && !spotPoolConfigError.value) return 'Resolving live pool';
+  if (!liquidityDraftResponse.value) return 'Liquidity not prepared';
+  if (!props.connectReady) return 'Wallet session needed';
+  return 'Ready to sign';
+});
+const liquidityPrimaryActionLabel = computed(() => {
+  if (!props.authorityAccountId) return 'Connect wallet or watch account';
+  if (!liquidityDraftResponse.value) return liquidityDraftBusy.value ? 'Preparing liquidity...' : 'Prepare liquidity';
+  if (!props.connectReady) return 'Open wallet session';
+  return liquiditySubmitBusy.value ? 'Submitting...' : 'Sign and submit liquidity';
+});
+const liquidityNextActionHint = computed(() => {
+  if (!props.authorityAccountId) return 'Choose an account before adding pool liquidity.';
+  if (!spotPoolConfig.value && !spotPoolConfigError.value) return 'The app is reading the live DLMM pool before preparing a liquidity draft.';
+  if (!liquidityDraftResponse.value) return 'Set the position id, active bin, and pool amounts before preparing liquidity.';
+  if (!props.connectReady) return 'Open a wallet session to sign the prepared liquidity draft.';
+  return 'The liquidity draft is ready. Approve the wallet signature to submit it.';
+});
+
 const marketHighlights = computed(() => {
   if (mode.value === 'Spot') {
     return [
@@ -896,6 +988,19 @@ const tradeInspectorEntries = computed(() => [
   { label: 'Pipeline status', value: submitPipelineJson.value }
 ]);
 
+const liquidityInspectorSummary = computed(() => [
+  { label: 'Account', value: props.authorityAccountId || '--', mono: Boolean(props.authorityAccountId) },
+  { label: 'Wallet session', value: props.connectReady ? 'Ready' : 'Needed' },
+  { label: 'Prepared liquidity', value: liquidityDraftResponse.value ? 'Yes' : 'No' },
+  { label: 'Pipeline', value: liquiditySubmitPipelineJson.value ? 'Visible' : 'Waiting' }
+]);
+const liquidityInspectorEntries = computed(() => [
+  { label: 'Liquidity payload', value: liquidityIntentJson.value },
+  { label: 'Prepared liquidity', value: liquidityDraftResponseJson.value },
+  { label: 'Submitted response', value: liquiditySubmitResponseJson.value },
+  { label: 'Pipeline status', value: liquiditySubmitPipelineJson.value }
+]);
+
 const tokenAliasLabel = (token: TokenSymbol) =>
   tokenMetadata.value[token]?.alias || TOKEN_ASSET_ALIASES[token] || 'Reference token';
 
@@ -911,13 +1016,13 @@ const resolveSpotPoolConfiguration = async () => {
   if (!props.authorityAccountId) {
     throw new Error('Choose an account before preparing a live spot trade.');
   }
-  const spotPoolContractAddress = resolveContractAddressForRole('spotPool');
-  if (!spotPoolContractAddress) {
-    throw new Error('No live spot pool address is configured yet. Sync the registry from a deployed environment first.');
+  const spotPoolContractAlias = resolveContractAliasForRole('spotPool');
+  if (!spotPoolContractAlias) {
+    throw new Error('No live spot pool alias is configured yet. Sync the registry from a deployed environment first.');
   }
   const [config, mirrorState] = await Promise.all([
-    fetchDlmmPoolConfig(props.toriiUrl, props.authorityAccountId, spotPoolContractAddress),
-    fetchDlmmMirrorState(props.toriiUrl, props.authorityAccountId, spotPoolContractAddress)
+    fetchDlmmPoolConfig(props.toriiUrl, props.authorityAccountId, spotPoolContractAlias),
+    fetchDlmmMirrorState(props.toriiUrl, props.authorityAccountId, spotPoolContractAlias)
   ]);
   spotPoolConfig.value = config;
   spotMirrorState.value = mirrorState;
@@ -1068,12 +1173,58 @@ const buildIntent = async () => {
   return intent;
 };
 
+const buildLiquidityIntent = async () => {
+  if (!props.authorityAccountId) {
+    throw new Error('Choose an account before preparing a liquidity position.');
+  }
+  const poolConfig = await resolveSpotPoolConfiguration();
+  const [baseMeta, quoteMeta] = await Promise.all([
+    resolveAssetDefinitionMetadata(props.toriiUrl, poolConfig.baseAssetId, 'Pool base asset'),
+    resolveAssetDefinitionMetadata(props.toriiUrl, poolConfig.quoteAssetId, 'Pool quote asset')
+  ]);
+  const baseAmount = scaleDecimalToBaseUnits(
+    liquidityBaseAmount.value,
+    baseMeta.scale ?? 0,
+    'Base liquidity amount',
+    { allowZero: true }
+  );
+  const quoteAmount = scaleDecimalToBaseUnits(
+    liquidityQuoteAmount.value,
+    quoteMeta.scale ?? 0,
+    'Quote liquidity amount',
+    { allowZero: true }
+  );
+  if (BigInt(baseAmount) <= 0n && BigInt(quoteAmount) <= 0n) {
+    throw new Error('Base or quote liquidity amount must be greater than zero.');
+  }
+  const intent = buildDlmmAddLiquidityIntent({
+    positionId: liquidityPositionId.value,
+    binId: liquidityBinId.value || String(poolConfig.activeBin),
+    baseAmount,
+    quoteAmount,
+    minSharesOut: scaleDecimalToBaseUnits(liquidityMinSharesOut.value, 0, 'Minimum shares out'),
+    dataspace: props.dataspace,
+    gate: props.writeGateReason
+  });
+  liquidityIntentJson.value = JSON.stringify(intent.payload, null, 2);
+  return intent;
+};
+
 const previewPayload = async () => {
   draftError.value = null;
   try {
     await buildIntent();
   } catch (caught) {
     draftError.value = caught instanceof Error ? caught.message : String(caught);
+  }
+};
+
+const previewLiquidityPayload = async () => {
+  liquidityDraftError.value = null;
+  try {
+    await buildLiquidityIntent();
+  } catch (caught) {
+    liquidityDraftError.value = caught instanceof Error ? caught.message : String(caught);
   }
 };
 
@@ -1092,15 +1243,15 @@ const prepareDraft = async () => {
       throw new Error('Choose an account before preparing a trade.');
     }
     const intent = await buildIntent();
-    if (!intent.contractAddress) {
-      throw new Error(`No deployed contract address is configured for ${intent.contractKey} yet.`);
+    if (!intent.contractAlias) {
+      throw new Error(`No deployed contract alias is configured for ${intent.contractKey} yet.`);
     }
     const request: ContractCallDraftRequest = {
       authority: props.authorityAccountId,
-      contract_address: intent.contractAddress,
+      contract_alias: intent.contractAlias,
       entrypoint: intent.entrypoint,
       payload: intent.payload,
-      gas_limit: 5000
+      gas_limit: LIVE_CONTRACT_CALL_GAS_LIMIT
     };
     const response = await prepareContractCallDraft(props.toriiUrl, request);
     draftRequest.value = request;
@@ -1110,6 +1261,42 @@ const prepareDraft = async () => {
     draftError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
     draftBusy.value = false;
+  }
+};
+
+const prepareLiquidityDraft = async () => {
+  liquidityDraftBusy.value = true;
+  liquidityDraftError.value = null;
+  liquidityDraftResponseJson.value = '';
+  liquidityDraftRequest.value = null;
+  liquidityDraftResponse.value = null;
+  liquiditySubmitError.value = null;
+  liquiditySubmitResponseJson.value = '';
+  liquiditySubmitPipelineJson.value = '';
+  liquiditySubmitPipelineNote.value = '';
+  try {
+    if (!props.authorityAccountId) {
+      throw new Error('Choose an account before preparing liquidity.');
+    }
+    const intent = await buildLiquidityIntent();
+    if (!intent.contractAlias) {
+      throw new Error(`No deployed contract alias is configured for ${intent.contractKey} yet.`);
+    }
+    const request: ContractCallDraftRequest = {
+      authority: props.authorityAccountId,
+      contract_alias: intent.contractAlias,
+      entrypoint: intent.entrypoint,
+      payload: intent.payload,
+      gas_limit: LIVE_CONTRACT_CALL_GAS_LIMIT
+    };
+    const response = await prepareContractCallDraft(props.toriiUrl, request);
+    liquidityDraftRequest.value = request;
+    liquidityDraftResponse.value = response;
+    liquidityDraftResponseJson.value = JSON.stringify(response, null, 2);
+  } catch (caught) {
+    liquidityDraftError.value = caught instanceof Error ? caught.message : String(caught);
+  } finally {
+    liquidityDraftBusy.value = false;
   }
 };
 
@@ -1142,6 +1329,35 @@ const submitViaConnect = async () => {
   }
 };
 
+const submitLiquidityViaConnect = async () => {
+  liquiditySubmitBusy.value = true;
+  liquiditySubmitError.value = null;
+  liquiditySubmitResponseJson.value = '';
+  try {
+    if (!liquidityDraftRequest.value || !liquidityDraftResponse.value) {
+      throw new Error('Prepare liquidity before requesting a wallet signature.');
+    }
+    const response = await props.submitDraftViaConnect({
+      request: liquidityDraftRequest.value,
+      draft: liquidityDraftResponse.value,
+      domainTag: 'IROHA_TORII_CONTRACT_CALL'
+    });
+    liquiditySubmitResponseJson.value = JSON.stringify(response.response, null, 2);
+    if (response.pipelineStatus) {
+      liquiditySubmitPipelineJson.value = JSON.stringify(response.pipelineStatus, null, 2);
+      liquiditySubmitPipelineNote.value = response.pipelineCompleted
+        ? `Pipeline confirmation reached ${response.pipelineStatus.content.status.kind}.`
+        : `Latest pipeline status is ${response.pipelineStatus.content.status.kind}.`;
+    } else if (response.response.tx_hash_hex) {
+      liquiditySubmitPipelineNote.value = 'Detached submit returned a transaction hash, but pipeline status is not visible yet.';
+    }
+  } catch (caught) {
+    liquiditySubmitError.value = caught instanceof Error ? caught.message : String(caught);
+  } finally {
+    liquiditySubmitBusy.value = false;
+  }
+};
+
 const handlePrimaryAction = async () => {
   if (!props.authorityAccountId) {
     emit('open-connect');
@@ -1156,6 +1372,22 @@ const handlePrimaryAction = async () => {
     return;
   }
   await submitViaConnect();
+};
+
+const handleLiquidityPrimaryAction = async () => {
+  if (!props.authorityAccountId) {
+    emit('open-connect');
+    return;
+  }
+  if (!liquidityDraftResponse.value) {
+    await prepareLiquidityDraft();
+    return;
+  }
+  if (!props.connectReady) {
+    emit('open-connect');
+    return;
+  }
+  await submitLiquidityViaConnect();
 };
 
 const perpsActionTabs: Array<{ value: typeof perpsAction.value; label: string }> = [
@@ -1469,6 +1701,66 @@ const selectOptionsTicket = (ticketId: string) => {
         </div>
 
         <p class="panel-copy">{{ nextActionHint }}</p>
+
+        <section v-if="mode === 'Spot'" class="stack stack--tight">
+          <div class="section-head section-head--spread">
+            <div>
+              <p class="eyebrow">Liquidity</p>
+              <h3 class="panel-title">Add DLMM position</h3>
+              <p class="panel-subtitle">Liquidity is added directly to the live pool contract for {{ liquidityPairLabel }}.</p>
+            </div>
+            <span class="tag" :class="liquidityDraftResponse ? 'is-success' : 'is-muted'">
+              {{ liquidityExecutionState }}
+            </span>
+          </div>
+
+          <div class="form-grid form-grid--trade-meta">
+            <label class="field">
+              <span>Position id</span>
+              <input v-model="liquidityPositionId" class="input mono" />
+            </label>
+            <label class="field">
+              <span>Bin id</span>
+              <input v-model="liquidityBinId" class="input mono" inputmode="numeric" />
+            </label>
+            <label class="field">
+              <span>{{ poolBaseLabel }} amount</span>
+              <input v-model="liquidityBaseAmount" class="input" inputmode="decimal" />
+            </label>
+            <label class="field">
+              <span>{{ poolQuoteLabel }} amount</span>
+              <input v-model="liquidityQuoteAmount" class="input" inputmode="decimal" />
+            </label>
+            <label class="field">
+              <span>Minimum shares out</span>
+              <input v-model="liquidityMinSharesOut" class="input mono" inputmode="numeric" />
+            </label>
+          </div>
+
+          <div class="action-row action-row--trade">
+            <button class="button is-ghost" type="button" @click="previewLiquidityPayload">Preview liquidity</button>
+            <button
+              class="button"
+              type="button"
+              :disabled="liquidityDraftBusy || liquiditySubmitBusy"
+              @click="handleLiquidityPrimaryAction"
+            >
+              {{ liquidityPrimaryActionLabel }}
+            </button>
+          </div>
+
+          <div v-if="liquidityDraftError" class="notice is-danger">{{ liquidityDraftError }}</div>
+          <div v-if="liquiditySubmitError" class="notice is-danger">{{ liquiditySubmitError }}</div>
+          <div
+            v-if="liquiditySubmitPipelineNote"
+            class="notice"
+            :class="liquiditySubmitPipelineJson && liquiditySubmitPipelineNote.includes('reached') ? 'is-success' : 'is-warn'"
+          >
+            {{ liquiditySubmitPipelineNote }}
+          </div>
+
+          <p class="panel-copy">{{ liquidityNextActionHint }}</p>
+        </section>
       </section>
 
       <section class="panel trade-sidebar">
@@ -1610,6 +1902,15 @@ const selectOptionsTicket = (ticketId: string) => {
       :summary="tradeInspectorSummary"
       :entries="tradeInspectorEntries"
       empty-copy="Preview or prepare a trade and the live payload stream will appear here."
+    />
+
+    <ExecutionInspector
+      v-if="mode === 'Spot'"
+      title="Liquidity inspector"
+      subtitle="DLMM position payloads and detached-submit responses for the live pool stay visible here."
+      :summary="liquidityInspectorSummary"
+      :entries="liquidityInspectorEntries"
+      empty-copy="Preview or prepare liquidity and the live payload stream will appear here."
     />
 
     <Transition name="drawer-fade">

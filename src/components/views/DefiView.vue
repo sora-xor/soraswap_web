@@ -8,7 +8,12 @@ import {
   resolveTokenAssetMetadata,
   type AssetDefinitionMetadata
 } from '@/services/assets';
-import { fetchCoverManagerConfig, fetchFarmConfig, prepareContractCallDraft } from '@/services/contracts';
+import {
+  LIVE_CONTRACT_CALL_GAS_LIMIT,
+  fetchCoverManagerConfig,
+  fetchFarmConfig,
+  prepareContractCallDraft
+} from '@/services/contracts';
 import { formatNumber } from '@/services/format';
 import { buildDefiIntent, type DefiOperationKind } from '@/services/intents';
 import {
@@ -16,7 +21,7 @@ import {
   loadCoverPolicies,
   loadFarmPositions
 } from '@/services/liveSoraswap';
-import { resolveContractAddressForRole, summarizeModuleRegistryCoverage } from '@/services/registry';
+import { resolveContractAliasForRole, summarizeModuleRegistryCoverage } from '@/services/registry';
 import { toriiClient } from '@/services/torii';
 import type {
   ContractCallDraftRequest,
@@ -525,11 +530,11 @@ const buildIntent = async () => {
       if (!props.authorityAccountId) {
         throw new Error('Choose an account before preparing a farm draft.');
       }
-      const farmAddress = resolveContractAddressForRole('farm');
-      if (!farmAddress) {
-        throw new Error('No deployed farm contract address is configured yet. Sync the registry from a live deployment first.');
+      const farmAlias = resolveContractAliasForRole('farm');
+      if (!farmAlias) {
+        throw new Error('No deployed farm contract alias is configured yet. Sync the registry from a live deployment first.');
       }
-      const config = await fetchFarmConfig(props.toriiUrl, props.authorityAccountId, farmAddress);
+      const config = await fetchFarmConfig(props.toriiUrl, props.authorityAccountId, farmAlias);
       const stakeMeta = await resolveAssetDefinitionMetadata(props.toriiUrl, config.stakeAssetId, 'Stake asset');
       const stakeAmount = scaleDecimalToBaseUnits(farmAmount.value, stakeMeta.scale ?? 0, 'Stake amount');
       farmConfig.value = config;
@@ -566,11 +571,11 @@ const buildIntent = async () => {
       if (!props.authorityAccountId) {
         throw new Error('Choose an account before preparing a cover draft.');
       }
-      const coverAddress = resolveContractAddressForRole('coverPolicyManager');
-      if (!coverAddress) {
-        throw new Error('No deployed cover policy manager address is configured yet. Sync the registry from a live deployment first.');
+      const coverAlias = resolveContractAliasForRole('coverPolicyManager');
+      if (!coverAlias) {
+        throw new Error('No deployed cover policy manager alias is configured yet. Sync the registry from a live deployment first.');
       }
-      const config = await fetchCoverManagerConfig(props.toriiUrl, props.authorityAccountId, coverAddress);
+      const config = await fetchCoverManagerConfig(props.toriiUrl, props.authorityAccountId, coverAlias);
       const settlementMeta = await resolveAssetDefinitionMetadata(
         props.toriiUrl,
         config.settlementAssetId,
@@ -757,17 +762,17 @@ const prepareDraft = async () => {
       throw new Error('Open the wallet drawer and choose an account before preparing a DeFi draft.');
     }
     const intent = await buildIntent();
-    if (!intent.contractAddress) {
+    if (!intent.contractAlias) {
       throw new Error(
-        `No deployed contract address is configured for ${intent.contractKey}. Sync the registry from a live deployment before preparing Torii drafts.`
+        `No deployed contract alias is configured for ${intent.contractKey}. Sync the registry from a live deployment before preparing Torii drafts.`
       );
     }
     const request: ContractCallDraftRequest = {
       authority: props.authorityAccountId,
-      contract_address: intent.contractAddress,
+      contract_alias: intent.contractAlias,
       entrypoint: intent.entrypoint,
       payload: intent.payload,
-      gas_limit: 5000
+      gas_limit: LIVE_CONTRACT_CALL_GAS_LIMIT
     };
     const response = await prepareContractCallDraft(props.toriiUrl, request);
     draftRequest.value = request;
