@@ -2,7 +2,7 @@
 import QRCode from 'qrcode';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { Icons } from '@/components/ui/Icons';
-import { resolveConnectLaunchUri } from '@/services/connect';
+import { resolveWalletConnectLaunchUri } from '@/services/connect';
 import type {
   AppRuntimeConfig,
   ConnectLivePhase,
@@ -24,7 +24,6 @@ interface SakuraPetal {
 
 const props = defineProps<{
   open: boolean;
-  accountId: string | null;
   connectPreview: ConnectPreview | null;
   connectResponse: ConnectSessionResponse | null;
   connectBusy: boolean;
@@ -35,6 +34,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'disconnect'): void;
   (e: 'generate-connect'): void;
   (e: 'set-account', value: string): void;
 }>();
@@ -50,11 +50,12 @@ let sakuraEmissionTimer: number | undefined;
 let sakuraSeedTimers: number[] = [];
 let sakuraRemovalTimers: number[] = [];
 
-const walletLaunchUri = computed(() => resolveConnectLaunchUri('wallet', props.connectPreview, props.connectResponse));
-const appLaunchUri = computed(() => resolveConnectLaunchUri('app', props.connectPreview, props.connectResponse));
+const walletPairingUri = computed(() =>
+  props.connectResponse?.wallet_uri || props.connectPreview?.walletUri || ''
+);
+const walletLaunchUri = computed(() => resolveWalletConnectLaunchUri(props.connectPreview, props.connectResponse));
 const sessionId = computed(() => props.connectPreview?.sid || props.connectResponse?.sid || '');
-const approvedAccount = computed(() => props.liveConnect.approvedAccountId || props.accountId || '');
-const walletPublicKey = computed(() => props.liveConnect.walletPublicKeyHex || '');
+const approvedAccount = computed(() => props.liveConnect.approvedAccountId || '');
 const statusKind = computed<'idle' | 'creating' | 'waiting' | 'connected' | 'failed'>(() => {
   if (props.connectBusy) return 'creating';
   if (props.liveConnect.phase === 'approved') return 'connected';
@@ -89,7 +90,7 @@ function isWaitingPhase(phase: ConnectLivePhase) {
 }
 
 watch(
-  walletLaunchUri,
+  walletPairingUri,
   async (uri) => {
     const generation = ++qrGeneration;
     qrDataUrl.value = '';
@@ -292,11 +293,11 @@ onBeforeUnmount(() => {
                   :aria-disabled="!walletLaunchUri"
                 >
                   <component :is="Icons.External" :size="16" />
-                  Open wallet link
+                  Open Fearless
                 </a>
-                <button class="button is-soft" type="button" :disabled="!walletLaunchUri" @click="copy(walletLaunchUri, 'Wallet link')">
+                <button class="button is-soft" type="button" :disabled="!walletPairingUri" @click="copy(walletPairingUri, 'Pairing link')">
                   <component :is="Icons.Copy" :size="16" />
-                  Copy link
+                  Copy pairing link
                 </button>
               </div>
             </div>
@@ -326,8 +327,10 @@ onBeforeUnmount(() => {
 
             <div class="connect-account-panel">
               <span>Connected account</span>
+              <button v-if="approvedAccount" type="button" class="button is-ghost" @click="emit('disconnect')">Disconnect</button>
+              <p v-if="approvedAccount && !liveConnect.canSignTransactions">Connected for account viewing. This wallet has not granted transaction signing.</p>
+              <p v-else-if="approvedAccount && !liveConnect.canAuthorizeTorii">Transaction signing approved. An authorized Torii signing key is required for swaps.</p>
               <strong class="mono">{{ approvedAccount || 'No wallet connected' }}</strong>
-              <code v-if="walletPublicKey">{{ walletPublicKey }}</code>
               <div class="connect-account-actions">
                 <button
                   class="button is-soft"
@@ -336,9 +339,6 @@ onBeforeUnmount(() => {
                   @click="useApprovedAccount"
                 >
                   Use approved wallet
-                </button>
-                <button class="button is-ghost" type="button" :disabled="!appLaunchUri" @click="copy(appLaunchUri, 'App link')">
-                  Copy app link
                 </button>
               </div>
             </div>

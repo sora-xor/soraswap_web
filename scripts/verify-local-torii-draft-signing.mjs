@@ -1,13 +1,19 @@
 import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  AccountAddress,
-  ToriiClient,
-  publicKeyFromPrivate,
-  resignSignedTransaction,
+  buildCanonicalJsonRequest,
   signEd25519,
-  submitSignedTransaction,
-} from '@iroha/iroha-js';
+} from './iroha-node.mjs';
+import { ToriiBrowserClient } from '@iroha/iroha-js/torii-browser';
+import { browserTransactionPayloadHashHex } from '@iroha/iroha-js/browser';
+import {
+  assertDeploymentNetworkBinding,
+  fetchJson,
+  probeContractDraft,
+  probeToriiNetworkIdentity,
+  readCanonicalClientConfig,
+} from './readiness-probes.mjs';
+import { validateCurrentDeploymentRecord } from './deployment-record.mjs';
 
 const repoRoot = process.cwd();
 const gasLimit = Number(process.env.SORASWAP_SMOKE_GAS_LIMIT || 5000);
@@ -24,219 +30,129 @@ const exists = async (targetPath) => {
   }
 };
 
-const normalizeHex = (value, label) => {
-  const trimmed = String(value || '').trim().replace(/^0x/iu, '');
-  if (!trimmed || !/^[0-9a-f]+$/iu.test(trimmed) || trimmed.length % 2 !== 0) {
-    throw new Error(`${label} must be an even-length hex string`);
-  }
-  return trimmed.toUpperCase();
-};
-
-const decodeEd25519PublicKey = (literal) => {
-  const hex = normalizeHex(literal, 'account.public_key');
-  if (hex.length === 64) {
-    return Buffer.from(hex, 'hex');
-  }
-  if (hex.startsWith('ED0120') && hex.length === 70) {
-    return Buffer.from(hex.slice(6), 'hex');
-  }
-  throw new Error('account.public_key must be a raw 32-byte Ed25519 key or ed0120-prefixed multihash');
-};
-
-const decodeEd25519PrivateKey = (literal) => {
-  const hex = normalizeHex(literal, 'account.private_key');
-  if (hex.length === 64 || hex.length === 128) {
-    return Buffer.from(hex, 'hex');
-  }
-  if (hex.startsWith('802620') && hex.length === 70) {
-    return Buffer.from(hex.slice(6), 'hex');
-  }
-  throw new Error('account.private_key must be a raw 32/64-byte Ed25519 key or 802620-prefixed multihash');
-};
-
-const readConfigField = (config, pattern, label) => {
-  const match = config.match(pattern);
-  if (!match) {
-    throw new Error(`${label} is missing from ${clientConfigPath}`);
-  }
-  return match[1];
-};
-
 const readClientConfig = async () => {
   if (!(await exists(clientConfigPath))) {
     throw new Error(`local client config is missing at ${clientConfigPath}`);
   }
-
-  const config = await readFile(clientConfigPath, 'utf8');
-  const toriiUrl = readConfigField(config, /^torii_url = "([^"]+)"/mu, 'torii_url').replace(/\/+$/u, '');
-  const domain = readConfigField(config, /^\[account\][\s\S]*?^domain = "([^"]+)"/mu, 'account.domain');
-  const publicKey = decodeEd25519PublicKey(
-    readConfigField(config, /^\[account\][\s\S]*?^public_key *= "([^"]+)"/mu, 'account.public_key')
-  );
-  const privateKey = decodeEd25519PrivateKey(
-    readConfigField(config, /^\[account\][\s\S]*?^private_key = "([^"]+)"/mu, 'account.private_key')
-  );
-
-  const derivedPublicKey = publicKeyFromPrivate(privateKey);
-  if (!derivedPublicKey.equals(publicKey)) {
-    throw new Error('account.private_key does not match account.public_key in the local client config');
-  }
-
-  const authority = AccountAddress.fromAccount({
-    domain,
-    publicKey,
-  }).toI105();
-
-  return {
-    authority,
-    publicKey,
-    privateKey,
-    toriiUrl,
-  };
-};
-
-const fetchJson = async (target, init) => {
-  const response = await fetch(target, {
-    ...init,
-    headers: {
-      Accept: 'application/json',
-      ...(init?.headers || {}),
-    },
+  return readCanonicalClientConfig(clientConfigPath, {
+    expectedEnvironment: 'local',
   });
-  if (!response.ok) {
-    const message = await response.text().catch(() => response.statusText);
-    throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
-  }
-  return response.json();
 };
 
-const postContractCall = (baseUrl, body) =>
-  fetchJson(new URL('/v1/contracts/call', `${baseUrl}/`), {
+const postContractCall = async ({ baseUrl, networkId, authority, privateKey, body }) => {
+  if (body.authority !== authority) {
+    throw new Error('contract-call body authority must match the canonical HTTP signer');
+  }
+  const request = await buildCanonicalJsonRequest({
+    accountId: authority,
+    networkId,
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
+    path: '/v1/contracts/call',
+    body,
+    privateKey,
   });
+  return fetchJson(new URL('/v1/contracts/call', `${baseUrl}/`), { ...request, redirect: 'error' });
+};
 
-const resolveLocalContractDeployment = async (contractKey) => {
+const resolveLocalContractDeployment = async (contractKey, chainDiscriminant) => {
   const deploymentPath = path.join(localDeploymentsDir, `${contractKey}.deploy.json`);
   if (!(await exists(deploymentPath))) {
-    return {
-      contractId: contractKey,
-      namespace: (process.env.VITE_SORASWAP_NAMESPACE || 'universal').trim(),
-    };
+    throw new Error(`local deployment record is missing at ${deploymentPath}`);
   }
 
   const raw = await readFile(deploymentPath, 'utf8');
-  const deployment = JSON.parse(raw);
-  return {
-    contractId: String(deployment.contract_id || deployment.contract_address || contractKey).trim(),
-    namespace: String(deployment.dataspace || process.env.VITE_SORASWAP_NAMESPACE || 'universal').trim(),
-  };
+  return validateCurrentDeploymentRecord(JSON.parse(raw), {
+    label: `Local deployment ${deploymentPath}`,
+    expectedEnvironment: 'local',
+    expectedContractKey: contractKey,
+    expectedChainDiscriminant: chainDiscriminant,
+  });
 };
 
-const buildQuoteMintRequest = (authority, namespace, contractId, creationTimeMs) => ({
-  authority,
-  namespace,
-  contract_id: contractId,
-  entrypoint: 'quote_mint',
-  payload: {
-    usdt_in: 1,
-    usdc_in: 2,
-    kusd_in: 3,
-  },
-  gas_limit: gasLimit,
-  ...(creationTimeMs ? { creation_time_ms: creationTimeMs } : {}),
-});
-
 const ensureApplied = async (client, hashHex, label) => {
-  const status = await client.waitForTransactionStatusTyped(hashHex, {
+  const status = await client.waitForTransactionStatus(hashHex, {
     intervalMs: 250,
     timeoutMs: 15_000,
   });
-  const kind = status?.content?.status?.kind;
-  if (kind !== 'Applied' && kind !== 'Committed') {
+  const kind = status.status.kind;
+  if (kind !== 'Applied') {
     throw new Error(`${label} reached unexpected terminal pipeline status: ${kind || 'unknown'}`);
   }
   return kind;
 };
 
 const main = async () => {
-  const { authority, publicKey, privateKey, toriiUrl } = await readClientConfig();
-  const client = new ToriiClient(toriiUrl);
-  const hubDeployment = await resolveLocalContractDeployment('n3x.n3x_hub');
+  const { authority, publicKey, privateKey, canonicalAuth, networkId, toriiUrl, chainDiscriminant } = await readClientConfig();
+  const client = new ToriiBrowserClient(toriiUrl);
+  const [hubDeployment, identity] = await Promise.all([
+    resolveLocalContractDeployment('n3x.n3x_hub', chainDiscriminant),
+    probeToriiNetworkIdentity(toriiUrl),
+  ]);
+  if (identity.networkIdLiteral !== networkId.toString()) {
+    throw new Error('local signing config targets a different Torii network');
+  }
+  assertDeploymentNetworkBinding([hubDeployment], identity.genesisBlockHash);
 
-  const instances = await fetchJson(new URL(`/v1/contracts/instances/${hubDeployment.namespace}`, `${toriiUrl}/`));
-  const hasHub = Array.isArray(instances.instances)
-    && instances.instances.some((instance) => instance.contract_id === hubDeployment.contractId);
-  if (!hasHub) {
+  const stateUrl = new URL('/v1/contracts/state', `${toriiUrl}/`);
+  stateUrl.searchParams.set('contract_alias', hubDeployment.contractAlias);
+  stateUrl.searchParams.set('path', 'Config');
+  stateUrl.searchParams.set('include_value', 'false');
+  stateUrl.searchParams.set('limit', '1');
+  const state = await fetchJson(stateUrl);
+  if (
+    state.contract_alias !== hubDeployment.contractAlias ||
+    state.contract_address !== hubDeployment.contractAddress
+  ) {
     throw new Error(
-      `namespace "${hubDeployment.namespace}" does not expose n3x.n3x_hub (${hubDeployment.contractId}) on ${toriiUrl}`
+      `alias ${hubDeployment.contractAlias} does not resolve to ${hubDeployment.contractAddress} on ${toriiUrl}`
     );
   }
 
-  const detachedDraft = await postContractCall(
-    toriiUrl,
-    buildQuoteMintRequest(authority, hubDeployment.namespace, hubDeployment.contractId)
-  );
-  if (detachedDraft.submitted !== false) {
-    throw new Error('expected detached draft response before providing a signature');
+  const detachedDraft = await probeContractDraft(toriiUrl, canonicalAuth, hubDeployment, { gasLimit });
+  const transactionPayload = Buffer.from(detachedDraft.transaction_payload_b64, 'base64');
+  const signingMessage = Buffer.from(detachedDraft.signing_message_b64, 'base64');
+  if (signingMessage.toString('hex') !== browserTransactionPayloadHashHex(transactionPayload, chainDiscriminant)) {
+    throw new Error('unsigned draft does not bind the signing message to the exact transaction payload');
   }
-  if (!detachedDraft.signing_message_b64) {
-    throw new Error('detached draft did not include signing_message_b64');
-  }
-  const detachedSignature = signEd25519(
-    Buffer.from(detachedDraft.signing_message_b64, 'base64'),
+  const detachedSignature = signEd25519(signingMessage, privateKey);
+  const detachedSubmit = await postContractCall({
+    baseUrl: toriiUrl,
+    networkId,
+    authority,
     privateKey,
-  );
-  const detachedSubmit = await postContractCall(toriiUrl, {
-    ...buildQuoteMintRequest(
+    body: {
       authority,
-      hubDeployment.namespace,
-      hubDeployment.contractId,
-      detachedDraft.creation_time_ms
-    ),
-    public_key_hex: publicKey.toString('hex').toUpperCase(),
-    signature_b64: detachedSignature.toString('base64'),
+      contract_address: hubDeployment.contractAddress,
+      entrypoint: 'main',
+      fee_payment: detachedDraft.operation_receipt.fee_payment,
+      creation_time_ms: detachedDraft.creation_time_ms,
+      transaction_payload_b64: detachedDraft.transaction_payload_b64,
+      public_key_hex: publicKey.toString('hex'),
+      signature_b64: detachedSignature.toString('base64'),
+    },
   });
-  if (!detachedSubmit.tx_hash_hex) {
-    throw new Error('detached submit did not return tx_hash_hex');
+  if (detachedSubmit.ok !== true || detachedSubmit.submitted !== true ||
+      detachedSubmit.contract_address !== hubDeployment.contractAddress ||
+      detachedSubmit.code_hash_hex !== hubDeployment.codeHashHex ||
+      detachedSubmit.abi_hash_hex !== hubDeployment.abiHashHex ||
+      detachedSubmit.operation_receipt?.tx_hash_hex !== detachedSubmit.tx_hash_hex ||
+      !/^[0-9a-f]{64}$/u.test(detachedSubmit.tx_hash_hex)) {
+    throw new Error('detached submit did not confirm the signed deployment and transaction hash');
   }
   const detachedStatus = await ensureApplied(client, detachedSubmit.tx_hash_hex, 'detached submit');
-
-  const scaffoldDraft = await postContractCall(
-    toriiUrl,
-    buildQuoteMintRequest(
-      authority,
-      hubDeployment.namespace,
-      hubDeployment.contractId,
-      detachedDraft.creation_time_ms + 1
-    ),
-  );
-  const scaffoldB64 = scaffoldDraft.transaction_scaffold_b64 || scaffoldDraft.signed_transaction_b64;
-  if (!scaffoldB64) {
-    throw new Error('scaffold draft did not include transaction_scaffold_b64 or signed_transaction_b64');
-  }
-  const resignedTransaction = resignSignedTransaction(Buffer.from(scaffoldB64, 'base64'), privateKey);
-  const scaffoldSubmit = await submitSignedTransaction(client, resignedTransaction, {
-    waitForCommit: true,
-    pollIntervalMs: 250,
-    timeoutMs: 15_000,
-  });
-  const scaffoldHash = String(scaffoldSubmit.hash);
-  const scaffoldStatus = await ensureApplied(client, scaffoldHash, 'scaffold submit');
 
   process.stdout.write('Local Torii draft signing verification\n');
   process.stdout.write(`Client config: ${clientConfigPath}\n`);
   process.stdout.write(`Torii URL: ${toriiUrl}\n`);
   process.stdout.write(`Authority: ${authority}\n`);
-  process.stdout.write(`Namespace: ${hubDeployment.namespace}\n`);
-  process.stdout.write(`n3x contract id: ${hubDeployment.contractId}\n`);
+  process.stdout.write(`Dataspace alias: ${hubDeployment.dataspaceAlias}\n`);
+  process.stdout.write(`Dataspace ID: ${hubDeployment.dataspaceId}\n`);
+  process.stdout.write(`n3x contract alias: ${hubDeployment.contractAlias}\n`);
+  process.stdout.write(`n3x contract address: ${hubDeployment.contractAddress}\n`);
+  process.stdout.write(`n3x code hash: ${hubDeployment.codeHashHex}\n`);
+  process.stdout.write(`n3x ABI hash: ${hubDeployment.abiHashHex}\n`);
   process.stdout.write(`Detached submit hash: ${detachedSubmit.tx_hash_hex}\n`);
   process.stdout.write(`Detached submit status: ${detachedStatus}\n`);
-  process.stdout.write(`Scaffold submit hash: ${scaffoldHash}\n`);
-  process.stdout.write(`Scaffold submit status: ${scaffoldStatus}\n`);
 };
 
 await main();

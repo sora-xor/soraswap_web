@@ -1,0 +1,1 @@
+function t(e,r="proposalId"){if(typeof e!="string"||!/^[0-9a-f]{64}$/u.test(e)||/^0+$/u.test(e))throw new TypeError(`${r} must be nonzero exact lowercase 32-byte hex`);return e}function o(e){return t(e,"proposalNonce")}export{t as a,o as b};

@@ -49,6 +49,7 @@ node_modules/
 # Local IPFS / diagnostics
 /.ipfs/
 /ipfs-build/
+/artifacts/sorafs-*/
 /tmp/
 /tmp_*/
 /reports/
@@ -58,6 +59,7 @@ node_modules/
 .eslintcache
 .stylelintcache
 /.cache/
+/.parcel-cache/
 
 # Playwright / screenshots
 /.playwright-cli/
@@ -65,4 +67,3 @@ node_modules/
 /blob-report/
 /test-results/
 /playwright/.cache/
-

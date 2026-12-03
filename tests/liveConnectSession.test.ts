@@ -1,157 +1,258 @@
-import { effectScope, ref } from 'vue';
+import { buildCanonicalJsonRequest } from '@iroha/iroha-js/canonical-request';
+import { browserTransactionPayloadHashHex } from '@iroha/iroha-js/browser';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import type { BrowserConnectAppSession, BrowserConnectApproval } from '@iroha/iroha-js/connect-browser';
+import { effectScope, ref } from 'vue';
+import {
+  createConnectSessionPreview,
+  NetworkId,
+  type BrowserConnectApproval,
+  type BrowserConnectAppSession
+} from '@iroha/iroha-js/connect-browser';
 import { useLiveConnectSession } from '@/composables/useLiveConnectSession';
-import { openConnectAppSession } from '@/services/connect';
-import { makePreview, makeResponse, TORII_URL } from './fixtures/connect';
+import {
+  createConnectAppSession,
+  createConnectCanonicalRequestAuth,
+  retireConnectSession,
+  TORII_CANONICAL_REQUEST_DOMAIN_TAG,
+  type RegisteredConnectSession
+} from '@/services/connect';
+import { permissionBytes } from './fixtures/connect';
 
-vi.mock('@/services/connect', () => ({ openConnectAppSession: vi.fn() }));
+vi.mock('@iroha/iroha-js/canonical-request', { spy: true });
 
+vi.mock('@/services/connect', async (original) => ({
+  ...(await original<typeof import('@/services/connect')>()),
+  createConnectAppSession: vi.fn(),
+  createConnectCanonicalRequestAuth: vi.fn(),
+  retireConnectSession: vi.fn(async () => {})
+}));
+const networkId = NetworkId.parse(
+  'hash:5C3E66C94E079079FF4FC46F59810B9C4EC7B2646DD45CE937831C0FDCE20C9B#44D9'
+);
+const node = 'https://taira.sora.org';
 const scopes: ReturnType<typeof effectScope>[] = [];
-afterEach(() => { scopes.splice(0).forEach((scope) => scope.stop()); vi.resetAllMocks(); });
+afterEach(() => {
+  scopes.splice(0).forEach((scope) => scope.stop());
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
 
-const deferred = <T>() => {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: Error) => void;
-  const promise = new Promise<T>((accept, deny) => { resolve = accept; reject = deny; });
-  return { promise, resolve, reject };
-};
-
-const approved: BrowserConnectApproval = {
-  accountId: 'approved-account', signingPublicKey: new Uint8Array(32).fill(0x11),
-  walletPublicKey: new Uint8Array(32).fill(0x22), signature: new Uint8Array(64).fill(0x33)
-};
-
-const sdkSession = () => {
-  const approval = deferred<BrowserConnectApproval>();
-  const socket = Object.assign(new EventTarget(), { readyState: 1 });
+function register() {
+  const preview = createConnectSessionPreview({ networkId, node });
+  const sid = preview.sidBase64Url;
+  const wallet_uri = preview.walletUri;
+  return {
+    sdkPreview: preview,
+    sdkResponse: {
+      sid,
+      wallet_uri,
+      app_uri: preview.appUri,
+      network_id: networkId.toString(),
+      token_management: 'management',
+      app_pk: 'pk',
+      nonce: 'nonce',
+      token_app: 'app',
+      token_wallet: 'wallet',
+      token_relay: 'relay'
+    },
+    preview: {
+      sid,
+      walletUri: wallet_uri,
+      publicKeyHex: '11',
+      wsUrl: preview.wsUrl,
+      createdAt: preview.createdAt
+    },
+    response: { sid, wallet_uri }
+  } satisfies RegisteredConnectSession;
+}
+function makeSession() {
+  let approve!: (value: BrowserConnectApproval) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<BrowserConnectApproval>((resolve, fail) => {
+    approve = resolve;
+    reject = fail;
+  });
+  const socket = Object.assign(new EventTarget(), { readyState: 1, close: vi.fn() });
   const session = {
-    socket: socket as WebSocket,
-    waitForApproval: vi.fn(() => approval.promise),
-    signRaw: vi.fn<BrowserConnectAppSession['signRaw']>().mockResolvedValue(new Uint8Array(64).fill(0x44)),
-    signTransaction: vi.fn<BrowserConnectAppSession['signTransaction']>().mockResolvedValue(new Uint8Array(64).fill(0x55)),
-    close: vi.fn(() => { socket.dispatchEvent(new Event('close')); }),
-    approvedAccountId: null
+    socket: socket as unknown as WebSocket,
+    waitForApproval: () => promise,
+    accountSigningKey: vi.fn(),
+    approvedAccountId: null,
+    signRaw: vi.fn(),
+    signTransaction: vi.fn(),
+    close: vi.fn(async () => {})
   } satisfies BrowserConnectAppSession;
-  return { session, socket, approval };
-};
-
-const setup = () => {
+  vi.mocked(createConnectAppSession).mockReturnValueOnce(session);
+  return {
+    socket,
+    session,
+    reject,
+    approve: (permissions: Uint8Array) =>
+      approve({
+        networkId,
+        accountId: 'test-account',
+        signingPublicKey: new Uint8Array(32),
+        walletPublicKey: new Uint8Array(32),
+        signature: new Uint8Array(64),
+        permissionBytes: permissions
+      })
+  };
+}
+function setup() {
   const scope = effectScope();
   scopes.push(scope);
-  const endpoint = ref(TORII_URL);
-  const live = scope.run(() => useLiveConnectSession(endpoint, {
-    networkId: '', appName: 'SoraSwap', appUrl: 'https://app.example'
-  }))!;
-  const preview = makePreview();
-  const sdk = sdkSession();
-  vi.mocked(openConnectAppSession).mockReturnValueOnce(sdk.session);
-  live.start(preview, makeResponse(preview));
-  sdk.socket.dispatchEvent(new Event('open'));
-  return { live, endpoint, preview, scope, ...sdk };
-};
-
-describe('canonical Connect session adapter', () => {
-  test('requires verified approval and forwards exact raw and transaction bytes', async () => {
-    const { live, session, approval } = setup();
-    await expect(live.requestWalletSignature({ type: 'raw', domainTag: 'domain', bytesBase64: 'AP8=' })).rejects.toThrow('Approve');
-    approval.resolve(approved);
+  const endpoint = ref(node);
+  const live = scope.run(() =>
+    useLiveConnectSession(endpoint, { appName: 'Swap', appUrl: 'https://test.soraswap.org' })
+  )!;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () =>
+      Response.json({
+        schema_version: 1,
+        network_id: networkId.toString(),
+        network_prefix: 369,
+        allowed_signing: ['ed25519'],
+        default_signing: 'ed25519'
+      })
+    )
+  );
+  vi.mocked(createConnectCanonicalRequestAuth).mockResolvedValue({
+    authAccountId: 'test-account',
+    sign: vi.fn()
+  });
+  const wallet = makeSession();
+  const registered = register();
+  live.start(registered);
+  return { live, registered, scope, endpoint, ...wallet };
+}
+describe('wallet-signed Connect grants', () => {
+  test.each([
+    ['account only', Uint8Array.of(0), false, false],
+    ['empty', permissionBytes([]), false, false],
+    ['transaction only', permissionBytes(['sign_transaction']), true, false],
+    ['wrong resource', permissionBytes(['sign_raw'], ['other']), false, false],
+    [
+      'canonical HTTP only',
+      permissionBytes(['sign_raw'], [TORII_CANONICAL_REQUEST_DOMAIN_TAG]),
+      false,
+      true
+    ],
+    [
+      'swap',
+      permissionBytes(['sign_raw', 'sign_transaction'], [TORII_CANONICAL_REQUEST_DOMAIN_TAG]),
+      true,
+      true
+    ]
+  ] as const)('%s', async (_label, bytes, canSign, canAuthorize) => {
+    const { live, approve, session } = setup();
+    approve(bytes);
     await vi.waitFor(() => expect(live.state.phase).toBe('approved'));
-    expect(live.state.signingPublicKeyHex).toBe('11'.repeat(32));
-    expect(live.state.approvalVerified).toBe(true);
+    expect(live.state).toMatchObject({
+      approvedAccountId: 'test-account',
+      canSignTransactions: canSign,
+      canAuthorizeTorii: canAuthorize
+    });
+    if (!canSign)
+      await expect(live.signPreparedTransaction({}, 'test-account')).rejects.toThrow('not ready');
+    if (!canAuthorize)
+      await expect(
+        live.postCanonicalJson({ path: '/v1/contracts/view', authority: 'test-account', body: {} })
+      ).rejects.toThrow('not ready');
+    expect(session.signRaw).not.toHaveBeenCalled();
+    expect(session.signTransaction).not.toHaveBeenCalled();
+  });
+  test('blocks overlapping requests and binds signing to the live approved authority', async () => {
+    const { live, approve, session, socket } = setup();
+    approve(permissionBytes(['sign_transaction']));
+    await vi.waitFor(() => expect(live.state.canSignTransactions).toBe(true));
+    const payload = Uint8Array.of(1, 2, 3);
+    const draft = {
+      transaction_payload_b64: Buffer.from(payload).toString('base64'),
+      signing_message_b64: Buffer.from(browserTransactionPayloadHashHex(payload, 369), 'hex').toString('base64')
+    };
+    await expect(live.signPreparedTransaction(draft, 'someone-else')).rejects.toThrow('authorized by');
+    let reject!: (err: Error) => void;
+    session.signTransaction.mockReturnValueOnce(new Promise((_resolve, fail) => { reject = fail; }));
+    const signing = live.signPreparedTransaction(draft, 'test-account');
+    expect(session.signTransaction).toHaveBeenCalledWith(payload);
+    await expect(live.signPreparedTransaction(draft, 'test-account')).rejects.toThrow('in flight');
+    socket.dispatchEvent(new Event('close'));
+    reject(new Error('disconnected'));
+    await expect(signing).rejects.toThrow('disconnected');
+    expect(live.state).toMatchObject({pendingRequest: false, approvedAccountId: null});
+  });
 
-    const raw = await live.requestWalletSignature({ type: 'raw', domainTag: 'domain', bytesBase64: 'AP8=' });
-    expect(session.signRaw).toHaveBeenCalledWith('domain', new Uint8Array([0, 255]));
-    expect(raw.signatureHex).toBe('44'.repeat(64));
-    expect(Buffer.from(raw.signatureBase64, 'base64')).toEqual(Buffer.alloc(64, 0x44));
-    await live.requestWalletSignature({ type: 'tx', txBytesBase64: 'qrvM' });
-    expect(session.signTransaction).toHaveBeenCalledWith(new Uint8Array([0xaa, 0xbb, 0xcc]));
+  test('discards a canonical request cancelled while the wallet is signing', async () => {
+    const { live, approve } = setup();
+    approve(permissionBytes(['sign_raw'], [TORII_CANONICAL_REQUEST_DOMAIN_TAG]));
+    await vi.waitFor(() => expect(live.state.canAuthorizeTorii).toBe(true));
+    const controller = new AbortController();
+    let finish!: (request: Awaited<ReturnType<typeof buildCanonicalJsonRequest>>) => void;
+    vi.mocked(buildCanonicalJsonRequest).mockImplementationOnce(() =>
+      new Promise((resolve) => { finish = resolve; })
+    );
+    const post = live.postCanonicalJson({
+      path: '/v1/contracts/call',
+      authority: 'test-account',
+      body: {},
+      signal: controller.signal
+    });
+    controller.abort();
+    finish({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    } as Awaited<ReturnType<typeof buildCanonicalJsonRequest>>);
+    await expect(post).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetch).not.toHaveBeenCalled();
     expect(live.state.pendingRequest).toBe(false);
   });
 
-  test('revokes approval and signing eligibility when the socket closes', async () => {
-    const { live, socket, approval } = setup();
-    approval.resolve(approved);
-    await vi.waitFor(() => expect(live.state.phase).toBe('approved'));
-    socket.dispatchEvent(new Event('close'));
-    expect(live.state.phase).toBe('closed');
+  test('rejects malformed or trailing authenticated permission bytes', async () => {
+    const { live, approve } = setup();
+    approve(Uint8Array.of(0, 255));
+    await vi.waitFor(() => expect(live.state.phase).toBe('error'));
     expect(live.state.approvedAccountId).toBeNull();
-    expect(live.state.signingPublicKeyHex).toBeNull();
-    expect(live.state.approvalVerified).toBe(false);
-    await expect(live.requestWalletSignature({ type: 'tx', txBytesBase64: 'AA==' })).rejects.toThrow('Approve');
   });
-
-  test('ignores approval and socket events from a replaced session', async () => {
-    const { live, socket, approval } = setup();
-    const replacement = sdkSession();
-    vi.mocked(openConnectAppSession).mockReturnValueOnce(replacement.session);
-    const nextPreview = makePreview();
-    live.start(nextPreview, makeResponse(nextPreview));
-    replacement.socket.dispatchEvent(new Event('open'));
-    approval.resolve(approved);
+  test('keeps transaction and account consent if the separate Torii signer is unavailable', async () => {
+    const { live, approve } = setup();
+    vi.mocked(createConnectCanonicalRequestAuth).mockRejectedValueOnce(
+      new Error('SIGNING_KEY_REQUIRED')
+    );
+    approve(permissionBytes(['sign_raw', 'sign_transaction']));
+    await vi.waitFor(() => expect(live.state.phase).toBe('approved'));
+    expect(live.state).toMatchObject({
+      canSignTransactions: true,
+      canAuthorizeTorii: false,
+      lastError: 'SIGNING_KEY_REQUIRED'
+    });
+  });
+  test('revokes grants on close and ignores a later approval', async () => {
+    const { live, approve, socket } = setup();
     socket.dispatchEvent(new Event('close'));
+    approve(permissionBytes(['sign_transaction']));
     await Promise.resolve();
-    expect(live.state.sessionId).toBe(nextPreview.sid);
-    expect(live.state.phase).toBe('awaiting_approval');
-    expect(live.state.approvedAccountId).toBeNull();
+    expect(live.state).toMatchObject({
+      phase: 'closed',
+      approvedAccountId: null,
+      canSignTransactions: false
+    });
   });
-
-  test('does not accept an approval that resolves after the socket closes', async () => {
-    const { live, socket, approval } = setup();
+  test('retires the replaced session, ignores its events, and closes on disposal', async () => {
+    const { live, registered, socket, session, approve, scope } = setup();
+    const next = makeSession();
+    const replacement = register();
+    live.start(replacement);
+    approve(permissionBytes(['sign_transaction']));
     socket.dispatchEvent(new Event('close'));
-    approval.resolve(approved);
-    await Promise.resolve();
-    expect(live.state.phase).toBe('closed');
-    expect(live.state.approvedAccountId).toBeNull();
-  });
-
-  test('blocks overlapping requests and discards signatures from an invalidated session', async () => {
-    const { live, session, approval, endpoint } = setup();
-    approval.resolve(approved);
+    next.approve(Uint8Array.of(0));
     await vi.waitFor(() => expect(live.state.phase).toBe('approved'));
-    const signing = deferred<Uint8Array>();
-    session.signRaw.mockReturnValueOnce(signing.promise);
-    const request = { type: 'raw' as const, domainTag: 'domain', bytesBase64: 'AA==' };
-    const pending = live.requestWalletSignature(request);
-    await expect(live.requestWalletSignature(request)).rejects.toThrow('already in flight');
-    endpoint.value = 'https://another.example';
-    expect(session.close).toHaveBeenCalledWith('runtime settings changed');
-    signing.resolve(new Uint8Array(64));
-    await expect(pending).rejects.toThrow('session changed');
-    expect(live.state.pendingRequest).toBe(false);
-  });
-
-  test('rejects signatures and new requests as soon as the socket starts closing', async () => {
-    const { live, session, socket, approval } = setup();
-    approval.resolve(approved);
-    await vi.waitFor(() => expect(live.state.phase).toBe('approved'));
-    const signing = deferred<Uint8Array>();
-    session.signRaw.mockReturnValueOnce(signing.promise);
-    const request = { type: 'raw' as const, domainTag: 'domain', bytesBase64: 'AA==' };
-    const pending = live.requestWalletSignature(request);
-    socket.readyState = 2;
-    signing.resolve(new Uint8Array(64));
-    await expect(pending).rejects.toThrow('session changed');
-    await expect(live.requestWalletSignature(request)).rejects.toThrow('Approve');
-    expect(session.signRaw).toHaveBeenCalledTimes(1);
-    expect(live.state.pendingRequest).toBe(false);
-  });
-
-  test('reports rejection, clears failed signature requests, and closes on disposal', async () => {
-    const first = setup();
-    first.approval.reject(new Error('identity inspection failed'));
-    await vi.waitFor(() => expect(first.live.state.phase).toBe('error'));
-    expect(first.live.state.lastError).toBe('identity inspection failed');
-    expect(first.live.state.approvalVerified).toBe(false);
-
-    const second = setup();
-    second.approval.resolve(approved);
-    await vi.waitFor(() => expect(second.live.state.phase).toBe('approved'));
-    second.session.signRaw.mockRejectedValueOnce(new Error('wallet declined'));
-    await expect(second.live.requestWalletSignature({ type: 'raw', domainTag: 'domain', bytesBase64: 'AA==' })).rejects.toThrow('wallet declined');
-    expect(second.live.state.pendingRequest).toBe(false);
-    second.scope.stop();
-    expect(second.session.close).toHaveBeenCalledWith('connect view disposed');
-    expect(second.live.state.phase).toBe('closed');
+    expect(live.state.sessionId).toBe(replacement.preview.sid);
+    expect(live.state.canSignTransactions).toBe(false);
+    expect(session.close).toHaveBeenCalledOnce();
+    expect(retireConnectSession).toHaveBeenCalledWith(node, registered);
+    scope.stop();
+    await vi.waitFor(() => expect(retireConnectSession).toHaveBeenCalledWith(node, replacement));
   });
 });

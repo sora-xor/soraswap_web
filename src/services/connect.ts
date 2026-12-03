@@ -1,33 +1,39 @@
 import {
-  buildConnectTokenProtocol as buildConnectTokenProtocolBase,
-  buildConnectWebSocketUrl as buildConnectWebSocketUrlBase,
-  createConnectAppSession,
-  createConnectSessionPreview,
   NetworkId,
-  openConnectWebSocket as openConnectWebSocketBase,
+  TORII_CANONICAL_REQUEST_DOMAIN_TAG,
+  createConnectAppSession,
+  createConnectCanonicalRequestAuth,
+  createConnectSessionPreview,
+  deleteConnectSession,
   registerConnectSession as registerConnectSessionBase,
-  toBase64Url,
-  toHex,
+  resolveConnectLaunchUriForProtocol,
+  toHex
 } from '@iroha/iroha-js/connect-browser';
-import { ToriiBrowserClient } from '@iroha/iroha-js/torii-browser';
+import type {
+  BrowserConnectSessionPreview,
+  BrowserConnectSessionResponse
+} from '@iroha/iroha-js/connect-browser';
 import type { ConnectPreview, ConnectSessionResponse } from '@/types';
 
-export { toBase64Url };
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const normalizeOptionalUri = (value: string | null | undefined) => {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : null;
+export {
+  createConnectAppSession,
+  createConnectCanonicalRequestAuth,
+  TORII_CANONICAL_REQUEST_DOMAIN_TAG,
+  toHex
 };
 
-const assertConnectToriiUrl = (value: string) => {
-  const url = new URL(value);
-  if (value.trim() !== value || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
-    throw new Error('Wallet pairing requires an HTTPS Torii URL without credentials, query parameters, or a fragment. Configure it in More.');
-  }
-};
+export const SORASWAP_CONNECT_PERMISSIONS = Object.freeze({
+  methods: Object.freeze(['sign_transaction', 'sign_raw'] as const),
+  events: Object.freeze([] as const),
+  resources: Object.freeze([TORII_CANONICAL_REQUEST_DOMAIN_TAG] as const)
+});
+
+export interface RegisteredConnectSession {
+  preview: ConnectPreview;
+  response: ConnectSessionResponse;
+  sdkPreview: BrowserConnectSessionPreview;
+  sdkResponse: BrowserConnectSessionResponse;
+}
 
 export const shouldAllowInsecureConnectWebSocket = (baseUrl: string) => {
   try {
@@ -40,132 +46,49 @@ export const shouldAllowInsecureConnectWebSocket = (baseUrl: string) => {
   }
 };
 
-export const buildConnectWebSocketUrl = (
-  baseUrl: string,
-  sid: string,
-  role: 'app' | 'wallet'
-) => buildConnectWebSocketUrlBase(baseUrl, sid, role);
+const toAppPreview = (preview: BrowserConnectSessionPreview): ConnectPreview => ({
+  sid: preview.sidBase64Url,
+  publicKeyHex: toHex(preview.appKeyPair.publicKey),
+  walletUri: preview.walletUri,
+  wsUrl: preview.wsUrl,
+  createdAt: preview.createdAt
+});
 
-export const createConnectPreview = async (
+const toAppSessionResponse = (
+  response: BrowserConnectSessionResponse
+): ConnectSessionResponse => ({
+  sid: response.sid,
+  wallet_uri: response.wallet_uri
+});
+
+export const createRegisteredConnectSession = async (
   toriiUrl: string,
-  expectedNetworkId = ''
-): Promise<ConnectPreview> => {
-  assertConnectToriiUrl(toriiUrl);
-  // A chain label is not a signing identity. Cross-check the endpoint's exact
-  // genesis hash and, when configured, require the application's network pin.
-  const expected = expectedNetworkId.trim() ? NetworkId.parse(expectedNetworkId.trim()) : null;
-  const torii = new ToriiBrowserClient(toriiUrl, { timeoutMs: 15000 });
-  const capabilities = await torii.getAccountCapabilities();
-  const networkId = NetworkId.parse(capabilities.network_id);
-  const genesis = await torii.getExplorerBlock(1);
-  if (!isRecord(genesis)
-    || genesis.height !== 1 || genesis.prev_block_hash !== null || genesis.hash !== networkId.toString()) {
-    throw new Error('Torii network identity does not match its genesis block.');
+  networkIdLiteral: string
+): Promise<RegisteredConnectSession> => {
+  const endpoint = new URL(toriiUrl);
+  if (toriiUrl.trim() !== toriiUrl || endpoint.username || endpoint.password ||
+      endpoint.search || endpoint.hash || endpoint.pathname !== '/') {
+    throw new Error('Wallet pairing requires a Torii origin without credentials, path, query, or fragment.');
   }
-  if (expected && !expected.equals(networkId)) {
-    throw new Error('Torii network identity does not match the configured Connect network pin.');
+  if (endpoint.protocol !== 'https:' && !shouldAllowInsecureConnectWebSocket(toriiUrl)) {
+    throw new Error('Connect requires HTTPS for public Torii endpoints.');
   }
-  const preview = createConnectSessionPreview({
-    networkId,
-    node: toriiUrl,
-  });
-
+  const networkId = NetworkId.parse(networkIdLiteral);
+  const node = endpoint.origin;
+  const sdkPreview = createConnectSessionPreview({ networkId, node });
+  const sdkResponse = await registerConnectSessionBase(node, sdkPreview, { node });
   return {
-    networkId: networkId.toString(),
-    node: preview.node,
-    sid: preview.sidBase64Url,
-    sidBytesHex: toHex(preview.sidBytes),
-    nonceHex: toHex(preview.nonce),
-    privateKeyHex: toHex(preview.appKeyPair.privateKey),
-    publicKeyHex: toHex(preview.appKeyPair.publicKey),
-    walletUri: preview.walletUri,
-    appUri: preview.appUri,
-    wsUrl: preview.wsUrl,
-    createdAt: preview.createdAt,
+    preview: toAppPreview(sdkPreview),
+    response: toAppSessionResponse(sdkResponse),
+    sdkPreview,
+    sdkResponse
   };
 };
 
-const fromHex = (value: string) => {
-  if (!/^(?:[0-9a-f]{2})+$/i.test(value)) throw new Error('Invalid Connect preview bytes.');
-  return Uint8Array.from(value.match(/../g)!, (pair) => Number.parseInt(pair, 16));
-};
+export const resolveWalletConnectLaunchUri = (
+  preview: Pick<ConnectPreview, 'walletUri'> | null,
+  session: Pick<ConnectSessionResponse, 'wallet_uri'> | null
+) => resolveConnectLaunchUriForProtocol('wallet', preview, session, 'fearless');
 
-export const toSdkConnectPreview = (preview: ConnectPreview) => {
-  // Reconstruct the opaque NetworkId outside Vue's reactive proxy graph.
-  const canonical = createConnectSessionPreview({
-    networkId: NetworkId.parse(preview.networkId),
-    node: preview.node,
-    nonce: fromHex(preview.nonceHex),
-    appKeyPair: {
-      privateKey: fromHex(preview.privateKeyHex),
-      publicKey: fromHex(preview.publicKeyHex)
-    }
-  });
-  if (canonical.sidBase64Url !== preview.sid || toHex(canonical.sidBytes) !== preview.sidBytesHex) {
-    throw new Error('Connect preview identity has changed. Create a new session.');
-  }
-  return canonical;
-};
-
-export const registerConnectSession = async (
-  toriiUrl: string,
-  preview: ConnectPreview
-): Promise<ConnectSessionResponse> => {
-  assertConnectToriiUrl(toriiUrl);
-  return registerConnectSessionBase(toriiUrl, toSdkConnectPreview(preview), { node: preview.node });
-};
-
-export const openConnectAppSession = (
-  toriiUrl: string,
-  preview: ConnectPreview,
-  session: ConnectSessionResponse,
-  appMeta: { name: string; url: string | null }
-) => {
-  assertConnectToriiUrl(toriiUrl);
-  const sdkPreview = toSdkConnectPreview(preview);
-  if (session.sid !== preview.sid || session.network_id !== preview.networkId
-    || session.app_pk !== toBase64Url(sdkPreview.appKeyPair.publicKey)
-    || session.nonce !== toBase64Url(sdkPreview.nonce)) {
-    throw new Error('Connect session does not match the registered preview.');
-  }
-  const torii = new ToriiBrowserClient(toriiUrl, {
-    networkId: sdkPreview.networkId,
-    timeoutMs: 15000
-  });
-  return createConnectAppSession({
-    baseUrl: toriiUrl,
-    preview: sdkPreview,
-    session,
-    appMeta,
-    permissions: { methods: ['sign_transaction', 'sign_raw'], events: [], resources: null },
-    inspectAccountIdentity: (accountId, options) => torii.inspectAccountIdentity(accountId, options),
-    allowInsecure: shouldAllowInsecureConnectWebSocket(toriiUrl)
-  });
-};
-
-export const buildConnectTokenProtocol = (token: string) => buildConnectTokenProtocolBase(token);
-
-export const resolveConnectLaunchUri = (
-  role: 'wallet' | 'app',
-  preview: Pick<ConnectPreview, 'walletUri' | 'appUri'> | null,
-  session: Pick<ConnectSessionResponse, 'wallet_uri' | 'app_uri'> | null
-) => {
-  const canonical =
-    role === 'wallet'
-      ? normalizeOptionalUri(session?.wallet_uri)
-      : normalizeOptionalUri(session?.app_uri);
-  if (canonical) return canonical;
-  return role === 'wallet'
-    ? normalizeOptionalUri(preview?.walletUri) || ''
-    : normalizeOptionalUri(preview?.appUri) || '';
-};
-
-export const openConnectWebSocket = (
-  baseUrl: string,
-  sid: string,
-  token: string,
-  role: 'app' | 'wallet'
-) =>
-  openConnectWebSocketBase(baseUrl, sid, token, role, {
-    allowInsecure: shouldAllowInsecureConnectWebSocket(baseUrl),
-  });
+export const retireConnectSession = (baseUrl: string, session: RegisteredConnectSession) =>
+  deleteConnectSession(baseUrl, session.sdkResponse.sid, { tokenManagement: session.sdkResponse.token_management });

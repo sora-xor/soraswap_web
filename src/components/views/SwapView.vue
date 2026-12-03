@@ -1,34 +1,39 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import ExecutionInspector from '@/components/ExecutionInspector.vue';
 import { Icons } from '@/components/ui/Icons';
 import { DEFAULT_SWAP_TOKENS, TOKEN_ASSET_ALIASES, TOKEN_SYMBOLS } from '@/data/soraswap';
 import {
-  extractAssetDefinitionSelector,
   resolveAssetDefinitionMetadata,
   resolveTokenAssetMetadata,
   type TokenAssetMetadata
 } from '@/services/assets';
-import { formatBaseUnits, scaleDecimalToBaseUnits } from '@/services/amounts';
 import {
-  LIVE_CONTRACT_CALL_GAS_LIMIT,
+  canonicalizeInteger,
+  canonicalizeQuantity,
+  floorQuantityByRatio,
+  isPositiveQuantity,
+  quantityToScaledInteger
+} from '@/services/amounts';
+import {
+  createAuthorityFeePayment,
   fetchDlmmMirrorState,
   fetchDlmmPoolConfig,
   prepareContractCallDraft,
   quoteDlmmActiveBin
 } from '@/services/contracts';
 import { formatNumber } from '@/services/format';
-import { buildDlmmAddLiquidityIntent, buildSwapIntent } from '@/services/intents';
+import { buildDlmmAddLiquidityIntent, buildSwapIntent, type PerpsSwapIntentInput } from '@/services/intents';
+import { createLatestRequestGate } from '@/services/latestRequest';
 import {
   loadOptionSeries,
   loadOptionTickets,
   loadPerpsPositions
 } from '@/services/liveSoraswap';
-import { resolveContractAliasForRole } from '@/services/registry';
 import {
-  fetchLatestSoraSwapOracleAttestation,
-  type SoraSwapOracleAttestation
-} from '@/services/soracles';
+  getContractRoleRegistryStatus,
+  type ContractRole
+} from '@/services/registry';
 import type {
   AccountAssetItem,
   ContractCallDraftRequest,
@@ -39,6 +44,8 @@ import type {
   LiveOptionSeries,
   LiveOptionTicket,
   LivePerpsPosition,
+  PipelineStatusOutcome,
+  ToriiCanonicalJsonPost,
   TradeMode
 } from '@/types';
 
@@ -49,8 +56,7 @@ type RecentPair = { from: TokenSymbol; to: TokenSymbol };
 interface TokenBalanceDetail {
   token: TokenSymbol;
   metadata: TokenAssetMetadata | null;
-  rawQuantity: string;
-  displayQuantity: string;
+  quantity: string;
   formattedQuantity: string;
   sortableQuantity: number;
   scale: number | null;
@@ -62,9 +68,6 @@ const STORAGE_KEYS = {
   recentPairs: 'soraswap.recentPairs',
   tradeMode: 'soraswap.tradeMode'
 } as const;
-
-const makeUiName = (prefix: string) =>
-  `${prefix}_${new Date().toISOString().replace(/\D/gu, '').slice(0, 14)}`;
 
 const readStoredJson = <T,>(key: string, fallback: T): T => {
   if (typeof window === 'undefined') return fallback;
@@ -90,16 +93,16 @@ const props = defineProps<{
   payToken?: string;
   receiveToken?: string;
   writeGateReason: string;
-  contractsTotal: number;
   toriiUrl: string;
-  dataspace: string;
+  networkId: string | null;
   authorityAccountId: string | null;
   connectReady: boolean;
   walletAssets: AccountAssetItem[];
+  postCanonicalJson: ToriiCanonicalJsonPost;
   submitDraftViaConnect: (input: {
     request: ContractCallDraftRequest;
     draft: ContractCallResponse;
-    domainTag: string;
+    signal: AbortSignal;
   }) => Promise<ContractCallSubmitResult>;
 }>();
 
@@ -107,6 +110,14 @@ const emit = defineEmits<{
   (e: 'update-route', payload: { swapFrom: string; swapTo: string; replace?: boolean }): void;
   (e: 'open-connect'): void;
 }>();
+
+const TRADE_MODE_ROLE: Record<TradeMode, ContractRole> = {
+  Spot: 'spotPool',
+  Perps: 'perpsEngine',
+  Options: 'optionsFactory'
+};
+const getModeRegistryStatus = (tradeMode: TradeMode) =>
+  getContractRoleRegistryStatus(TRADE_MODE_ROLE[tradeMode], props.networkId);
 
 const tokens = [...TOKEN_SYMBOLS] as TokenSymbol[];
 const tokenAliasSymbols = tokens.filter((token) => Boolean(TOKEN_ASSET_ALIASES[token]));
@@ -124,6 +135,20 @@ const resolveStoredMode = () => {
 const payToken = ref<TokenSymbol>(resolveToken(props.payToken, DEFAULT_SWAP_TOKENS.pay));
 const receiveToken = ref<TokenSymbol>(resolveToken(props.receiveToken, DEFAULT_SWAP_TOKENS.receive));
 const mode = ref<TradeMode>(resolveStoredMode());
+const spotAction = ref<'swap' | 'liquidity'>('swap');
+const addingLiquidity = computed(() => mode.value === 'Spot' && spotAction.value === 'liquidity');
+const positionId = ref('ui_lp_' + Date.now());
+const liquidityBin = ref('');
+const baseDeposit = ref('1');
+const quoteDeposit = ref('1');
+const minimumShares = ref('1');
+const activeMutationStatus = computed(() => {
+  const status = getModeRegistryStatus(mode.value);
+  if (status.ready && mode.value === 'Spot' && spotAction.value === 'swap') {
+    return getContractRoleRegistryStatus('spotRouter', props.networkId);
+  }
+  return status;
+});
 const amountIn = ref('100');
 const slippage = ref('0.50');
 const perpsDirection = ref<'Long' | 'Short'>('Long');
@@ -137,8 +162,6 @@ const optionsAction = ref<'buyShout' | 'buyOutperformance' | 'exerciseShout' | '
 const optionsSeriesId = ref('');
 const optionsTicketId = ref('');
 const optionsContracts = ref('1');
-const optionsPayout = ref('0');
-const resolvedOracleAttestation = ref<SoraSwapOracleAttestation | null>(null);
 const pickerTarget = ref<PickerTarget>(null);
 const pickerSearch = ref('');
 const favoriteTokens = ref<TokenSymbol[]>(
@@ -160,22 +183,7 @@ const submitError = ref<string | null>(null);
 const submitResponseJson = ref('');
 const submitPipelineJson = ref('');
 const submitPipelineNote = ref('');
-const liquidityPositionId = ref(makeUiName('ui_lp'));
-const liquidityBinId = ref('');
-const liquidityBaseAmount = ref('1');
-const liquidityQuoteAmount = ref('1');
-const liquidityMinSharesOut = ref('1');
-const liquidityIntentJson = ref('');
-const liquidityDraftBusy = ref(false);
-const liquidityDraftError = ref<string | null>(null);
-const liquidityDraftResponseJson = ref('');
-const liquidityDraftRequest = ref<ContractCallDraftRequest | null>(null);
-const liquidityDraftResponse = ref<ContractCallResponse | null>(null);
-const liquiditySubmitBusy = ref(false);
-const liquiditySubmitError = ref<string | null>(null);
-const liquiditySubmitResponseJson = ref('');
-const liquiditySubmitPipelineJson = ref('');
-const liquiditySubmitPipelineNote = ref('');
+const submitPipelineOutcome = ref<PipelineStatusOutcome | null>(null);
 const tokenMetadataLoaded = ref(false);
 const tokenMetadata = ref<Record<string, TokenAssetMetadata | null>>(
   Object.fromEntries(tokens.map((token) => [token, null]))
@@ -183,27 +191,99 @@ const tokenMetadata = ref<Record<string, TokenAssetMetadata | null>>(
 const spotPoolConfig = ref<DlmmPoolConfig | null>(null);
 const spotMirrorState = ref<DlmmMirrorState | null>(null);
 const spotPoolConfigError = ref<string | null>(null);
-const spotQuoteBaseUnits = ref<string | null>(null);
+const spotQuoteQuantity = ref<string | null>(null);
 const spotQuoteError = ref<string | null>(null);
 const livePerpsPositions = ref<LivePerpsPosition[]>([]);
 const livePerpsError = ref<string | null>(null);
 const liveOptionSeries = ref<LiveOptionSeries[]>([]);
-const liveOptionsError = ref<string | null>(null);
+const optionSeriesError = ref<string | null>(null);
+const optionTicketsError = ref<string | null>(null);
+const liveOptionsError = computed(() => optionSeriesError.value || optionTicketsError.value);
 const liveOptionTickets = ref<LiveOptionTicket[]>([]);
 
 let tokenMetadataRequestId = 0;
 let spotPoolRequestId = 0;
 let spotQuoteRequestId = 0;
+let optionSeriesRequestId = 0;
+let optionTicketsRequestId = 0;
+let perpsPositionsRequestId = 0;
+const intentRequests = createLatestRequestGate();
+const draftRequests = createLatestRequestGate();
+const submitRequests = createLatestRequestGate();
+
+const createRemoteStateKey = (...parts: Array<string | null>) => JSON.stringify(parts);
+const approvedAuthorityAccountId = computed(() => props.authorityAccountId?.trim() || null);
+const configuredContractAddress = (role: ContractRole) => {
+  const status = getContractRoleRegistryStatus(role, props.networkId);
+  return status.ready ? status.contractAddress : null;
+};
+
+const spotPoolLoadContext = computed(() => {
+  const contractAddress = configuredContractAddress('spotPool');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, approvedAuthorityAccountId.value, contractAddress),
+    toriiUrl: props.toriiUrl,
+    authorityAccountId: approvedAuthorityAccountId.value,
+    contractAddress
+  };
+});
+
+const optionSeriesLoadContext = computed(() => {
+  const factoryContractAddress = configuredContractAddress('optionsFactory');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, factoryContractAddress),
+    toriiUrl: props.toriiUrl,
+    factoryContractAddress
+  };
+});
+
+const optionTicketsLoadContext = computed(() => {
+  const contractAddress = configuredContractAddress('optionsFactory');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, approvedAuthorityAccountId.value, contractAddress),
+    toriiUrl: props.toriiUrl,
+    authorityAccountId: approvedAuthorityAccountId.value,
+    contractAddress
+  };
+});
+
+const perpsPositionsLoadContext = computed(() => {
+  const contractAddress = configuredContractAddress('perpsEngine');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, approvedAuthorityAccountId.value, contractAddress),
+    toriiUrl: props.toriiUrl,
+    authorityAccountId: approvedAuthorityAccountId.value,
+    contractAddress
+  };
+});
+
+const spotQuoteLoadContext = computed(() => {
+  const contractAddress = configuredContractAddress('spotRouter');
+  return {
+    key: createRemoteStateKey(props.toriiUrl, approvedAuthorityAccountId.value, contractAddress),
+    toriiUrl: props.toriiUrl,
+    authorityAccountId: approvedAuthorityAccountId.value,
+    contractAddress
+  };
+});
+
+const executionContextKey = computed(() =>
+  createRemoteStateKey(
+    props.toriiUrl,
+    props.networkId,
+    approvedAuthorityAccountId.value,
+    configuredContractAddress('spotPool'),
+    configuredContractAddress('spotRouter'),
+    configuredContractAddress('perpsEngine'),
+    configuredContractAddress('optionsFactory')
+  )
+);
 
 const selectAlternateToken = (selected: TokenSymbol, source: readonly TokenSymbol[]) =>
   source.find((token) => token !== selected) || selected;
 
-const formatTokenQuantity = (rawQuantity: string, scale: number | null, digits = 4) => {
-  if (scale === null) {
-    return rawQuantity;
-  }
-  return formatNumber(formatBaseUnits(rawQuantity, scale), digits);
-};
+const formatTokenQuantity = (quantity: string, _scale: number | null, digits = 4) =>
+  formatNumber(quantity, digits);
 
 watch(
   () => props.toriiUrl,
@@ -213,6 +293,7 @@ watch(
     tokenMetadataLoaded.value = false;
 
     const nextMetadata = Object.fromEntries(tokens.map((token) => [token, null])) as Record<string, TokenAssetMetadata | null>;
+    tokenMetadata.value = nextMetadata;
     await Promise.all(
       tokenAliasSymbols.map(async (token) => {
         try {
@@ -231,29 +312,31 @@ watch(
 );
 
 watch(
-  [() => props.toriiUrl, () => props.authorityAccountId],
-  async ([nextToriiUrl, authorityAccountId]) => {
+  () => spotPoolLoadContext.value.key,
+  async () => {
+    const context = spotPoolLoadContext.value;
     const requestId = spotPoolRequestId + 1;
     spotPoolRequestId = requestId;
     spotPoolConfig.value = null;
     spotMirrorState.value = null;
     spotPoolConfigError.value = null;
 
-    if (!authorityAccountId) {
-      return;
-    }
-
-    const spotPoolContractAlias = resolveContractAliasForRole('spotPool');
-    if (!spotPoolContractAlias) {
-      spotPoolConfigError.value = 'No deployed spot pool alias is configured for this runtime.';
+    if (!context.authorityAccountId || !context.contractAddress) {
       return;
     }
 
     try {
-      const [config, mirrorState] = await Promise.all([
-        fetchDlmmPoolConfig(nextToriiUrl, authorityAccountId, spotPoolContractAlias),
-        fetchDlmmMirrorState(nextToriiUrl, authorityAccountId, spotPoolContractAlias)
-      ]);
+      const config = await fetchDlmmPoolConfig(
+        props.postCanonicalJson,
+        context.authorityAccountId,
+        context.contractAddress
+      );
+      if (requestId !== spotPoolRequestId) return;
+      const mirrorState = await fetchDlmmMirrorState(
+        props.postCanonicalJson,
+        context.authorityAccountId,
+        context.contractAddress
+      );
       if (requestId !== spotPoolRequestId) return;
       spotPoolConfig.value = config;
       spotMirrorState.value = mirrorState;
@@ -267,34 +350,88 @@ watch(
 );
 
 watch(
-  () => props.toriiUrl,
-  async (nextToriiUrl) => {
+  () => optionSeriesLoadContext.value.key,
+  async () => {
+    const context = optionSeriesLoadContext.value;
+    const requestId = optionSeriesRequestId + 1;
+    optionSeriesRequestId = requestId;
+    liveOptionSeries.value = [];
+    optionSeriesError.value = null;
+    optionsSeriesId.value = '';
+
+    if (!context.factoryContractAddress) {
+      return;
+    }
+
     try {
-      liveOptionSeries.value = await loadOptionSeries(nextToriiUrl);
+      const series = await loadOptionSeries(context.toriiUrl, context.factoryContractAddress);
+      if (requestId !== optionSeriesRequestId) return;
+      liveOptionSeries.value = series;
     } catch (caught) {
-      liveOptionsError.value = caught instanceof Error ? caught.message : String(caught);
+      if (requestId !== optionSeriesRequestId) return;
+      optionSeriesError.value = caught instanceof Error ? caught.message : String(caught);
     }
   },
   { immediate: true }
 );
 
 watch(
-  [() => props.toriiUrl, () => props.authorityAccountId],
-  async ([nextToriiUrl, authorityAccountId]) => {
-    if (!authorityAccountId) {
-      livePerpsPositions.value = [];
-      liveOptionTickets.value = [];
+  () => optionTicketsLoadContext.value.key,
+  async () => {
+    const context = optionTicketsLoadContext.value;
+    const requestId = optionTicketsRequestId + 1;
+    optionTicketsRequestId = requestId;
+    liveOptionTickets.value = [];
+    optionTicketsError.value = null;
+    optionsTicketId.value = '';
+    if (optionsAction.value.startsWith('exercise')) {
+      optionsSeriesId.value = '';
+    }
+
+    if (!context.authorityAccountId || !context.contractAddress) {
       return;
     }
+
     try {
-      const [positions, tickets] = await Promise.all([
-        loadPerpsPositions(nextToriiUrl, authorityAccountId),
-        loadOptionTickets(nextToriiUrl, authorityAccountId)
-      ]);
-      livePerpsPositions.value = positions;
+      const tickets = await loadOptionTickets(
+        context.toriiUrl,
+        context.contractAddress,
+        context.authorityAccountId
+      );
+      if (requestId !== optionTicketsRequestId) return;
       liveOptionTickets.value = tickets;
-      livePerpsError.value = null;
     } catch (caught) {
+      if (requestId !== optionTicketsRequestId) return;
+      optionTicketsError.value = caught instanceof Error ? caught.message : String(caught);
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  () => perpsPositionsLoadContext.value.key,
+  async () => {
+    const context = perpsPositionsLoadContext.value;
+    const requestId = perpsPositionsRequestId + 1;
+    perpsPositionsRequestId = requestId;
+    livePerpsPositions.value = [];
+    livePerpsError.value = null;
+    perpsPositionId.value = '';
+
+    if (!context.authorityAccountId || !context.contractAddress) {
+      return;
+    }
+
+    try {
+      const positions = await loadPerpsPositions(
+        context.toriiUrl,
+        context.contractAddress,
+        context.authorityAccountId
+      );
+      if (requestId !== perpsPositionsRequestId) return;
+      livePerpsPositions.value = positions;
+    } catch (caught) {
+      if (requestId !== perpsPositionsRequestId) return;
       livePerpsError.value = caught instanceof Error ? caught.message : String(caught);
     }
   },
@@ -317,6 +454,11 @@ const recordRecentPair = (from: TokenSymbol, to: TokenSymbol) => {
 };
 
 const resetExecutionState = (clearIntent = false) => {
+  intentRequests.invalidate();
+  draftRequests.invalidate();
+  submitRequests.invalidate();
+  draftBusy.value = false;
+  submitBusy.value = false;
   draftError.value = null;
   draftResponseJson.value = '';
   draftRequest.value = null;
@@ -325,23 +467,9 @@ const resetExecutionState = (clearIntent = false) => {
   submitResponseJson.value = '';
   submitPipelineJson.value = '';
   submitPipelineNote.value = '';
-  resolvedOracleAttestation.value = null;
+  submitPipelineOutcome.value = null;
   if (clearIntent) {
     intentJson.value = '';
-  }
-};
-
-const resetLiquidityExecutionState = (clearIntent = false) => {
-  liquidityDraftError.value = null;
-  liquidityDraftResponseJson.value = '';
-  liquidityDraftRequest.value = null;
-  liquidityDraftResponse.value = null;
-  liquiditySubmitError.value = null;
-  liquiditySubmitResponseJson.value = '';
-  liquiditySubmitPipelineJson.value = '';
-  liquiditySubmitPipelineNote.value = '';
-  if (clearIntent) {
-    liquidityIntentJson.value = '';
   }
 };
 
@@ -361,6 +489,12 @@ watch(mode, (next) => {
 watch(
   [
     mode,
+    spotAction,
+    positionId,
+    liquidityBin,
+    baseDeposit,
+    quoteDeposit,
+    minimumShares,
     amountIn,
     slippage,
     perpsDirection,
@@ -374,37 +508,19 @@ watch(
     optionsSeriesId,
     optionsTicketId,
     optionsContracts,
-    optionsPayout,
-    () => props.authorityAccountId
+    executionContextKey
   ],
   () => {
     resetExecutionState(true);
-  }
-);
-
-watch(
-  [
-    liquidityPositionId,
-    liquidityBinId,
-    liquidityBaseAmount,
-    liquidityQuoteAmount,
-    liquidityMinSharesOut,
-    () => props.authorityAccountId
-  ],
-  () => {
-    resetLiquidityExecutionState(true);
-  }
-);
-
-watch(
-  spotPoolConfig,
-  (config) => {
-    if (config && !liquidityBinId.value.trim()) {
-      liquidityBinId.value = String(config.activeBin);
-    }
   },
-  { immediate: true }
+  { flush: 'sync' }
 );
+
+onBeforeUnmount(() => {
+  intentRequests.invalidate();
+  draftRequests.invalidate();
+  submitRequests.invalidate();
+});
 
 const favoriteSet = computed(() => new Set(favoriteTokens.value));
 
@@ -451,9 +567,10 @@ const applyRecentPair = (pair: RecentPair) => {
 const walletAssetsByDefinitionId = computed(() => {
   const map = new Map<string, AccountAssetItem>();
   props.walletAssets.forEach((asset) => {
-    const selector = extractAssetDefinitionSelector(asset.asset_id);
-    map.set(selector, asset);
-    map.set(asset.asset_id.trim(), asset);
+    map.set(asset.asset, asset);
+    if (asset.asset_alias) {
+      map.set(asset.asset_alias, asset);
+    }
   });
   return map;
 });
@@ -465,22 +582,20 @@ const tokenBalanceDetails = computed<Record<string, TokenBalanceDetail>>(() =>
       const matchedAsset = metadata
         ? walletAssetsByDefinitionId.value.get(metadata.id) || (metadata.alias ? walletAssetsByDefinitionId.value.get(metadata.alias) : undefined)
         : undefined;
-      const rawQuantity = matchedAsset?.quantity || '0';
+      const quantity = matchedAsset?.quantity || '0';
       const scale = metadata?.scale ?? null;
-      const displayQuantity = scale === null ? rawQuantity : formatBaseUnits(rawQuantity, scale);
-      const sortableQuantity = Number(displayQuantity);
+      const sortableQuantity = Number(quantity);
 
       return [
         token,
         {
           token,
           metadata,
-          rawQuantity,
-          displayQuantity,
-          formattedQuantity: formatTokenQuantity(rawQuantity, scale),
+          quantity,
+          formattedQuantity: formatTokenQuantity(quantity, scale),
           sortableQuantity: Number.isFinite(sortableQuantity) ? sortableQuantity : 0,
           scale,
-          canUseShortcuts: scale !== null && BigInt(rawQuantity) > 0n
+          canUseShortcuts: scale !== null && isPositiveQuantity(quantity)
         } satisfies TokenBalanceDetail
       ];
     })
@@ -489,7 +604,9 @@ const tokenBalanceDetails = computed<Record<string, TokenBalanceDetail>>(() =>
 
 const balanceNumber = (token: TokenSymbol) => tokenBalanceDetails.value[token]?.sortableQuantity || 0;
 const currentPayBalanceDetail = computed(() => tokenBalanceDetails.value[payToken.value]);
-const canUseAmountShortcuts = computed(() => currentPayBalanceDetail.value?.canUseShortcuts || false);
+const canUseAmountShortcuts = computed(
+  () => mode.value !== 'Options' && (currentPayBalanceDetail.value?.canUseShortcuts || false)
+);
 const currentPayBalanceLabel = computed(() => {
   if (!props.authorityAccountId) {
     return 'Set an account to load balances';
@@ -501,8 +618,13 @@ const currentPayBalanceLabel = computed(() => {
 const applyAmountShortcut = (percent: number) => {
   const detail = currentPayBalanceDetail.value;
   if (!detail || detail.scale === null) return;
-  const scaledAmount = (BigInt(detail.rawQuantity) * BigInt(percent)) / 100n;
-  amountIn.value = formatBaseUnits(scaledAmount, detail.scale);
+  amountIn.value = floorQuantityByRatio(
+    detail.quantity,
+    BigInt(percent),
+    100n,
+    detail.scale,
+    `${detail.token} balance`
+  );
 };
 
 const tokenByDefinitionId = computed(() =>
@@ -602,6 +724,28 @@ const selectedOptionsSeries = computed(
 const selectedOptionsTicket = computed(
   () => liveOptionTickets.value.find((ticket) => ticket.id === optionsTicketId.value) || null
 );
+const optionSeriesForPurchase = computed(() =>
+  liveOptionSeries.value.filter((series) =>
+    optionsAction.value === 'buyShout' ? series.kind === '1' : series.kind === '2'
+  )
+);
+
+const hasPublishedShoutMark = (ticket: LiveOptionTicket) => {
+  try {
+    return BigInt(ticket.lastOracleSlot) >= 0n && BigInt(ticket.lastAttestationHash) > 0n;
+  } catch {
+    return false;
+  }
+};
+
+const exercisableOptionTickets = computed(() =>
+  liveOptionTickets.value.filter((ticket) => {
+    const expectedKind = optionsAction.value === 'exerciseShout' ? '1' : '2';
+    return ticket.kind === expectedKind && ticket.active && (
+      expectedKind === '1' ? hasPublishedShoutMark(ticket) : ticket.settlementReady
+    );
+  })
+);
 
 watch(
   livePerpsPositions,
@@ -614,20 +758,10 @@ watch(
 );
 
 watch(
-  liveOptionSeries,
+  optionSeriesForPurchase,
   (series) => {
-    if (!optionsSeriesId.value && series.length) {
-      optionsSeriesId.value = series[0].id;
-    }
-  },
-  { immediate: true }
-);
-
-watch(
-  liveOptionTickets,
-  (tickets) => {
-    if (optionsAction.value.startsWith('exercise') && tickets.length && !tickets.some((ticket) => ticket.id === optionsTicketId.value)) {
-      optionsTicketId.value = tickets[0].id;
+    if (optionsAction.value.startsWith('buy') && !series.some((item) => item.id === optionsSeriesId.value)) {
+      optionsSeriesId.value = series[0]?.id || '';
     }
   },
   { immediate: true }
@@ -645,11 +779,14 @@ watch(
 );
 
 watch(
-  [selectedOptionsTicket, optionsAction],
-  ([ticket, action]) => {
-    if (!ticket) return;
-    if (action.startsWith('exercise') && (!optionsPayout.value || optionsPayout.value === '0')) {
-      optionsPayout.value = ticket.collateralReserved;
+  [exercisableOptionTickets, optionsAction],
+  ([tickets, action]) => {
+    if (
+      action.startsWith('exercise') &&
+      !tickets.some((ticket) => ticket.id === optionsTicketId.value)
+    ) {
+      optionsTicketId.value = tickets[0]?.id || '';
+      optionsSeriesId.value = tickets[0]?.seriesId || '';
     }
   },
   { immediate: true }
@@ -660,12 +797,8 @@ watch(
   ([series]) => {
     if (!series || mode.value !== 'Options') return;
     const nextPay = tokenByDefinitionId.value[series.settlementAssetId];
-    const nextReceive = tokenByDefinitionId.value[series.underlyingAssetId];
     if (nextPay) {
       payToken.value = nextPay;
-    }
-    if (nextReceive && nextReceive !== payToken.value) {
-      receiveToken.value = nextReceive;
     }
   },
   { immediate: true }
@@ -680,7 +813,7 @@ const tradeDeskTitle = computed(() => {
 });
 const tradePayLabel = computed(() => {
   if (mode.value === 'Perps') return 'Collateral';
-  if (mode.value === 'Options') return optionsAction.value.startsWith('exercise') ? 'Position' : 'Premium';
+  if (mode.value === 'Options') return optionsAction.value === 'exerciseOutperformance' ? 'Position' : 'Notional';
   return 'You pay';
 });
 const tradeOutputHelper = computed(() => {
@@ -705,6 +838,9 @@ const modeSubtitle = computed(() => {
   }
 });
 const marketSupportCopy = computed(() => {
+  if (!activeMutationStatus.value.ready) {
+    return activeMutationStatus.value.reason || `${mode.value} execution is unavailable on the selected runtime.`;
+  }
   if (mode.value === 'Spot') {
     if (liveSpotPairLabel.value) {
       return `Spot execution on this endpoint is pinned to the live DLMM pool ${liveSpotPairLabel.value}. Quotes come from the deployed active bin, so the main trade card only shows the executable market.`;
@@ -728,7 +864,7 @@ const amountNumeric = computed(() => {
 });
 const slippageBps = computed<bigint | null>(() => {
   try {
-    const basisPoints = BigInt(scaleDecimalToBaseUnits(slippage.value, 2, 'Slippage %', { allowZero: true }));
+    const basisPoints = quantityToScaledInteger(slippage.value, 2, 'Slippage %', { allowZero: true });
     return basisPoints <= 10000n ? basisPoints : null;
   } catch {
     return null;
@@ -736,27 +872,28 @@ const slippageBps = computed<bigint | null>(() => {
 });
 
 watch(
-  [mode, () => props.toriiUrl, () => props.authorityAccountId, payToken, receiveToken, amountIn, () => spotPoolConfig.value, () => spotMirrorState.value],
+  [mode, spotAction, () => spotQuoteLoadContext.value.key, payToken, receiveToken, amountIn, () => spotPoolConfig.value, () => spotMirrorState.value],
   async () => {
+    const context = spotQuoteLoadContext.value;
     const requestId = spotQuoteRequestId + 1;
     spotQuoteRequestId = requestId;
-    spotQuoteBaseUnits.value = null;
+    spotQuoteQuantity.value = null;
     spotQuoteError.value = null;
 
-    if (mode.value !== 'Spot' || !props.authorityAccountId || !spotPoolConfig.value || !spotMirrorState.value) {
-      return;
-    }
-
-    const spotRouterContractAlias = resolveContractAliasForRole('spotRouter');
-    if (!spotRouterContractAlias) {
-      spotQuoteError.value = 'No deployed spot router alias is configured for this runtime.';
+    if (
+      mode.value !== 'Spot' || addingLiquidity.value ||
+      !context.authorityAccountId ||
+      !context.contractAddress ||
+      !spotPoolConfig.value ||
+      !spotMirrorState.value
+    ) {
       return;
     }
 
     try {
       const [payAssetMeta, receiveAssetMeta] = await Promise.all([
-        tokenMetadata.value[payToken.value] || resolveTokenAssetMetadata(props.toriiUrl, payToken.value),
-        tokenMetadata.value[receiveToken.value] || resolveTokenAssetMetadata(props.toriiUrl, receiveToken.value)
+        tokenMetadata.value[payToken.value] || resolveTokenAssetMetadata(context.toriiUrl, payToken.value),
+        tokenMetadata.value[receiveToken.value] || resolveTokenAssetMetadata(context.toriiUrl, receiveToken.value)
       ]);
       const poolConfig = spotPoolConfig.value;
       const mirrorState = spotMirrorState.value;
@@ -767,11 +904,15 @@ watch(
         return;
       }
 
-      const amountInBaseUnits = scaleDecimalToBaseUnits(amountIn.value, payAssetMeta.scale ?? 0, `${payToken.value} amount`);
-      const quote = await quoteDlmmActiveBin(props.toriiUrl, props.authorityAccountId, spotRouterContractAlias, {
+      const amountInQuantity = canonicalizeQuantity(
+        amountIn.value,
+        payAssetMeta.scale ?? 28,
+        `${payToken.value} amount`
+      );
+      const quote = await quoteDlmmActiveBin(props.postCanonicalJson, context.authorityAccountId, context.contractAddress, {
         reserveBase: mirrorState.reserveBase,
         reserveQuote: mirrorState.reserveQuote,
-        amountIn: amountInBaseUnits,
+        amountIn: amountInQuantity,
         feePips: poolConfig.feePips,
         activeBin: poolConfig.activeBin,
         binStep: poolConfig.binStep,
@@ -780,7 +921,7 @@ watch(
         minReserveQuote: mirrorState.minReserveQuote
       });
       if (requestId !== spotQuoteRequestId) return;
-      spotQuoteBaseUnits.value = quote;
+      spotQuoteQuantity.value = quote;
     } catch (caught) {
       if (requestId !== spotQuoteRequestId) return;
       spotQuoteError.value = caught instanceof Error ? caught.message : String(caught);
@@ -789,36 +930,38 @@ watch(
   { immediate: true }
 );
 
-const spotMinOutBaseUnits = computed(() => {
-  if (spotQuoteBaseUnits.value === null || slippageBps.value === null) return null;
-  return ((BigInt(spotQuoteBaseUnits.value) * (10000n - slippageBps.value)) / 10000n).toString();
+const spotMinOutQuantity = computed(() => {
+  if (spotQuoteQuantity.value === null || slippageBps.value === null) return null;
+  const receiveScale = tokenBalanceDetails.value[receiveToken.value]?.scale ?? 28;
+  return floorQuantityByRatio(
+    spotQuoteQuantity.value,
+    10000n - slippageBps.value,
+    10000n,
+    receiveScale,
+    'Quoted output'
+  );
 });
 const liveSpotMid = computed(() => {
   const receiveScale = tokenBalanceDetails.value[receiveToken.value]?.scale;
-  if (spotQuoteBaseUnits.value === null || receiveScale === null || amountNumeric.value === null || amountNumeric.value <= 0) {
+  if (spotQuoteQuantity.value === null || receiveScale === null || amountNumeric.value === null || amountNumeric.value <= 0) {
     return null;
   }
-  const quoteOut = Number(formatBaseUnits(spotQuoteBaseUnits.value, receiveScale));
+  const quoteOut = Number(spotQuoteQuantity.value);
   if (!Number.isFinite(quoteOut) || quoteOut <= 0) return null;
   return quoteOut / amountNumeric.value;
 });
 const estimatedOutDisplay = computed(() => {
-  if (spotQuoteBaseUnits.value === null) return '--';
+  if (spotQuoteQuantity.value === null) return '--';
   const receiveScale = tokenBalanceDetails.value[receiveToken.value]?.scale;
   if (receiveScale === null) {
-    return `${spotQuoteBaseUnits.value} ${receiveToken.value}`;
+    return `${spotQuoteQuantity.value} ${receiveToken.value}`;
   }
-  return `${formatTokenQuantity(spotQuoteBaseUnits.value, receiveScale, 6)} ${receiveToken.value}`;
+  return `${formatTokenQuantity(spotQuoteQuantity.value, receiveScale, 6)} ${receiveToken.value}`;
 });
 const spotMinOutDisplay = computed(() => {
   const receiveScale = tokenBalanceDetails.value[receiveToken.value]?.scale;
-  if (receiveScale === null || spotMinOutBaseUnits.value === null) return '--';
-  return `${formatTokenQuantity(spotMinOutBaseUnits.value, receiveScale, 6)} ${receiveToken.value}`;
-});
-const oracleAttestationLabel = computed(() => {
-  const attestation = resolvedOracleAttestation.value;
-  if (!attestation) return 'Fetched on prepare';
-  return `slot ${attestation.oracleSlot} / ${attestation.attestationHash}`;
+  if (receiveScale === null || spotMinOutQuantity.value === null) return '--';
+  return `${formatTokenQuantity(spotMinOutQuantity.value, receiveScale, 6)} ${receiveToken.value}`;
 });
 const tradeOutputLabel = computed(() => {
   switch (mode.value) {
@@ -826,10 +969,10 @@ const tradeOutputLabel = computed(() => {
       return perpsAction.value === 'open' || perpsAction.value === 'modify'
         ? 'Position size'
         : perpsAction.value === 'close' || perpsAction.value === 'syncFunding' || perpsAction.value === 'liquidationPass'
-          ? 'Soracles attestation'
-          : 'Collateral delta';
+          ? 'Oracle source'
+          : 'Margin delta';
     case 'Options':
-      return optionsAction.value.startsWith('buy') ? 'Notional' : 'Soracles attestation';
+      return optionsAction.value.startsWith('buy') ? 'Premium' : 'Settlement';
     default:
       return 'Estimated receive';
   }
@@ -840,15 +983,22 @@ const tradeOutputValue = computed(() => {
       return perpsAction.value === 'open' || perpsAction.value === 'modify'
         ? perpsSize.value || '--'
         : perpsAction.value === 'close' || perpsAction.value === 'syncFunding' || perpsAction.value === 'liquidationPass'
-          ? oracleAttestationLabel.value
+          ? 'Latest published market mark'
           : amountIn.value || '--';
     case 'Options':
-      return optionsAction.value.startsWith('buy') ? optionsContracts.value || '--' : oracleAttestationLabel.value;
+      return optionsAction.value.startsWith('buy')
+        ? selectedOptionsSeries.value
+          ? `${selectedOptionsSeries.value.premiumBps} bps`
+          : '--'
+        : 'Contract-quoted payout';
     default:
       return estimatedOutDisplay.value;
   }
 });
 const nextActionHint = computed(() => {
+  if (!activeMutationStatus.value.ready) {
+    return activeMutationStatus.value.reason || `${mode.value} execution is unavailable on the selected runtime.`;
+  }
   if (!props.authorityAccountId) {
     return mode.value === 'Spot'
       ? 'Choose an account first so the app can load balances, resolve the live DLMM pair, and quote the active bin.'
@@ -857,11 +1007,11 @@ const nextActionHint = computed(() => {
   if (mode.value === 'Spot' && !liveSpotPairLabel.value && !spotPoolConfigError.value) {
     return 'The app is resolving the live DLMM pair on this endpoint before locking Spot to the executable market.';
   }
-  if (mode.value === 'Spot' && !spotQuoteBaseUnits.value && !spotQuoteError.value) {
+  if (mode.value === 'Spot' && !addingLiquidity.value && !spotQuoteQuantity.value && !spotQuoteError.value) {
     return 'The app is quoting the active bin on the deployed DLMM pool.';
   }
   if (!draftResponse.value) {
-    return 'Prepare the trade once the pair and amount look right.';
+    return addingLiquidity.value ? 'Review the deposit amounts and minimum shares before preparing your position.' : 'Prepare the trade once the pair and amount look right.';
   }
   if (!props.connectReady) {
     return 'Open a wallet session to sign the prepared draft.';
@@ -869,16 +1019,18 @@ const nextActionHint = computed(() => {
   return 'The draft is ready. Sign it from your wallet when you are ready to submit.';
 });
 const executionState = computed(() => {
+  if (!activeMutationStatus.value.ready) return 'Contract unavailable';
   if (!props.authorityAccountId) return 'Account needed';
   if (mode.value === 'Spot' && !liveSpotPairLabel.value && !spotPoolConfigError.value) return 'Resolving live pair';
-  if (mode.value === 'Spot' && !spotQuoteBaseUnits.value && !spotQuoteError.value) return 'Quoting live pool';
+  if (mode.value === 'Spot' && !addingLiquidity.value && !spotQuoteQuantity.value && !spotQuoteError.value) return 'Quoting live pool';
   if (!draftResponse.value) return 'Trade not prepared';
   if (!props.connectReady) return 'Wallet session needed';
   return 'Ready to sign';
 });
 const primaryActionLabel = computed(() => {
+  if (!activeMutationStatus.value.ready) return `${mode.value} unavailable`;
   if (!props.authorityAccountId) return 'Connect wallet or watch account';
-  if (!draftResponse.value) return draftBusy.value ? 'Preparing trade…' : 'Prepare trade';
+  if (!draftResponse.value) return draftBusy.value ? 'Preparing…' : addingLiquidity.value ? 'Prepare liquidity' : 'Prepare trade';
   if (!props.connectReady) return 'Open wallet session';
   return submitBusy.value ? 'Submitting…' : 'Sign and submit';
 });
@@ -896,40 +1048,6 @@ const liveSpotReserveLabel = computed(() => {
   return `${baseReserve} ${baseToken || 'base'} / ${quoteReserve} ${quoteToken || 'quote'}`;
 });
 
-const poolBaseLabel = computed(() => {
-  const config = spotPoolConfig.value;
-  if (!config) return 'Base';
-  return tokenByDefinitionId.value[config.baseAssetId] || config.baseAssetId;
-});
-const poolQuoteLabel = computed(() => {
-  const config = spotPoolConfig.value;
-  if (!config) return 'Quote';
-  return tokenByDefinitionId.value[config.quoteAssetId] || config.quoteAssetId;
-});
-const liquidityPairLabel = computed(() =>
-  spotPoolConfig.value ? `${poolBaseLabel.value} / ${poolQuoteLabel.value}` : '--'
-);
-const liquidityExecutionState = computed(() => {
-  if (!props.authorityAccountId) return 'Account needed';
-  if (!spotPoolConfig.value && !spotPoolConfigError.value) return 'Resolving live pool';
-  if (!liquidityDraftResponse.value) return 'Liquidity not prepared';
-  if (!props.connectReady) return 'Wallet session needed';
-  return 'Ready to sign';
-});
-const liquidityPrimaryActionLabel = computed(() => {
-  if (!props.authorityAccountId) return 'Connect wallet or watch account';
-  if (!liquidityDraftResponse.value) return liquidityDraftBusy.value ? 'Preparing liquidity...' : 'Prepare liquidity';
-  if (!props.connectReady) return 'Open wallet session';
-  return liquiditySubmitBusy.value ? 'Submitting...' : 'Sign and submit liquidity';
-});
-const liquidityNextActionHint = computed(() => {
-  if (!props.authorityAccountId) return 'Choose an account before adding pool liquidity.';
-  if (!spotPoolConfig.value && !spotPoolConfigError.value) return 'The app is reading the live DLMM pool before preparing a liquidity draft.';
-  if (!liquidityDraftResponse.value) return 'Set the position id, active bin, and pool amounts before preparing liquidity.';
-  if (!props.connectReady) return 'Open a wallet session to sign the prepared liquidity draft.';
-  return 'The liquidity draft is ready. Approve the wallet signature to submit it.';
-});
-
 const marketHighlights = computed(() => {
   if (mode.value === 'Spot') {
     return [
@@ -943,7 +1061,7 @@ const marketHighlights = computed(() => {
     return [
       { label: 'Open positions', value: String(livePerpsPositions.value.length) },
       { label: 'Selected', value: perpsPositionId.value || '--' },
-      { label: 'Collateral', value: selectedPerpsPosition.value?.collateral || '--' },
+      { label: 'Margin', value: selectedPerpsPosition.value?.margin || '--' },
       { label: 'Realized PnL', value: selectedPerpsPosition.value?.realizedPnl || '--' }
     ];
   }
@@ -951,7 +1069,7 @@ const marketHighlights = computed(() => {
     { label: 'Live series', value: String(liveOptionSeries.value.length) },
     { label: 'Owned positions', value: String(liveOptionTickets.value.length) },
     { label: 'Selected series', value: optionsSeriesId.value || '--' },
-    { label: 'Premium', value: selectedOptionsSeries.value?.premium || '--' }
+    { label: 'Premium bps', value: selectedOptionsSeries.value?.premiumBps || '--' }
   ];
 });
 const tradeInspectorSummary = computed(() => [
@@ -962,43 +1080,9 @@ const tradeInspectorSummary = computed(() => [
 ]);
 const tradeInspectorEntries = computed(() => [
   { label: 'Intent payload', value: intentJson.value },
-  {
-    label: 'Soracles attestation',
-    value: resolvedOracleAttestation.value
-      ? JSON.stringify(
-          {
-            domain: resolvedOracleAttestation.value.domain,
-            subjectId: resolvedOracleAttestation.value.subjectId,
-            oracleSlot: resolvedOracleAttestation.value.oracleSlot,
-            statusFlags: resolvedOracleAttestation.value.statusFlags,
-            attestationHash: resolvedOracleAttestation.value.attestationHash,
-            feeds: resolvedOracleAttestation.value.sourceEvents.map((source) => ({
-              feedId: source.feedId,
-              slot: source.slot,
-              field: source.field
-            }))
-          },
-          null,
-          2
-        )
-      : ''
-  },
   { label: 'Prepared trade', value: draftResponseJson.value },
   { label: 'Submitted response', value: submitResponseJson.value },
   { label: 'Pipeline status', value: submitPipelineJson.value }
-]);
-
-const liquidityInspectorSummary = computed(() => [
-  { label: 'Account', value: props.authorityAccountId || '--', mono: Boolean(props.authorityAccountId) },
-  { label: 'Wallet session', value: props.connectReady ? 'Ready' : 'Needed' },
-  { label: 'Prepared liquidity', value: liquidityDraftResponse.value ? 'Yes' : 'No' },
-  { label: 'Pipeline', value: liquiditySubmitPipelineJson.value ? 'Visible' : 'Waiting' }
-]);
-const liquidityInspectorEntries = computed(() => [
-  { label: 'Liquidity payload', value: liquidityIntentJson.value },
-  { label: 'Prepared liquidity', value: liquidityDraftResponseJson.value },
-  { label: 'Submitted response', value: liquiditySubmitResponseJson.value },
-  { label: 'Pipeline status', value: liquiditySubmitPipelineJson.value }
 ]);
 
 const tokenAliasLabel = (token: TokenSymbol) =>
@@ -1009,21 +1093,39 @@ const tokenBalanceLabel = (token: TokenSymbol) => {
   return tokenBalanceDetails.value[token]?.formattedQuantity || '--';
 };
 
-const resolveSpotPoolConfiguration = async () => {
+type ExecutionRequestGuard = () => boolean;
+
+const assertCurrentExecutionRequest = (isCurrent: ExecutionRequestGuard) => {
+  if (!isCurrent()) {
+    throw new DOMException('The trade changed while its request was being prepared.', 'AbortError');
+  }
+};
+
+const resolveSpotPoolConfiguration = async (isCurrent: ExecutionRequestGuard) => {
+  assertCurrentExecutionRequest(isCurrent);
   if (spotPoolConfig.value && spotMirrorState.value) {
     return spotPoolConfig.value;
   }
   if (!props.authorityAccountId) {
     throw new Error('Choose an account before preparing a live spot trade.');
   }
-  const spotPoolContractAlias = resolveContractAliasForRole('spotPool');
-  if (!spotPoolContractAlias) {
-    throw new Error('No live spot pool alias is configured yet. Sync the registry from a deployed environment first.');
+  const spotPoolStatus = getContractRoleRegistryStatus('spotPool', props.networkId);
+  if (!spotPoolStatus.ready || !spotPoolStatus.contractAddress) {
+    throw new Error(spotPoolStatus.reason || 'The live spot pool is unavailable on the selected runtime.');
   }
-  const [config, mirrorState] = await Promise.all([
-    fetchDlmmPoolConfig(props.toriiUrl, props.authorityAccountId, spotPoolContractAlias),
-    fetchDlmmMirrorState(props.toriiUrl, props.authorityAccountId, spotPoolContractAlias)
-  ]);
+  const spotPoolContractAddress = spotPoolStatus.contractAddress;
+  const config = await fetchDlmmPoolConfig(
+    props.postCanonicalJson,
+    props.authorityAccountId,
+    spotPoolContractAddress
+  );
+  assertCurrentExecutionRequest(isCurrent);
+  const mirrorState = await fetchDlmmMirrorState(
+    props.postCanonicalJson,
+    props.authorityAccountId,
+    spotPoolContractAddress
+  );
+  assertCurrentExecutionRequest(isCurrent);
   spotPoolConfig.value = config;
   spotMirrorState.value = mirrorState;
   spotPoolConfigError.value = null;
@@ -1031,105 +1133,139 @@ const resolveSpotPoolConfiguration = async () => {
 };
 
 const buildSpotMinimumOut = () => {
-  if (spotQuoteBaseUnits.value === null || BigInt(spotQuoteBaseUnits.value) <= 0n) {
+  if (spotQuoteQuantity.value === null || !isPositiveQuantity(spotQuoteQuantity.value)) {
     throw new Error('No live quote is available for this pair yet, so minimum output cannot be derived.');
   }
   const basisPoints = slippageBps.value;
   if (basisPoints === null) {
     throw new Error('Slippage must be a plain percent between 0 and 100.');
   }
-  const minOut = (BigInt(spotQuoteBaseUnits.value) * (10000n - basisPoints)) / 10000n;
-  if (minOut <= 0n) {
+  const receiveScale = tokenBalanceDetails.value[receiveToken.value]?.scale ?? 28;
+  const minOut = floorQuantityByRatio(
+    spotQuoteQuantity.value,
+    10000n - basisPoints,
+    10000n,
+    receiveScale,
+    'Quoted output'
+  );
+  if (!isPositiveQuantity(minOut)) {
     throw new Error('The estimated minimum output is zero. Increase the amount or reduce slippage.');
   }
-  return minOut.toString();
+  return minOut;
 };
 
 const buildIntentInput = () => ({
-  mode: mode.value,
   authorityAccountId: props.authorityAccountId || '<authority-account-id>',
-  dataspace: props.dataspace,
   payToken: payToken.value,
   receiveToken: receiveToken.value,
   amountIn: amountIn.value,
-  slippage: String(spotMinOutBaseUnits.value ?? ''),
+  slippage: spotMinOutQuantity.value ?? '',
   perpsDirection: perpsDirection.value,
-  perpsAction: perpsAction.value,
   perpsMarketId: perpsMarketId.value,
   perpsPositionId: perpsPositionId.value,
   perpsSize: perpsSize.value,
-  perpsMargin: amountIn.value,
   perpsLeverageBps: perpsLeverageBps.value,
   perpsMaxPositions: perpsMaxPositions.value,
   optionsAction: optionsAction.value,
   optionsSeriesId: optionsSeriesId.value,
   optionsPositionId: optionsTicketId.value,
-  optionsNotional: optionsContracts.value,
-  optionsPremiumPaid: amountIn.value,
-  optionsCollateralLocked: optionsPayout.value,
-  gate: props.writeGateReason
+  optionsNotional: optionsContracts.value
 });
 
-const resolveSoraSwapOracleAttestationForIntent = async () => {
-  if (mode.value === 'Perps' && perpsAction.value !== 'addMargin') {
-    const subjectId = perpsMarketId.value.trim();
-    if (!subjectId) throw new Error('Choose a Perps market before resolving a Soracles attestation.');
-    const attestation = await fetchLatestSoraSwapOracleAttestation(props.toriiUrl, 'perps_market', subjectId);
-    resolvedOracleAttestation.value = attestation;
-    return { perpsOracleAttestation: { oraclePayload: attestation.oraclePayload, oracleSignature: attestation.oracleSignature } };
+const buildPerpsIntentInput = (
+  input: ReturnType<typeof buildIntentInput>
+): PerpsSwapIntentInput => {
+  const action = perpsAction.value;
+  const margin = () => canonicalizeInteger(amountIn.value, `${payToken.value} margin`);
+  const size = () => canonicalizeInteger(perpsSize.value, 'Position size');
+  switch (action) {
+    case 'open':
+      return {
+        ...input,
+        mode: 'Perps',
+        perpsAction: 'open',
+        perpsMargin: margin(),
+        perpsSize: size()
+      };
+    case 'modify':
+      return {
+        ...input,
+        mode: 'Perps',
+        perpsAction: 'modify',
+        perpsMargin: margin(),
+        perpsSize: size()
+      };
+    case 'addMargin':
+      return {
+        ...input,
+        mode: 'Perps',
+        perpsAction: 'addMargin',
+        perpsMargin: margin()
+      };
+    case 'removeMargin':
+      return {
+        ...input,
+        mode: 'Perps',
+        perpsAction: 'removeMargin',
+        perpsMargin: margin()
+      };
+    case 'close':
+      return { ...input, mode: 'Perps', perpsAction: 'close' };
+    case 'syncFunding':
+      return { ...input, mode: 'Perps', perpsAction: 'syncFunding' };
+    case 'liquidationPass':
+      return { ...input, mode: 'Perps', perpsAction: 'liquidationPass' };
   }
-  if (mode.value === 'Options' && optionsAction.value === 'exerciseShout') {
-    const subjectId = optionsTicketId.value.trim();
-    if (!subjectId) throw new Error('Choose an options position before resolving a Soracles attestation.');
-    const attestation = await fetchLatestSoraSwapOracleAttestation(props.toriiUrl, 'options_shout', subjectId);
-    resolvedOracleAttestation.value = attestation;
-    return { optionsOracleAttestation: { oraclePayload: attestation.oraclePayload, oracleSignature: attestation.oracleSignature } };
-  }
-  resolvedOracleAttestation.value = null;
-  return {};
 };
 
-const buildIntent = async () => {
+const buildIntent = async (isCurrent: ExecutionRequestGuard) => {
+  assertCurrentExecutionRequest(isCurrent);
+  if (addingLiquidity.value) {
+    const pool = await resolveSpotPoolConfiguration(isCurrent);
+    const [base, quote] = await Promise.all([
+      resolveAssetDefinitionMetadata(props.toriiUrl, pool.baseAssetId),
+      resolveAssetDefinitionMetadata(props.toriiUrl, pool.quoteAssetId)
+    ]);
+    assertCurrentExecutionRequest(isCurrent);
+    const intent = buildDlmmAddLiquidityIntent({
+      positionId: positionId.value,
+      binId: liquidityBin.value.trim() || String(pool.activeBin),
+      baseAmount: canonicalizeQuantity(baseDeposit.value, base.scale ?? 28, 'Base deposit', { allowZero: true }),
+      quoteAmount: canonicalizeQuantity(quoteDeposit.value, quote.scale ?? 28, 'Quote deposit', { allowZero: true }),
+      minSharesOut: minimumShares.value
+    });
+    intentJson.value = JSON.stringify(intent.payload, null, 2);
+    return intent;
+  }
   const intentInput = buildIntentInput();
-  if (mode.value !== 'Spot') {
-    let scaledIntentInput = { ...intentInput };
-    if (mode.value === 'Perps') {
-      const collateralMeta = tokenMetadata.value[payToken.value] || (await resolveTokenAssetMetadata(props.toriiUrl, payToken.value));
-      if (perpsAction.value === 'open' || perpsAction.value === 'modify' || perpsAction.value === 'addMargin' || perpsAction.value === 'removeMargin') {
-        scaledIntentInput = {
-          ...scaledIntentInput,
-          amountIn: scaleDecimalToBaseUnits(amountIn.value, collateralMeta.scale ?? 0, `${payToken.value} collateral`),
-          perpsMargin: scaleDecimalToBaseUnits(amountIn.value, collateralMeta.scale ?? 0, `${payToken.value} margin`)
-        };
+  if (mode.value === 'Perps') {
+    const intent = buildSwapIntent(buildPerpsIntentInput(intentInput));
+    assertCurrentExecutionRequest(isCurrent);
+    intentJson.value = JSON.stringify(intent.payload, null, 2);
+    return intent;
+  }
+
+  if (mode.value === 'Options') {
+    let optionsNotional = intentInput.optionsNotional;
+    const series = liveOptionSeries.value.find((item) => item.id === selectedOptionsTicket.value?.seriesId) || selectedOptionsSeries.value;
+    if (optionsAction.value.startsWith('buy')) {
+      if (!series) {
+        throw new Error('Choose a live option series before preparing a purchase.');
       }
-      if (perpsAction.value === 'open' || perpsAction.value === 'modify') {
-        const sizeScale = tokenMetadata.value[receiveToken.value]?.scale ?? 0;
-        scaledIntentInput = {
-          ...scaledIntentInput,
-          perpsSize: scaleDecimalToBaseUnits(perpsSize.value, sizeScale, 'Position size')
-        };
-      }
+      const settlementMeta = await resolveAssetDefinitionMetadata(
+        props.toriiUrl,
+        series.settlementAssetId,
+        'Settlement asset'
+      );
+      assertCurrentExecutionRequest(isCurrent);
+      optionsNotional = canonicalizeQuantity(
+        optionsContracts.value,
+        settlementMeta.scale ?? 28,
+        'Notional'
+      );
     }
-    if (mode.value === 'Options') {
-      const series = liveOptionSeries.value.find((item) => item.id === selectedOptionsTicket.value?.seriesId) || selectedOptionsSeries.value;
-      const settlementScale = series?.settlementAssetId
-        ? (await resolveAssetDefinitionMetadata(props.toriiUrl, series.settlementAssetId, 'Settlement asset')).scale ?? 0
-        : 0;
-      if (optionsAction.value.startsWith('buy')) {
-        scaledIntentInput = {
-          ...scaledIntentInput,
-          amountIn: scaleDecimalToBaseUnits(amountIn.value, settlementScale, 'Premium'),
-          optionsPremiumPaid: scaleDecimalToBaseUnits(amountIn.value, settlementScale, 'Premium'),
-          optionsNotional: scaleDecimalToBaseUnits(optionsContracts.value, settlementScale, 'Notional'),
-          optionsCollateralLocked: scaleDecimalToBaseUnits(optionsPayout.value, settlementScale, 'Collateral locked')
-        };
-      }
-    }
-    scaledIntentInput = {
-      ...scaledIntentInput,
-      ...(await resolveSoraSwapOracleAttestationForIntent())
-    };
-    const intent = buildSwapIntent(scaledIntentInput);
+    const intent = buildSwapIntent({ ...intentInput, mode: 'Options', optionsNotional });
+    assertCurrentExecutionRequest(isCurrent);
     intentJson.value = JSON.stringify(intent.payload, null, 2);
     return intent;
   }
@@ -1141,95 +1277,62 @@ const buildIntent = async () => {
   const [payAssetMeta, receiveAssetMeta, poolConfig] = await Promise.all([
     tokenMetadata.value[payToken.value] || resolveTokenAssetMetadata(props.toriiUrl, payToken.value),
     tokenMetadata.value[receiveToken.value] || resolveTokenAssetMetadata(props.toriiUrl, receiveToken.value),
-    resolveSpotPoolConfiguration()
+    resolveSpotPoolConfiguration(isCurrent)
   ]);
-
-  if (payAssetMeta.scale === null) {
-    throw new Error(`The live asset metadata for ${payToken.value} does not expose a numeric scale yet.`);
-  }
-  if (receiveAssetMeta.scale === null) {
-    throw new Error(`The live asset metadata for ${receiveToken.value} does not expose a numeric scale yet.`);
-  }
+  assertCurrentExecutionRequest(isCurrent);
 
   const supportedAssets = new Set([poolConfig.baseAssetId, poolConfig.quoteAssetId]);
   if (!supportedAssets.has(payAssetMeta.id) || !supportedAssets.has(receiveAssetMeta.id) || payAssetMeta.id === receiveAssetMeta.id) {
     throw new Error('The live DLMM pool on this endpoint only supports its deployed base and quote pair.');
   }
 
-  const scaledAmountIn = scaleDecimalToBaseUnits(amountIn.value, payAssetMeta.scale, `${payToken.value} amount`);
+  const amountInQuantity = canonicalizeQuantity(
+    amountIn.value,
+    payAssetMeta.scale ?? 28,
+    `${payToken.value} amount`
+  );
   const minOut = buildSpotMinimumOut();
 
   const intent = buildSwapIntent({
     ...intentInput,
+    mode: 'Spot',
     authorityAccountId: props.authorityAccountId,
     payAssetId: payAssetMeta.id,
     receiveAssetId: receiveAssetMeta.id,
     spotBaseAssetId: poolConfig.baseAssetId,
     spotQuoteAssetId: poolConfig.quoteAssetId,
-    amountIn: scaledAmountIn,
+    amountIn: amountInQuantity,
     slippage: minOut
   });
+  assertCurrentExecutionRequest(isCurrent);
   intentJson.value = JSON.stringify(intent.payload, null, 2);
   return intent;
 };
 
-const buildLiquidityIntent = async () => {
-  if (!props.authorityAccountId) {
-    throw new Error('Choose an account before preparing a liquidity position.');
-  }
-  const poolConfig = await resolveSpotPoolConfiguration();
-  const [baseMeta, quoteMeta] = await Promise.all([
-    resolveAssetDefinitionMetadata(props.toriiUrl, poolConfig.baseAssetId, 'Pool base asset'),
-    resolveAssetDefinitionMetadata(props.toriiUrl, poolConfig.quoteAssetId, 'Pool quote asset')
-  ]);
-  const baseAmount = scaleDecimalToBaseUnits(
-    liquidityBaseAmount.value,
-    baseMeta.scale ?? 0,
-    'Base liquidity amount',
-    { allowZero: true }
-  );
-  const quoteAmount = scaleDecimalToBaseUnits(
-    liquidityQuoteAmount.value,
-    quoteMeta.scale ?? 0,
-    'Quote liquidity amount',
-    { allowZero: true }
-  );
-  if (BigInt(baseAmount) <= 0n && BigInt(quoteAmount) <= 0n) {
-    throw new Error('Base or quote liquidity amount must be greater than zero.');
-  }
-  const intent = buildDlmmAddLiquidityIntent({
-    positionId: liquidityPositionId.value,
-    binId: liquidityBinId.value || String(poolConfig.activeBin),
-    baseAmount,
-    quoteAmount,
-    minSharesOut: scaleDecimalToBaseUnits(liquidityMinSharesOut.value, 0, 'Minimum shares out'),
-    dataspace: props.dataspace,
-    gate: props.writeGateReason
-  });
-  liquidityIntentJson.value = JSON.stringify(intent.payload, null, 2);
-  return intent;
-};
-
 const previewPayload = async () => {
+  const request = intentRequests.begin();
+  const contextKey = executionContextKey.value;
+  const isCurrent = () => request.isCurrent() && executionContextKey.value === contextKey;
   draftError.value = null;
   try {
-    await buildIntent();
+    await buildIntent(isCurrent);
   } catch (caught) {
+    if (!isCurrent()) return;
     draftError.value = caught instanceof Error ? caught.message : String(caught);
   }
 };
 
-const previewLiquidityPayload = async () => {
-  liquidityDraftError.value = null;
-  try {
-    await buildLiquidityIntent();
-  } catch (caught) {
-    liquidityDraftError.value = caught instanceof Error ? caught.message : String(caught);
-  }
-};
-
 const prepareDraft = async () => {
+  intentRequests.invalidate();
+  submitRequests.invalidate();
+  const draftAttempt = draftRequests.begin();
+  const contextKey = executionContextKey.value;
+  const toriiUrl = props.toriiUrl;
+  const authorityAccountId = approvedAuthorityAccountId.value;
+  const isCurrent = () =>
+    draftAttempt.isCurrent() && executionContextKey.value === contextKey;
   draftBusy.value = true;
+  submitBusy.value = false;
   draftError.value = null;
   draftResponseJson.value = '';
   draftRequest.value = null;
@@ -1238,127 +1341,90 @@ const prepareDraft = async () => {
   submitResponseJson.value = '';
   submitPipelineJson.value = '';
   submitPipelineNote.value = '';
+  submitPipelineOutcome.value = null;
   try {
-    if (!props.authorityAccountId) {
+    if (!activeMutationStatus.value.ready) {
+      throw new Error(activeMutationStatus.value.reason || `${mode.value} execution is unavailable on the selected runtime.`);
+    }
+    if (!authorityAccountId) {
       throw new Error('Choose an account before preparing a trade.');
     }
-    const intent = await buildIntent();
-    if (!intent.contractAlias) {
-      throw new Error(`No deployed contract alias is configured for ${intent.contractKey} yet.`);
+    const intent = await buildIntent(isCurrent);
+    if (!isCurrent()) return;
+    if (!intent.contractAddress) {
+      throw new Error(`No deployed contract address is configured for ${intent.contractKey} yet.`);
     }
     const request: ContractCallDraftRequest = {
-      authority: props.authorityAccountId,
-      contract_alias: intent.contractAlias,
+      authority: authorityAccountId,
+      contract_address: intent.contractAddress,
       entrypoint: intent.entrypoint,
       payload: intent.payload,
-      gas_limit: LIVE_CONTRACT_CALL_GAS_LIMIT
+      fee_payment: createAuthorityFeePayment()
     };
-    const response = await prepareContractCallDraft(props.toriiUrl, request);
+    const response = await prepareContractCallDraft(props.postCanonicalJson, request, draftAttempt.signal);
+    if (!isCurrent()) return;
     draftRequest.value = request;
     draftResponse.value = response;
     draftResponseJson.value = JSON.stringify(response, null, 2);
   } catch (caught) {
+    if (!isCurrent()) return;
     draftError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    draftBusy.value = false;
-  }
-};
-
-const prepareLiquidityDraft = async () => {
-  liquidityDraftBusy.value = true;
-  liquidityDraftError.value = null;
-  liquidityDraftResponseJson.value = '';
-  liquidityDraftRequest.value = null;
-  liquidityDraftResponse.value = null;
-  liquiditySubmitError.value = null;
-  liquiditySubmitResponseJson.value = '';
-  liquiditySubmitPipelineJson.value = '';
-  liquiditySubmitPipelineNote.value = '';
-  try {
-    if (!props.authorityAccountId) {
-      throw new Error('Choose an account before preparing liquidity.');
-    }
-    const intent = await buildLiquidityIntent();
-    if (!intent.contractAlias) {
-      throw new Error(`No deployed contract alias is configured for ${intent.contractKey} yet.`);
-    }
-    const request: ContractCallDraftRequest = {
-      authority: props.authorityAccountId,
-      contract_alias: intent.contractAlias,
-      entrypoint: intent.entrypoint,
-      payload: intent.payload,
-      gas_limit: LIVE_CONTRACT_CALL_GAS_LIMIT
-    };
-    const response = await prepareContractCallDraft(props.toriiUrl, request);
-    liquidityDraftRequest.value = request;
-    liquidityDraftResponse.value = response;
-    liquidityDraftResponseJson.value = JSON.stringify(response, null, 2);
-  } catch (caught) {
-    liquidityDraftError.value = caught instanceof Error ? caught.message : String(caught);
-  } finally {
-    liquidityDraftBusy.value = false;
+    if (isCurrent()) draftBusy.value = false;
   }
 };
 
 const submitViaConnect = async () => {
+  const request = draftRequest.value;
+  const draft = draftResponse.value;
+  const submitAttempt = submitRequests.begin();
+  const contextKey = executionContextKey.value;
+  const isCurrent = () =>
+    submitAttempt.isCurrent() &&
+    executionContextKey.value === contextKey &&
+    draftRequest.value === request &&
+    draftResponse.value === draft;
   submitBusy.value = true;
   submitError.value = null;
   submitResponseJson.value = '';
+  submitPipelineJson.value = '';
+  submitPipelineNote.value = '';
+  submitPipelineOutcome.value = null;
   try {
-    if (!draftRequest.value || !draftResponse.value) {
+    if (!request || !draft) {
       throw new Error('Prepare a trade before requesting a wallet signature.');
     }
     const response = await props.submitDraftViaConnect({
-      request: draftRequest.value,
-      draft: draftResponse.value,
-      domainTag: 'IROHA_TORII_CONTRACT_CALL'
+      request,
+      draft,
+      signal: submitAttempt.signal
     });
+    if (!isCurrent()) return;
     submitResponseJson.value = JSON.stringify(response.response, null, 2);
+    submitPipelineOutcome.value = response.pipelineOutcome;
     if (response.pipelineStatus) {
       submitPipelineJson.value = JSON.stringify(response.pipelineStatus, null, 2);
-      submitPipelineNote.value = response.pipelineCompleted
-        ? `Pipeline confirmation reached ${response.pipelineStatus.content.status.kind}.`
-        : `Latest pipeline status is ${response.pipelineStatus.content.status.kind}.`;
+      submitPipelineNote.value = response.pipelineOutcome === 'failed'
+        ? `Pipeline failed with ${response.pipelineStatus.status.kind}.`
+        : response.pipelineOutcome === 'succeeded'
+          ? `Pipeline confirmation reached ${response.pipelineStatus.status.kind}.`
+          : `Latest pipeline status is ${response.pipelineStatus.status.kind}.`;
     } else if (response.response.tx_hash_hex) {
       submitPipelineNote.value = 'Detached submit returned a transaction hash, but pipeline status is not visible yet.';
     }
   } catch (caught) {
+    if (!isCurrent()) return;
     submitError.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    submitBusy.value = false;
-  }
-};
-
-const submitLiquidityViaConnect = async () => {
-  liquiditySubmitBusy.value = true;
-  liquiditySubmitError.value = null;
-  liquiditySubmitResponseJson.value = '';
-  try {
-    if (!liquidityDraftRequest.value || !liquidityDraftResponse.value) {
-      throw new Error('Prepare liquidity before requesting a wallet signature.');
-    }
-    const response = await props.submitDraftViaConnect({
-      request: liquidityDraftRequest.value,
-      draft: liquidityDraftResponse.value,
-      domainTag: 'IROHA_TORII_CONTRACT_CALL'
-    });
-    liquiditySubmitResponseJson.value = JSON.stringify(response.response, null, 2);
-    if (response.pipelineStatus) {
-      liquiditySubmitPipelineJson.value = JSON.stringify(response.pipelineStatus, null, 2);
-      liquiditySubmitPipelineNote.value = response.pipelineCompleted
-        ? `Pipeline confirmation reached ${response.pipelineStatus.content.status.kind}.`
-        : `Latest pipeline status is ${response.pipelineStatus.content.status.kind}.`;
-    } else if (response.response.tx_hash_hex) {
-      liquiditySubmitPipelineNote.value = 'Detached submit returned a transaction hash, but pipeline status is not visible yet.';
-    }
-  } catch (caught) {
-    liquiditySubmitError.value = caught instanceof Error ? caught.message : String(caught);
-  } finally {
-    liquiditySubmitBusy.value = false;
+    if (isCurrent()) submitBusy.value = false;
   }
 };
 
 const handlePrimaryAction = async () => {
+  if (!activeMutationStatus.value.ready) {
+    draftError.value = activeMutationStatus.value.reason || `${mode.value} execution is unavailable on the selected runtime.`;
+    return;
+  }
   if (!props.authorityAccountId) {
     emit('open-connect');
     return;
@@ -1372,22 +1438,6 @@ const handlePrimaryAction = async () => {
     return;
   }
   await submitViaConnect();
-};
-
-const handleLiquidityPrimaryAction = async () => {
-  if (!props.authorityAccountId) {
-    emit('open-connect');
-    return;
-  }
-  if (!liquidityDraftResponse.value) {
-    await prepareLiquidityDraft();
-    return;
-  }
-  if (!props.connectReady) {
-    emit('open-connect');
-    return;
-  }
-  await submitLiquidityViaConnect();
 };
 
 const perpsActionTabs: Array<{ value: typeof perpsAction.value; label: string }> = [
@@ -1408,14 +1458,15 @@ const selectPerpsPosition = (positionId: string) => {
 };
 
 const selectOptionsSeries = (seriesId: string) => {
-  optionsAction.value = 'buyShout';
+  const series = liveOptionSeries.value.find((item) => item.id === seriesId);
+  optionsAction.value = series?.kind === '2' ? 'buyOutperformance' : 'buyShout';
   optionsSeriesId.value = seriesId;
 };
 
 const selectOptionsTicket = (ticketId: string) => {
-  optionsAction.value = 'exerciseShout';
-  optionsTicketId.value = ticketId;
   const ticket = liveOptionTickets.value.find((item) => item.id === ticketId);
+  optionsAction.value = ticket?.kind === '1' ? 'exerciseShout' : 'exerciseOutperformance';
+  optionsTicketId.value = ticketId;
   if (ticket?.seriesId) {
     optionsSeriesId.value = ticket.seriesId;
   }
@@ -1481,14 +1532,24 @@ const selectOptionsTicket = (ticketId: string) => {
               class="subtab"
               :class="{ 'is-active': mode === tab }"
               type="button"
+              :disabled="!getModeRegistryStatus(tab as TradeMode).ready"
+              :title="getModeRegistryStatus(tab as TradeMode).reason || `${tab} is included in the release registry`"
               @click="mode = tab as TradeMode"
             >
-              {{ tab }}
+              {{ tab }}{{ getModeRegistryStatus(tab as TradeMode).ready ? '' : ' · unavailable' }}
             </button>
           </div>
         </div>
 
-        <div class="balance-strip">
+        <label v-if="mode === 'Spot'" class="field">
+          <span>Pool action</span>
+          <select v-model="spotAction" class="input">
+            <option value="swap">Swap</option>
+            <option value="liquidity">Add liquidity</option>
+          </select>
+        </label>
+
+        <div v-if="!addingLiquidity" class="balance-strip">
           <div>
             <span class="balance-strip__label">Available</span>
             <strong>{{ currentPayBalanceLabel }}</strong>
@@ -1506,7 +1567,11 @@ const selectOptionsTicket = (ticketId: string) => {
           </div>
         </div>
 
-        <div v-if="!authorityAccountId" class="notice is-warn onboarding-note">
+        <div v-if="!activeMutationStatus.ready" class="notice is-warn">
+          {{ activeMutationStatus.reason }}
+        </div>
+
+        <div v-if="!authorityAccountId && activeMutationStatus.ready" class="notice is-warn onboarding-note">
           <div class="stack stack--tight">
             <strong>Connect a wallet or choose a watch account to load balances and prepare a trade.</strong>
             <span>{{ nextActionHint }}</span>
@@ -1516,14 +1581,38 @@ const selectOptionsTicket = (ticketId: string) => {
           </button>
         </div>
 
-        <div class="trade-stack">
+        <div v-if="addingLiquidity" class="form-grid">
+          <label class="field"><span>Position id</span><input v-model="positionId" class="input" /></label>
+          <label class="field"><span>Bin id</span><input v-model="liquidityBin" class="input" :placeholder="String(spotPoolConfig?.activeBin ?? 'Active bin')" /></label>
+          <label class="field"><span>Base deposit · {{ spotPoolConfig && (tokenByDefinitionId[spotPoolConfig.baseAssetId] || spotPoolConfig.baseAssetId) }}</span><input v-model="baseDeposit" class="input" inputmode="decimal" /></label>
+          <label class="field"><span>Quote deposit · {{ spotPoolConfig && (tokenByDefinitionId[spotPoolConfig.quoteAssetId] || spotPoolConfig.quoteAssetId) }}</span><input v-model="quoteDeposit" class="input" inputmode="decimal" /></label>
+          <label class="field"><span>Minimum shares out</span><input v-model="minimumShares" class="input" inputmode="decimal" /></label>
+        </div>
+        <div v-else class="trade-stack">
           <section class="token-panel">
             <div class="token-panel__top">
               <span class="token-panel__label">{{ tradePayLabel }}</span>
               <span class="token-panel__meta">{{ payToken }}</span>
             </div>
             <div class="token-panel__body">
-              <input v-model="amountIn" class="input input--amount" :inputmode="mode === 'Spot' ? 'decimal' : 'numeric'" />
+              <input
+                v-if="mode === 'Options' && optionsAction.startsWith('buy')"
+                v-model="optionsContracts"
+                class="input input--amount"
+                inputmode="decimal"
+              />
+              <input
+                v-else-if="mode === 'Options'"
+                :value="optionsTicketId || 'Choose an owned settled position'"
+                class="input input--amount mono"
+                readonly
+              />
+              <input
+                v-else
+                v-model="amountIn"
+                class="input input--amount"
+                :inputmode="mode === 'Spot' ? 'decimal' : 'numeric'"
+              />
               <button class="token-trigger" type="button" :disabled="spotPairLocked" @click="openTokenPicker('pay')">
                 <span class="token-trigger__label">{{ spotPairLocked ? 'Live route' : 'Token' }}</span>
                 <strong>{{ payToken }}</strong>
@@ -1624,8 +1713,8 @@ const selectOptionsTicket = (ticketId: string) => {
             </label>
 
             <div v-if="mode === 'Perps' && perpsAction !== 'addMargin'" class="field">
-              <span>Soracles attestation</span>
-              <input :value="oracleAttestationLabel" class="input mono" readonly />
+              <span>Oracle source</span>
+              <input value="Latest fresh mark published on-chain" class="input" readonly />
             </div>
 
             <div v-if="mode === 'Options'" class="field">
@@ -1676,91 +1765,30 @@ const selectOptionsTicket = (ticketId: string) => {
               <input :value="optionsTicketId || 'Choose from owned positions'" class="input mono" readonly />
             </label>
 
-            <label v-if="mode === 'Options' && optionsAction.startsWith('buy')" class="field">
-              <span>Notional</span>
-              <input v-model="optionsContracts" class="input" inputmode="numeric" />
-            </label>
-
-            <label v-if="mode === 'Options' && optionsAction.startsWith('buy')" class="field">
-              <span>Collateral locked</span>
-              <input v-model="optionsPayout" class="input" inputmode="decimal" />
-            </label>
-
-            <div v-if="mode === 'Options' && optionsAction === 'exerciseShout'" class="field">
-              <span>Soracles attestation</span>
-              <input :value="oracleAttestationLabel" class="input mono" readonly />
+            <div v-if="mode === 'Options' && optionsAction.startsWith('buy')" class="field">
+              <span>Contract pricing</span>
+              <input
+                :value="selectedOptionsSeries ? `${selectedOptionsSeries.premiumBps} premium bps / ${selectedOptionsSeries.collateralMultiplierBps} collateral bps` : 'Choose a live series'"
+                class="input mono"
+                readonly
+              />
             </div>
           </div>
         </div>
 
         <div class="action-row action-row--trade">
           <button class="button is-ghost" type="button" @click="previewPayload">Preview payload</button>
-          <button class="button" type="button" :disabled="draftBusy || submitBusy" @click="handlePrimaryAction">
+          <button
+            class="button"
+            type="button"
+            :disabled="!activeMutationStatus.ready || draftBusy || submitBusy"
+            @click="handlePrimaryAction"
+          >
             {{ primaryActionLabel }}
           </button>
         </div>
 
         <p class="panel-copy">{{ nextActionHint }}</p>
-
-        <section v-if="mode === 'Spot'" class="stack stack--tight">
-          <div class="section-head section-head--spread">
-            <div>
-              <p class="eyebrow">Liquidity</p>
-              <h3 class="panel-title">Add DLMM position</h3>
-              <p class="panel-subtitle">Liquidity is added directly to the live pool contract for {{ liquidityPairLabel }}.</p>
-            </div>
-            <span class="tag" :class="liquidityDraftResponse ? 'is-success' : 'is-muted'">
-              {{ liquidityExecutionState }}
-            </span>
-          </div>
-
-          <div class="form-grid form-grid--trade-meta">
-            <label class="field">
-              <span>Position id</span>
-              <input v-model="liquidityPositionId" class="input mono" />
-            </label>
-            <label class="field">
-              <span>Bin id</span>
-              <input v-model="liquidityBinId" class="input mono" inputmode="numeric" />
-            </label>
-            <label class="field">
-              <span>{{ poolBaseLabel }} amount</span>
-              <input v-model="liquidityBaseAmount" class="input" inputmode="decimal" />
-            </label>
-            <label class="field">
-              <span>{{ poolQuoteLabel }} amount</span>
-              <input v-model="liquidityQuoteAmount" class="input" inputmode="decimal" />
-            </label>
-            <label class="field">
-              <span>Minimum shares out</span>
-              <input v-model="liquidityMinSharesOut" class="input mono" inputmode="numeric" />
-            </label>
-          </div>
-
-          <div class="action-row action-row--trade">
-            <button class="button is-ghost" type="button" @click="previewLiquidityPayload">Preview liquidity</button>
-            <button
-              class="button"
-              type="button"
-              :disabled="liquidityDraftBusy || liquiditySubmitBusy"
-              @click="handleLiquidityPrimaryAction"
-            >
-              {{ liquidityPrimaryActionLabel }}
-            </button>
-          </div>
-
-          <div v-if="liquidityDraftError" class="notice is-danger">{{ liquidityDraftError }}</div>
-          <div v-if="liquiditySubmitError" class="notice is-danger">{{ liquiditySubmitError }}</div>
-          <div
-            v-if="liquiditySubmitPipelineNote"
-            class="notice"
-            :class="liquiditySubmitPipelineJson && liquiditySubmitPipelineNote.includes('reached') ? 'is-success' : 'is-warn'"
-          >
-            {{ liquiditySubmitPipelineNote }}
-          </div>
-
-          <p class="panel-copy">{{ liquidityNextActionHint }}</p>
-        </section>
       </section>
 
       <section class="panel trade-sidebar">
@@ -1798,15 +1826,15 @@ const selectOptionsTicket = (ticketId: string) => {
             <span>Selected series</span>
             <strong>{{ optionsSeriesId || '--' }}</strong>
           </div>
-          <div>
+          <div v-if="!addingLiquidity">
             <span>Amount in</span>
             <strong>{{ formatNumber(amountNumeric, 4) }} {{ payToken }}</strong>
           </div>
-          <div>
+          <div v-if="!addingLiquidity">
             <span>{{ mode === 'Spot' ? 'Estimated out' : tradeOutputLabel }}</span>
             <strong>{{ mode === 'Spot' ? estimatedOutDisplay : tradeOutputValue }}</strong>
           </div>
-          <div v-if="mode === 'Spot'">
+          <div v-if="mode === 'Spot' && !addingLiquidity">
             <span>Min out</span>
             <strong>{{ spotMinOutDisplay }}</strong>
           </div>
@@ -1825,7 +1853,11 @@ const selectOptionsTicket = (ticketId: string) => {
         <div
           v-if="submitPipelineNote"
           class="notice"
-          :class="submitPipelineJson && submitPipelineNote.includes('reached') ? 'is-success' : 'is-warn'"
+          :class="submitPipelineOutcome === 'failed'
+            ? 'is-danger'
+            : submitPipelineOutcome === 'succeeded'
+              ? 'is-success'
+              : 'is-warn'"
         >
           {{ submitPipelineNote }}
         </div>
@@ -1855,11 +1887,11 @@ const selectOptionsTicket = (ticketId: string) => {
             </div>
             <div class="market-list__stats">
               <strong>{{ position.size }}</strong>
-              <span>{{ position.collateral }}</span>
+              <span>{{ position.margin }} margin</span>
             </div>
           </button>
           <button
-            v-for="series in mode === 'Options' ? liveOptionSeries : []"
+            v-for="series in mode === 'Options' && optionsAction.startsWith('buy') ? optionSeriesForPurchase : []"
             :key="series.id"
             class="market-list__item"
             :class="{ 'is-active': series.id === optionsSeriesId && optionsAction.startsWith('buy') }"
@@ -1871,12 +1903,12 @@ const selectOptionsTicket = (ticketId: string) => {
               <span class="market-list__route">{{ series.active ? 'active' : 'inactive' }}</span>
             </div>
             <div class="market-list__stats">
-              <strong>{{ series.premium }}</strong>
+              <strong>{{ series.premiumBps }} bps</strong>
               <span>{{ series.openNotional }} open</span>
             </div>
           </button>
           <button
-            v-for="ticket in mode === 'Options' && optionsAction.startsWith('exercise') ? liveOptionTickets : []"
+            v-for="ticket in mode === 'Options' && optionsAction.startsWith('exercise') ? exercisableOptionTickets : []"
             :key="ticket.id"
             class="market-list__item"
             :class="{ 'is-active': ticket.id === optionsTicketId }"
@@ -1902,15 +1934,6 @@ const selectOptionsTicket = (ticketId: string) => {
       :summary="tradeInspectorSummary"
       :entries="tradeInspectorEntries"
       empty-copy="Preview or prepare a trade and the live payload stream will appear here."
-    />
-
-    <ExecutionInspector
-      v-if="mode === 'Spot'"
-      title="Liquidity inspector"
-      subtitle="DLMM position payloads and detached-submit responses for the live pool stay visible here."
-      :summary="liquidityInspectorSummary"
-      :entries="liquidityInspectorEntries"
-      empty-copy="Preview or prepare liquidity and the live payload stream will appear here."
     />
 
     <Transition name="drawer-fade">

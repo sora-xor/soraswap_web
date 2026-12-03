@@ -10,7 +10,6 @@ const viewToPath: Record<ViewType, string> = {
   more: '/more'
 };
 
-const routeRoots = new Set([...Object.keys(viewToPath), 'swap', 'launchpad', 'crosschain']);
 const swapTokenSymbols = new Set(TOKEN_SYMBOLS);
 
 const normalizeSwapToken = (token?: string) => {
@@ -58,26 +57,31 @@ const normalizeHashPath = (hash: string) => {
   return cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
 };
 
-const routeSegmentIndex = (segments: string[]) => segments.findIndex((segment) => routeRoots.has(segment));
+const isPathStyleGatewayPath = (segments: string[]) =>
+  segments.length >= 2 && (segments[0] === 'ipfs' || segments[0] === 'ipns');
 
-const appRoutePathFromPathname = (pathname: string) => {
-  const path = normalize(pathname);
-  const segments = path.split('/').filter(Boolean);
-  const index = routeSegmentIndex(segments);
-  if (index < 0) return path;
-  return `/${segments.slice(index).join('/')}`;
+const isSorafsCidGatewayPath = (segments: string[]) =>
+  segments.length >= 3 && segments[0] === 'sorafs' && segments[1] === 'cid';
+
+const splitGatewayPath = (pathname: string) => {
+  const normalizedPath = pathname.startsWith('/') ? pathname : `/${pathname}`;
+  const segments = normalizedPath.split('/').filter(Boolean);
+  if (isPathStyleGatewayPath(segments)) {
+    const basePrefix = `/${segments[0]}/${segments[1]}`;
+    const routeSegments = segments.slice(2);
+    const routePath = routeSegments.length > 0 ? `/${routeSegments.join('/')}` : '/';
+    return { basePrefix, routePath };
+  }
+  if (isSorafsCidGatewayPath(segments)) {
+    const basePrefix = `/${segments[0]}/${segments[1]}/${segments[2]}`;
+    const routeSegments = segments.slice(3);
+    const routePath = routeSegments.length > 0 ? `/${routeSegments.join('/')}` : '/';
+    return { basePrefix, routePath };
+  }
+  return { basePrefix: '', routePath: normalizedPath || '/' };
 };
 
-const hashEntryPathFromPathname = (pathname: string) => {
-  const path = normalize(pathname);
-  const segments = path.split('/').filter(Boolean);
-  const index = routeSegmentIndex(segments);
-  if (index < 0) return pathname || withBase('/') || '/';
-  const prefix = segments.slice(0, index);
-  if (prefix.length === 0) return withBase('/') || '/';
-  const root = `/${prefix.join('/')}/`;
-  return withBase(root);
-};
+const normalizePathnameRoute = (pathname: string) => normalize(splitGatewayPath(pathname).routePath);
 
 export const isHashRouting = () => {
   if (typeof window !== 'undefined' && /^#\/.+/.test(window.location.hash || '')) {
@@ -87,13 +91,25 @@ export const isHashRouting = () => {
   if (typeof window === 'undefined') return false;
   const host = window.location.hostname || '';
   const path = window.location.pathname || '';
-  return /(?:^|\.)ipfs\./i.test(host) || /(?:^|\.)ipns\./i.test(host) || path.includes('/ipfs/') || path.includes('/ipns/');
+  return (
+    /(?:^|\.)ipfs\./i.test(host) ||
+    /(?:^|\.)ipns\./i.test(host) ||
+    /(?:^|\.)sorafs\./i.test(host) ||
+    path.includes('/ipfs/') ||
+    path.includes('/ipns/') ||
+    path.includes('/sorafs/cid/')
+  );
 };
 
 export const getRoutePathFromLocation = (location: Location) => {
-  const hashPath = normalizeHashPath(location.hash);
-  if (isHashRouting() && hashPath !== '/') return hashPath;
-  return appRoutePathFromPathname(location.pathname);
+  if (isHashRouting()) {
+    const rawHash = location.hash || '';
+    if (rawHash && rawHash !== '#' && rawHash !== '#/') {
+      return normalizeHashPath(rawHash);
+    }
+    return normalizePathnameRoute(location.pathname);
+  }
+  return normalizePathnameRoute(location.pathname);
 };
 
 export const parseRoute = (pathname: string): RouteState => {
@@ -167,5 +183,15 @@ export const basePathForView = (view: ViewType) => {
 };
 
 export const resolveHashRoutingEntryPath = (pathname: string) => {
-  return hashEntryPathFromPathname(pathname);
+  const { basePrefix } = splitGatewayPath(pathname);
+  if (basePrefix) {
+    return `${basePrefix}/`;
+  }
+  const path = normalize(pathname);
+  const segments = path.split('/').filter(Boolean);
+  if (Object.hasOwn(viewToPath, segments[0])) {
+    const rooted = withBase('/');
+    return rooted || '/';
+  }
+  return pathname || withBase('/') || '/';
 };

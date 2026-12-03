@@ -1,0 +1,46 @@
+--- a/javascript/iroha_js/src/toriiBrowserClient.js
++++ b/javascript/iroha_js/src/toriiBrowserClient.js
+@@ -30,7 +30,8 @@
+ } from "./explorerTransactionProof.js";
+ import { readAccountCapabilitiesResponseV1 } from "./accountCapabilities.js";
+ import {
+-  SCCP_CAPABILITIES_MAX_BYTES, normalizeSccpCapabilitiesV1,
++  SCCP_CAPABILITIES_MAX_BYTES, SCCP_REGISTRY_MAX_BYTES, SCCP_RECENT_MAX_BYTES,
++  normalizeSccpCapabilitiesV1, normalizeSccpRegistryV1, normalizeSccpRecentMessagesV1, sccpRecentParams,
+ } from "./sccpRead.js";
+ import { isExactJsonMediaType } from "./toriiBoundedResponse.js";
+ import { inspectToriiAccountIdentityViaNativeTransport, requireToriiNativeIdentity } from "./nativeAccountInspection.js";
+@@ -2273,6 +2274,22 @@
+     ));
+   }
+
++  async getSccpRegistryV1(options = {}) {
++    const opts = signalOnlyOptions(options, "getSccpRegistryV1 options");
++    return normalizeSccpRegistryV1(await this.#sccpPublicJson(
++      "/v1/sccp/registry", SCCP_REGISTRY_MAX_BYTES, signalFrom(opts),
++    ));
++  }
++
++  async listSccpRecentMessagesV1(options = {}) {
++    const opts = requireSupportedOptions(options, "listSccpRecentMessagesV1 options",
++      new Set(["signal", "direction", "network", "before", "limit"]));
++    const params = sccpRecentParams(opts);
++    return normalizeSccpRecentMessagesV1(await this.#sccpPublicJson(
++      "/v1/sccp/messages/recent", SCCP_RECENT_MAX_BYTES, signalFrom(opts), params,
++    ), params);
++  }
++
+   /**
+    * Page native bond records (`GET /v1/bonds`) as native snake_case JSON:
+    * `{ items, nextCursor, total? }`, at most 20 records and 16 MiB per page.
+--- a/javascript/iroha_js/index.d.ts
++++ b/javascript/iroha_js/index.d.ts
+@@ -10418,6 +10418,8 @@
+   getAccountCapabilities(options?: { signal?: AbortSignal }): Promise<AccountCapabilitiesV1>;
+   /** Public native SCCP metadata; no credentials, proof verification or write authority. */
+   getSccpCapabilitiesV1(options?: SccpPublicReadOptionsV1): Promise<SccpCapabilitiesV1>;
++  getSccpRegistryV1(options?: SccpPublicReadOptionsV1): Promise<SccpRouteV1[]>;
++  listSccpRecentMessagesV1(options?: SccpRecentMessagesOptionsV1): Promise<SccpRecentMessagesV1>;
+   /** Every native bond record (`GET /v1/bonds`). */
+   listBonds(options?: BondRecordPageOptions): Promise<BondRecordPage>;
+   /** One native bond record (`GET /v1/bonds/{bond_id}`); null when the bond is not registered. */

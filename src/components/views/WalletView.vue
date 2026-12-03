@@ -1,18 +1,11 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed } from 'vue';
 import { Icons } from '@/components/ui/Icons';
-import { formatBaseUnits } from '@/services/amounts';
-import {
-  extractAssetDefinitionSelector,
-  resolveAssetDefinitionMetadata,
-  type AssetDefinitionMetadata
-} from '@/services/assets';
 import { formatRelativeTime, formatTimestamp, shorten } from '@/services/format';
 import type { ViewType, WatchAccountState } from '@/types';
 
 const props = defineProps<{
   accountState: WatchAccountState;
-  toriiUrl: string;
 }>();
 
 const emit = defineEmits<{
@@ -24,51 +17,6 @@ const successfulTransactions = computed(
   () => props.accountState.transactions.filter((item) => item.result_ok).length
 );
 
-const assetMetadata = ref<Record<string, AssetDefinitionMetadata | null>>({});
-let assetRequestId = 0;
-
-watch(
-  () => [props.toriiUrl, props.accountState.assets.map((asset) => asset.asset_id).join('|')],
-  async () => {
-    const selectors = [...new Set(props.accountState.assets.map((asset) => extractAssetDefinitionSelector(asset.asset_id)))];
-    const missing = selectors.filter((selector) => !(selector in assetMetadata.value));
-    if (!missing.length) return;
-
-    const requestId = assetRequestId + 1;
-    assetRequestId = requestId;
-    const entries = await Promise.all(
-      missing.map(async (selector) => {
-        try {
-          return [selector, await resolveAssetDefinitionMetadata(props.toriiUrl, selector)] as const;
-        } catch {
-          return [selector, null] as const;
-        }
-      })
-    );
-    if (requestId !== assetRequestId) return;
-    assetMetadata.value = {
-      ...assetMetadata.value,
-      ...Object.fromEntries(entries)
-    };
-  },
-  { immediate: true }
-);
-
-const assetRows = computed(() =>
-  props.accountState.assets.map((asset) => {
-    const selector = extractAssetDefinitionSelector(asset.asset_id);
-    const metadata = assetMetadata.value[selector];
-    const quantity =
-      metadata?.scale === null || metadata?.scale === undefined
-        ? asset.quantity
-        : formatBaseUnits(asset.quantity, metadata.scale);
-    return {
-      id: asset.asset_id,
-      label: metadata?.alias || metadata?.name || selector,
-      quantity
-    };
-  })
-);
 </script>
 
 <template>
@@ -106,7 +54,7 @@ const assetRows = computed(() =>
       <div class="action-row">
         <button class="button" type="button" @click="emit('open-connect')">
           <component :is="Icons.Wallet" :size="16" />
-          Connect / watch
+          Connect wallet
         </button>
         <button class="button is-ghost" type="button" @click="emit('navigate', 'swap')">
           <component :is="Icons.Swap" :size="16" />
@@ -125,16 +73,16 @@ const assetRows = computed(() =>
 
       <section v-if="!accountState.accountId" class="panel empty-state">
         <p class="eyebrow">Read mode</p>
-        <h3 class="panel-title">Set an authority account to load balances and prepare drafts</h3>
+        <h3 class="panel-title">Connect a wallet or choose a read-only watch account</h3>
         <p class="panel-subtitle">
-          Use the wallet drawer to connect a session or watch an account. The same account id flows straight into Swap, DeFi, and Launchpad draft prep.
+          Connect approval authorizes contract calls. A watch account only loads public balances and activity and can be set in More.
         </p>
         <div class="action-row">
           <button class="button" type="button" @click="emit('open-connect')">
-            Open wallet and account setup
+            Connect wallet
           </button>
-          <button class="button is-ghost" type="button" @click="emit('navigate', 'swap')">
-            Go to Swap
+          <button class="button is-ghost" type="button" @click="emit('navigate', 'more')">
+            Set watch account
           </button>
         </div>
       </section>
@@ -161,11 +109,11 @@ const assetRows = computed(() =>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="asset in assetRows" :key="asset.id">
+              <tr v-for="asset in accountState.assets" :key="asset.asset + '/' + asset.scope">
                 <td>
                   <div class="stack stack--tight">
-                    <strong>{{ asset.label }}</strong>
-                    <span class="mono">{{ shorten(asset.id, 16, 12) }}</span>
+                    <strong>{{ asset.asset_alias || asset.asset_name || asset.asset }}</strong>
+                    <span class="mono">{{ shorten(asset.asset, 16, 12) }}</span>
                   </div>
                 </td>
                 <td class="mono">{{ asset.quantity }}</td>
@@ -200,8 +148,8 @@ const assetRows = computed(() =>
               <tr v-for="transaction in accountState.transactions" :key="transaction.entrypoint_hash">
                 <td class="mono">{{ shorten(transaction.entrypoint_hash, 14, 10) }}</td>
                 <td>
-                  <span class="tag" :class="transaction.result_ok ? 'is-success' : 'is-danger'">
-                    {{ transaction.result_ok ? 'ok' : 'failed' }}
+                  <span class="tag" :class="{ 'is-success': transaction.result_ok === true, 'is-danger': transaction.result_ok === false }">
+                    {{ transaction.result_ok == null ? 'unknown' : transaction.result_ok ? 'ok' : 'failed' }}
                   </span>
                 </td>
                 <td :title="formatTimestamp(transaction.timestamp_ms)">

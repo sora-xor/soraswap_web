@@ -1,80 +1,64 @@
+import { browserTransactionPayloadHashHex } from '@iroha/iroha-js/browser';
 import { describe, expect, test } from 'vitest';
 import {
-  buildContractCallConnectSignatureRequest,
-  buildDetachedConnectSignatureRequest
+  bytesToBase64,
+  validatedTransactionPayloadBytes,
+  verifyPreparedTransactionSignature
 } from '@/services/connectSignature';
-import type { ContractCallResponse } from '@/types';
 
-const makeDraft = (overrides: Partial<ContractCallResponse> = {}): ContractCallResponse => ({
-  ok: true,
-  submitted: false,
-  dataspace: 'universal',
-  contract_id: 'dlmm_pool',
-  contract_address: 'sorac1example',
-  code_hash_hex: 'aa',
-  abi_hash_hex: 'bb',
-  creation_time_ms: 1,
-  ...overrides,
-});
+const hexToBytes = (value: string) =>
+  Uint8Array.from(value.match(/.{2}/g) || [], (byte) => Number.parseInt(byte, 16));
 
-describe('connect signature request selection', () => {
-  test('supports generic detached signing payloads outside contract calls', () => {
+describe('Connect transaction signing payloads', () => {
+  test('validates and returns the exact prepared transaction bytes', () => {
+    const payload = new TextEncoder().encode('canonical transaction payload');
+    const signingHash = hexToBytes(browserTransactionPayloadHashHex(payload, 369));
+
     expect(
-      buildDetachedConnectSignatureRequest(
-        {
-          signing_message_b64: 'bridge-proof-message-b64'
-        },
-        'IROHA_TORII_BRIDGE_PROOF'
-      )
-    ).toEqual({
-      type: 'raw',
-      domainTag: 'IROHA_TORII_BRIDGE_PROOF',
-      bytesBase64: 'bridge-proof-message-b64'
-    });
+      validatedTransactionPayloadBytes({
+        transaction_payload_b64: bytesToBase64(payload),
+        signing_message_b64: bytesToBase64(signingHash)
+      }, 369)
+    ).toEqual(payload);
   });
 
-  test('prefers detached signing messages for detached submit', () => {
-    expect(
-      buildContractCallConnectSignatureRequest(
-        makeDraft({
-          transaction_scaffold_b64: 'explicit-scaffold-b64',
-          signed_transaction_b64: 'legacy-scaffold-b64',
-          signing_message_b64: 'detached-message-b64'
-        }),
-        'IROHA_TORII_CONTRACT_CALL'
-      )
-    ).toEqual({
-      type: 'raw',
-      domainTag: 'IROHA_TORII_CONTRACT_CALL',
-      bytesBase64: 'detached-message-b64'
-    });
-  });
-
-  test('falls back to transaction scaffolds when no detached signing message is present', () => {
-    expect(
-      buildContractCallConnectSignatureRequest(
-        makeDraft({
-          transaction_scaffold_b64: 'explicit-scaffold-b64',
-          signed_transaction_b64: null,
-          signing_message_b64: null,
-        }),
-        'IROHA_TORII_CONTRACT_CALL'
-      )
-    ).toEqual({
-      type: 'tx',
-      txBytesBase64: 'explicit-scaffold-b64'
-    });
-  });
-
-  test('rejects drafts that contain no signable payload', () => {
+  test('rejects a signing prehash that is not bound to the payload', () => {
     expect(() =>
-      buildContractCallConnectSignatureRequest(
-        makeDraft({
-          signed_transaction_b64: null,
-          signing_message_b64: null,
-        }),
-        'IROHA_TORII_CONTRACT_CALL'
-      )
-    ).toThrow(/did not include a detached signing message or signable transaction bytes/i);
+      validatedTransactionPayloadBytes({
+        transaction_payload_b64: bytesToBase64(new Uint8Array([1, 2, 3])),
+        signing_message_b64: bytesToBase64(new Uint8Array(32))
+      }, 369)
+    ).toThrow('does not match');
+  });
+
+  test('requires both current draft fields', () => {
+    expect(() => validatedTransactionPayloadBytes({ signing_message_b64: 'AA==' }, 369)).toThrow(
+      'transaction payload and signing prehash'
+    );
+  });
+
+  test('verifies the detached signature with the approval-bound Ed25519 key', async () => {
+    const payload = new TextEncoder().encode('canonical transaction payload');
+    const signingHash = hexToBytes(browserTransactionPayloadHashHex(payload, 369));
+    const draft = {
+      transaction_payload_b64: bytesToBase64(payload),
+      signing_message_b64: bytesToBase64(signingHash)
+    };
+    const keyPair = await globalThis.crypto.subtle.generateKey(
+      { name: 'Ed25519' },
+      true,
+      ['sign', 'verify']
+    );
+    const signature = new Uint8Array(
+      await globalThis.crypto.subtle.sign({ name: 'Ed25519' }, keyPair.privateKey, signingHash)
+    );
+    const publicKey = new Uint8Array(
+      await globalThis.crypto.subtle.exportKey('raw', keyPair.publicKey)
+    );
+
+    await expect(verifyPreparedTransactionSignature(draft, signature, publicKey, 369)).resolves.toEqual(signature);
+    await expect(
+      verifyPreparedTransactionSignature(draft, signature, new Uint8Array(32).fill(0xaa), 369)
+    ).rejects.toThrow('cryptographically approved signing key');
   });
 });

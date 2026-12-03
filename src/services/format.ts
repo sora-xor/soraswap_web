@@ -26,9 +26,16 @@ export const formatPercent = (value: number | null | undefined) => {
   return `${value > 0 ? '+' : ''}${value.toFixed(2)}%`;
 };
 
-export const formatRelativeTime = (timestampMs: number | null | undefined) => {
-  if (!timestampMs) return '--';
-  const deltaMs = timestampMs - Date.now();
+const dateMilliseconds = (value: number | bigint | null | undefined) => {
+  if (value == null) return null;
+  const ms = Number(value);
+  return Number.isSafeInteger(ms) && Math.abs(ms) <= 8_640_000_000_000_000 ? ms : null;
+};
+
+export const formatRelativeTime = (timestampMs: number | bigint | null | undefined) => {
+  const ms = dateMilliseconds(timestampMs);
+  if (ms === null) return '--';
+  const deltaMs = ms - Date.now();
   const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
   const minutes = Math.round(deltaMs / 60000);
   if (Math.abs(minutes) < 60) return rtf.format(minutes, 'minute');
@@ -38,8 +45,8 @@ export const formatRelativeTime = (timestampMs: number | null | undefined) => {
   return rtf.format(days, 'day');
 };
 
-export const formatTimestamp = (timestampMs: number | null | undefined) => {
-  if (!timestampMs) return '--';
-  return new Date(timestampMs).toLocaleString();
+export const formatTimestamp = (timestampMs: number | bigint | null | undefined) => {
+  const ms = dateMilliseconds(timestampMs);
+  return ms === null ? '--' : new Date(ms).toLocaleString();
 };
 

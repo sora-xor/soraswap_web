@@ -1,105 +1,79 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { fetchBridgeCapabilities, type BridgeCapabilities } from '@/services/bridge';
+import { onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { fetchBridgeSnapshot } from '@/services/bridge';
+import { createLatestRequestGate } from '@/services/latestRequest';
 
 const props = defineProps<{ toriiUrl: string }>();
-const capabilities = ref<BridgeCapabilities | null>(null);
+const direction = ref<'inbound' | 'outbound'>('outbound');
+const snapshot = shallowRef<Awaited<ReturnType<typeof fetchBridgeSnapshot>> | null>(null);
 const busy = ref(false);
-const error = ref<string | null>(null);
-let requestId = 0;
-let controller: AbortController | null = null;
-
-const capabilityStatus = computed(() => {
-  if (busy.value) return 'Checking endpoint';
-  if (!capabilities.value) return 'Unavailable';
-  return capabilities.value.initialized ? 'Reported by endpoint' : 'Not initialized';
-});
+const error = ref('');
+const requests = createLatestRequestGate();
 
 const refresh = async () => {
-  const currentRequest = ++requestId;
-  controller?.abort();
-  controller = new AbortController();
-  capabilities.value = null;
-  error.value = null;
+  const request = requests.begin();
+  snapshot.value = null;
   busy.value = true;
+  error.value = '';
   try {
-    const result = await fetchBridgeCapabilities(props.toriiUrl, controller.signal);
-    if (currentRequest === requestId) capabilities.value = result;
+    const result = await fetchBridgeSnapshot(props.toriiUrl, direction.value, request.signal);
+    if (request.isCurrent()) snapshot.value = result;
   } catch (caught) {
-    if (currentRequest === requestId) {
-      error.value = caught instanceof Error ? caught.message : String(caught);
-    }
+    if (request.isCurrent()) error.value = caught instanceof Error ? caught.message : String(caught);
   } finally {
-    if (currentRequest === requestId) busy.value = false;
+    if (request.isCurrent()) busy.value = false;
   }
 };
 
-watch(() => props.toriiUrl, refresh, { immediate: true });
-onBeforeUnmount(() => {
-  requestId += 1;
-  controller?.abort();
-});
+watch([() => props.toriiUrl, direction], refresh, { immediate: true });
+onBeforeUnmount(() => requests.invalidate());
 </script>
 
 <template>
   <div class="view-frame stack">
     <section class="panel is-hero">
       <p class="eyebrow">Crosschain</p>
-      <h2 class="panel-title">Network capabilities</h2>
+      <h2 class="panel-title">Transfer routes</h2>
       <p class="panel-subtitle">
-        Check the crosschain capabilities reported by your Sora endpoint. Transfers and proof submission are not available in SoraSwap yet.
+        View XOR routes and transfer activity reported by Torii. Sending funds requires a deployed SoraSwap settlement adapter.
       </p>
-      <div class="metric-grid">
-        <article class="metric-card">
-          <span class="metric-label">Capabilities</span>
-          <strong class="metric-value">{{ capabilityStatus }}</strong>
-        </article>
-        <article class="metric-card">
-          <span class="metric-label">Chain</span>
-          <strong class="metric-value">{{ capabilities?.chainId || '--' }}</strong>
-        </article>
+      <div v-if="snapshot" class="metric-grid">
         <article class="metric-card">
           <span class="metric-label">Committed height</span>
-          <strong class="metric-value">{{ capabilities?.committedHeight ?? '--' }}</strong>
+          <strong class="metric-value">{{ snapshot.capabilities.committed_height }}</strong>
         </article>
         <article class="metric-card">
-          <span class="metric-label">Bridge generation</span>
-          <strong class="metric-value">{{ capabilities?.currentGeneration ?? '--' }}</strong>
+          <span class="metric-label">Registered routes</span>
+          <strong class="metric-value">{{ snapshot.routes.length }}</strong>
         </article>
       </div>
-      <div class="action-row">
-        <button class="button" type="button" :disabled="busy" @click="refresh">
-          {{ busy ? 'Checking capabilities…' : 'Refresh capabilities' }}
-        </button>
+      <div v-if="snapshot" class="summary-list">
+        <div v-for="route in snapshot.routes" :key="route.route_id">
+          <span>{{ route.route_id }}</span>
+          <strong class="mono">{{ route.escrow }}</strong>
+        </div>
       </div>
+      <button class="button" type="button" :disabled="busy" @click="refresh">
+        {{ busy ? 'Loading routes…' : 'Refresh routes' }}
+      </button>
     </section>
-
-    <div v-if="error" class="notice is-danger" role="alert">{{ error }}</div>
-
+    <p v-if="error" class="notice is-danger" role="alert">{{ error }}</p>
     <section class="panel">
-      <p class="eyebrow">Availability</p>
-      <h3 class="panel-title">Crosschain prerequisites</h3>
-      <p class="panel-subtitle">
-        These are the endpoint's reported prerequisites. They do not establish that a transfer route is deployed or that a proof is verified.
-      </p>
-      <div class="summary-list">
-        <div>
-          <span>Qualified governance ballot</span>
-          <strong>{{ capabilities ? (capabilities.parliamentBindingBallotAvailable ? 'Reported available' : 'Unavailable') : 'Unknown' }}</strong>
-        </div>
-        <div>
-          <span>Reconciliation</span>
-          <strong>{{ capabilities ? (capabilities.reconciliationAvailable ? 'Reported available' : 'Unavailable') : 'Unknown' }}</strong>
-        </div>
-        <div>
-          <span>SoraSwap transfers</span>
-          <strong>Unavailable</strong>
-        </div>
-        <div>
-          <span>Sora endpoint</span>
-          <strong class="mono">{{ toriiUrl }}</strong>
+      <h3 class="panel-title">Recent transfers</h3>
+      <label class="field">
+        <span>Direction</span>
+        <select v-model="direction" class="input">
+          <option value="outbound">From Sora</option>
+          <option value="inbound">To Sora</option>
+        </select>
+      </label>
+      <div v-if="snapshot?.messages.length" class="summary-list">
+        <div v-for="message in snapshot.messages" :key="message.detail.message_id">
+          <span class="mono">{{ message.detail.message_id }}</span>
+          <strong>{{ message.detail.record.status.status }}</strong>
         </div>
       </div>
+      <p v-else-if="snapshot" class="panel-subtitle">Torii returned no recent transfers in this direction.</p>
     </section>
   </div>
 </template>

@@ -1,221 +1,110 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
-  isPipelineStatusComplete,
+  normalizeExplorerMetrics,
+  normalizePipelineTransactionStatus,
   toriiClient,
-  waitForAccountTransactionCommit,
   waitForPipelineTransactionStatus
 } from '@/services/torii';
 
+const TRANSACTION_HASH = 'ab'.repeat(32);
 const originalFetch = globalThis.fetch;
-const MISSING_VAULT_ERROR_HEX =
-  '4e525430000060c93657c10f350760c93657c10f35070074000000000000001a23f9aa1cd7a2f400030000006800000000000000010000005c0000000000000054000000000000006d697373696e6720636f6e7472616374207061796c6f6164206669656c6420607661756c746020666f7220656e747279706f696e7420606465706f7369745f616e645f6d696e745f776974685f61737365747360';
-
 afterEach(() => {
   globalThis.fetch = originalFetch;
   vi.restoreAllMocks();
 });
 
 describe('pipeline status helpers', () => {
-  test('fetchApiVersions falls back to Iroha version headers when the endpoint returns norito', async () => {
-    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response('NRT0...', {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/x-norito',
-          'x-iroha-api-version': '1.1',
-          'x-iroha-api-supported': '1.0, 1.1'
-        }
+  test('normalizes the exact current explorer metrics payload', () => {
+    expect(
+      normalizeExplorerMetrics({
+        peers: 4,
+        domains: 2,
+        accounts: 12,
+        assets: 8,
+        transactions_accepted: 91,
+        transactions_rejected: 3,
+        block: 44,
+        block_created_at: '2026-08-23T12:00:00Z',
+        finalized_block: 43,
+        avg_commit_time: { ms: 250 },
+        avg_block_time: null
       })
-    );
-
-    await expect(toriiClient.fetchApiVersions('https://taira.sora.org')).resolves.toEqual({
-      current_version: '1.1',
-      default_version: '1.1',
-      supported_versions: ['1.0', '1.1']
+    ).toEqual({
+      peers: 4,
+      domains: 2,
+      accounts: 12,
+      assets: 8,
+      transactionsAccepted: 91,
+      transactionsRejected: 3,
+      blockHeight: 44,
+      blockCreatedAt: '2026-08-23T12:00:00Z',
+      finalizedBlockHeight: 43,
+      averageCommitTimeMs: 250,
+      averageBlockTimeMs: null
     });
   });
 
-  test('fetchContractInstances surfaces decoded norito error bodies', async () => {
-    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(Uint8Array.from(Buffer.from(MISSING_VAULT_ERROR_HEX, 'hex')), {
-        status: 400,
-        statusText: 'Bad Request',
-        headers: {
-          'Content-Type': 'application/x-norito'
-        }
-      })
-    );
-
-    await expect(
-      toriiClient.fetchContractInstances('https://taira.sora.org', 'universal')
-    ).rejects.toThrow(
-      '400 Bad Request: missing contract payload field `vault` for entrypoint `deposit_and_mint_with_assets`'
-    );
-  });
-
-  test('fetchGovernanceContractBinding reads one deployed contract binding by address', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          found: true,
-          contract_address: 'tairac1sale',
-          dataspace: 'universal',
-          code_hash_hex: 'abc123'
-        }),
-        {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' }
-        }
-      )
-    );
+  test.each([
+    ['assets', toriiClient.fetchAccountAssets],
+    ['transactions', toriiClient.fetchAccountTransactions]
+  ] as const)('reads account %s through the current SDK collection', async (name, read) => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      items: [], next_cursor: null
+    }));
     globalThis.fetch = fetchMock;
-
-    await expect(
-      toriiClient.fetchGovernanceContractBinding('https://taira.sora.org', 'tairac1sale')
-    ).resolves.toEqual({
-      found: true,
-      contract_address: 'tairac1sale',
-      dataspace: 'universal',
-      code_hash_hex: 'abc123'
+    await expect(read('https://taira.sora.org', 'i105owner', 7)).resolves.toEqual({
+      items: [], nextCursor: null
     });
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(new URL(url.toString()).pathname).toBe(`/v1/accounts/i105owner/${name}/query`);
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toMatchObject({ limit: 7 });
+  });
 
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://taira.sora.org/v1/gov/contracts/tairac1sale',
-      expect.objectContaining({
-        headers: { Accept: 'application/json' }
+  test('rejects partial wallet reads before decoding their rows', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ items: [], next_cursor: null }, {
+      headers: { 'x-iroha-fanout-routes-failed': '1' }
+    }));
+    await expect(toriiClient.fetchAccountAssets('https://taira.sora.org', 'i105owner')).rejects.toThrow('x-iroha-fanout-routes-failed=1');
+  });
+
+  test('rejects the retired Transaction/content pipeline envelope', () => {
+    expect(() =>
+      normalizePipelineTransactionStatus({
+        kind: 'Transaction',
+        content: {
+          hash: TRANSACTION_HASH,
+          status: { kind: 'Applied', content: null },
+          scope: 'global',
+          resolved_from: 'state'
+        }
       })
-    );
+    ).toThrow('unsupported fields');
   });
 
-  test('fetchGovernanceContractBinding treats a missing binding as not found', async () => {
-    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(new Response('', { status: 404 }));
-
-    await expect(
-      toriiClient.fetchGovernanceContractBinding('https://taira.sora.org', 'tairac1missing')
-    ).resolves.toEqual({
-      found: false,
-      contract_address: 'tairac1missing'
-    });
-  });
-
-  test('resolveContractAlias posts the on-chain contract alias target', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          contract_alias: 'sale_factory::launchpad.universal',
-          contract_address: 'tairac1sale',
-          dataspace: 'universal'
-        }),
-        {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' }
-        }
-      )
-    );
-    globalThis.fetch = fetchMock;
-
-    await expect(
-      toriiClient.resolveContractAlias('https://taira.sora.org', 'sale_factory::launchpad.universal')
-    ).resolves.toEqual({
-      contract_alias: 'sale_factory::launchpad.universal',
-      contract_address: 'tairac1sale',
-      dataspace: 'universal'
-    });
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://taira.sora.org/v1/contracts/aliases/resolve',
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({ contract_alias: 'sale_factory::launchpad.universal' })
+  test.each(['global', 'local'])('accepts the current %s scope', (scope) => {
+    expect(
+      normalizePipelineTransactionStatus({
+        hash: TRANSACTION_HASH,
+        status: { kind: 'Applied', block_height: 42 },
+        scope,
+        resolved_from: 'state'
       })
-    );
-  });
-
-  test('fetchAccountAssets normalizes live Taira asset rows', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          items: [
-            {
-              account_id: 'alice#wonderland',
-              asset: '7Dsw1EgqCsPmv9HpEztf26xEL2qo',
-              asset_alias: 'usdt#soraswap.universal',
-              asset_name: 'usdt',
-              quantity: '996300',
-              scope: 'global'
-            },
-            {
-              account_id: 'alice#wonderland',
-              asset_definition_id: '5N3DQmQr8sx9bKRU87WVkqQR6D2j',
-              quantity: '1000000'
-            },
-            {
-              account_id: 'alice#wonderland',
-              asset_name: 'broken'
-            }
-          ],
-          total: 3
-        }),
-        {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' }
-        }
-      )
-    );
-    globalThis.fetch = fetchMock;
-
-    await expect(toriiClient.fetchAccountAssets('https://taira.sora.org', 'alice#wonderland')).resolves.toEqual({
-      items: [
-        {
-          account_id: 'alice#wonderland',
-          asset_id: '7Dsw1EgqCsPmv9HpEztf26xEL2qo',
-          asset_alias: 'usdt#soraswap.universal',
-          asset_name: 'usdt',
-          quantity: '996300',
-          scope: 'global'
-        },
-        {
-          account_id: 'alice#wonderland',
-          asset_id: '5N3DQmQr8sx9bKRU87WVkqQR6D2j',
-          quantity: '1000000'
-        }
-      ],
-      total: 3
-    });
-  });
-
-  test('isPipelineStatusComplete respects Applied and optional Committed', () => {
-    expect(isPipelineStatusComplete('Applied')).toBe(true);
-    expect(isPipelineStatusComplete('Rejected')).toBe(true);
-    expect(isPipelineStatusComplete('Committed')).toBe(false);
-    expect(isPipelineStatusComplete('Committed', true)).toBe(true);
+    ).toMatchObject({ scope });
   });
 
   test('waitForPipelineTransactionStatus polls until a terminal status is returned', async () => {
     const queued = {
-      kind: 'Transaction',
-      content: {
-        hash: 'abcd',
-        status: {
-          kind: 'Queued',
-          content: null
-        },
-        scope: 'auto',
-        resolved_from: 'queue'
-      }
+      hash: TRANSACTION_HASH,
+      status: { kind: 'Queued' },
+      scope: 'global',
+      resolved_from: 'queue'
     };
     const applied = {
-      kind: 'Transaction',
-      content: {
-        hash: 'abcd',
-        status: {
-          kind: 'Applied',
-          block_height: 42,
-          content: null
-        },
-        scope: 'auto',
-        resolved_from: 'state'
-      }
+      hash: TRANSACTION_HASH,
+      status: { kind: 'Applied', block_height: 42 },
+      scope: 'global',
+      resolved_from: 'state'
     };
     const fetchMock = vi
       .fn<typeof fetch>()
@@ -235,143 +124,93 @@ describe('pipeline status helpers', () => {
 
     globalThis.fetch = fetchMock;
 
-    const result = await waitForPipelineTransactionStatus('https://taira.sora.org', 'abcd', {
+    const result = await waitForPipelineTransactionStatus('https://taira.sora.org', TRANSACTION_HASH, {
       maxAttempts: 3,
       baseDelayMs: 0,
       maxDelayMs: 0
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls.every(([input]) => new URL(input.toString()).searchParams.get('scope') === 'global')).toBe(true);
     expect(result).toEqual({
       status: applied,
-      completed: true,
+      outcome: 'succeeded',
       attempts: 3
     });
   });
 
-  test('waitForAccountTransactionCommit polls account history until a new committed transaction is returned', async () => {
-    const fetchMock = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            items: [],
-            total: 0
-          }),
-          {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' }
-          }
-        )
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            items: [
-              {
-                authority: 'alice#wonderland',
-                entrypoint_hash: 'a'.repeat(64),
-                result_ok: true,
-                timestamp_ms: 950
-              },
-              {
-                authority: 'alice#wonderland',
-                entrypoint_hash: 'b'.repeat(64),
-                result_ok: true,
-                timestamp_ms: 1100
-              }
-            ],
-            total: 2
-          }),
-          {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' }
-          }
-        )
-      );
-
-    globalThis.fetch = fetchMock;
-
-    const result = await waitForAccountTransactionCommit('https://taira.sora.org', 'alice#wonderland', {
-      afterTimestampMs: 1000,
-      timestampToleranceMs: 0,
-      maxAttempts: 3,
-      baseDelayMs: 0,
-      maxDelayMs: 0
-    });
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      2,
-      'https://taira.sora.org/v1/accounts/alice%23wonderland/transactions?limit=50',
-      expect.objectContaining({
-        headers: expect.objectContaining({ Accept: 'application/json' })
-      })
-    );
-    expect(result).toEqual({
-      status: {
-        kind: 'Transaction',
-        content: {
-          hash: 'b'.repeat(64),
-          status: {
-            kind: 'Committed',
-            content: null
-          },
-          scope: 'global',
-          resolved_from: 'accounts/transactions'
-        }
-      },
-      completed: true,
-      attempts: 2
-    });
-  });
-
-  test('waitForAccountTransactionCommit reports rejected committed account transactions', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          items: [
-            {
-              authority: 'alice#wonderland',
-              entrypoint_hash: 'c'.repeat(64),
-              result_ok: false,
-              timestamp_ms: 1100
-            }
-          ],
-          total: 1
-        }),
-        {
+  test.each(['Rejected', 'Expired'] as const)(
+    'reports %s as a failed terminal outcome',
+    async (kind) => {
+      const failed = {
+        hash: TRANSACTION_HASH,
+        status: { kind },
+        scope: 'global',
+        resolved_from: 'state'
+      };
+      globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(JSON.stringify(failed), {
           status: 200,
           headers: { 'Content-Type': 'application/json' }
-        }
+        })
+      );
+
+      await expect(
+        waitForPipelineTransactionStatus('https://taira.sora.org', TRANSACTION_HASH, {
+          maxAttempts: 1
+        })
+      ).resolves.toEqual({
+        status: failed,
+        outcome: 'failed',
+        attempts: 1
+      });
+    }
+  );
+
+  test.each([
+    { kind: 'Committed', block_height: 42, source: 'state' },
+    { kind: 'Applied', block_height: 42, source: 'cache' }
+  ])('keeps $kind from $source pending until state-resolved Applied', async ({ kind, block_height, source }) => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      hash: TRANSACTION_HASH, status: { kind, block_height }, scope: 'global', resolved_from: source
+    }));
+    await expect(waitForPipelineTransactionStatus('https://taira.sora.org', TRANSACTION_HASH, {
+      maxAttempts: 1
+    })).resolves.toMatchObject({ outcome: 'pending' });
+  });
+
+  test('rejects a status response for a different transaction hash', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          hash: 'cd'.repeat(32),
+          status: { kind: 'Queued' },
+          scope: 'global',
+          resolved_from: 'queue'
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
       )
     );
 
+    await expect(
+      toriiClient.fetchPipelineTransactionStatus(
+        'https://taira.sora.org',
+        TRANSACTION_HASH
+      )
+    ).rejects.toThrow('does not match');
+  });
+
+  test('cancels pipeline polling before issuing another request', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const fetchMock = vi.fn<typeof fetch>();
     globalThis.fetch = fetchMock;
 
-    const result = await waitForAccountTransactionCommit('https://taira.sora.org', 'alice#wonderland', {
-      afterTimestampMs: 1000,
-      timestampToleranceMs: 0,
-      maxAttempts: 3,
-      baseDelayMs: 0,
-      maxDelayMs: 0
-    });
-
-    expect(result).toEqual({
-      status: {
-        kind: 'Transaction',
-        content: {
-          hash: 'c'.repeat(64),
-          status: {
-            kind: 'Rejected',
-            content: 'Committed account transaction result is not ok'
-          },
-          scope: 'global',
-          resolved_from: 'accounts/transactions'
-        }
-      },
-      completed: true,
-      attempts: 1
-    });
+    await expect(
+      waitForPipelineTransactionStatus('https://taira.sora.org', TRANSACTION_HASH, {
+        signal: controller.signal
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

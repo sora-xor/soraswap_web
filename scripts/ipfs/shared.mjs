@@ -15,16 +15,6 @@ export const DEFAULT_IPNS_KEY_ID = '';
 const DEFAULT_IPFS_GATEWAY = 'http://localhost:8080';
 const DEFAULT_IPFS_API = 'http://127.0.0.1:5001';
 const normalizeGatewayUrl = (value) => (value ? value.replace(/\/+$/, '') : value);
-const IPFS_FALLBACK_VIEWS = ['wallet', 'defi', 'swap', 'launchpad', 'crosschain', 'more'];
-const IPFS_SWAP_TOKENS = ['xor', 'n3x', 'usdt', 'usdc', 'kusd'];
-const ROUTE_FALLBACK_PATHS = [
-  ...IPFS_FALLBACK_VIEWS,
-  'launchpad/create',
-  ...IPFS_SWAP_TOKENS.flatMap((from) =>
-    IPFS_SWAP_TOKENS.filter((to) => to !== from).map((to) => `swap/${from}/${to}`)
-  ),
-];
-
 export const isBase32Cid = (value) => /^b[a-z2-7]+$/.test(value);
 export const dwebPathUrlForCid = (value) => `https://dweb.link/ipfs/${value}/`;
 export const dwebSubdomainUrlForCid = (value) => `https://${value}.ipfs.dweb.link/`;
@@ -404,32 +394,6 @@ const pinAndProvideIpfsCid = async (cid) => {
   await provideIpfsCid(cid);
 };
 
-const writeRouteFallbacks = () => {
-  const distDir = path.join(rootDir, 'dist');
-  const indexPath = path.join(distDir, 'index.html');
-  const faviconPath = path.join(distDir, 'favicon.svg');
-  const bootPath = path.join(distDir, 'boot.js');
-  if (!fs.existsSync(indexPath)) return;
-
-  const indexHtml = fs.readFileSync(indexPath, 'utf8');
-  for (const routePath of ROUTE_FALLBACK_PATHS) {
-    const fallbackDir = path.join(distDir, routePath);
-    const assetPrefix = `${routePath
-      .split('/')
-      .filter(Boolean)
-      .map(() => '..')
-      .join('/')}/assets/`;
-    fs.mkdirSync(fallbackDir, { recursive: true });
-    fs.writeFileSync(path.join(fallbackDir, 'index.html'), indexHtml.replaceAll('./assets/', assetPrefix));
-    if (fs.existsSync(faviconPath)) {
-      fs.copyFileSync(faviconPath, path.join(fallbackDir, 'favicon.svg'));
-    }
-    if (fs.existsSync(bootPath)) {
-      fs.copyFileSync(bootPath, path.join(fallbackDir, 'boot.js'));
-    }
-  }
-};
-
 export const buildAndPublishIpfsSite = async ({
   buildCommand,
   buildArgs,
@@ -441,7 +405,6 @@ export const buildAndPublishIpfsSite = async ({
 
   console.log('[ipfs] Building for IPFS...');
   await runCommand(buildCommand || buildInvocation.buildCommand, buildArgs || buildInvocation.buildArgs);
-  writeRouteFallbacks();
 
   const { stdout } = await runCommand('ipfs', ['add', '-r', '-Q', '--pin=true', 'dist'], {
     capture: true,
