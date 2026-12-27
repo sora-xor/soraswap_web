@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import QRCode from 'qrcode';
 import {
   SORASWAP_CONNECT_PERMISSIONS,
+  connectFetch,
   createRegisteredConnectSession,
   resolveWalletConnectLaunchUri,
-  shouldAllowInsecureConnectWebSocket,
+  retireConnectSession,
 } from '@/services/connect';
 
 const originalFetch = globalThis.fetch;
@@ -15,12 +17,38 @@ afterEach(() => {
 });
 
 describe('connect helpers', () => {
-  test('only allows insecure connect sockets for loopback dev endpoints', () => {
-    expect(shouldAllowInsecureConnectWebSocket('http://127.0.0.1:8080')).toBe(true);
-    expect(shouldAllowInsecureConnectWebSocket('http://localhost:8080')).toBe(true);
-    expect(shouldAllowInsecureConnectWebSocket('http://[::1]:8080')).toBe(true);
-    expect(shouldAllowInsecureConnectWebSocket('https://taira.sora.org')).toBe(false);
-    expect(shouldAllowInsecureConnectWebSocket('http://torii.example')).toBe(false);
+  test.each(['deadline', 'session close'] as const)('cancels a stalled signing-key lookup on %s', async (reason) => {
+    const deadline = new AbortController();
+    const session = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    globalThis.fetch = vi.fn<typeof fetch>(async (_input, init) => {
+      const signal = init!.signal!;
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    });
+    const request = connectFetch('https://taira.sora.org/v1/accounts/alice/signing-key', {
+      signal: session.signal
+    });
+    expect(timeout).toHaveBeenCalledWith(15_000);
+    const error = new DOMException(reason, reason === 'deadline' ? 'TimeoutError' : 'AbortError');
+    (reason === 'deadline' ? deadline : session).abort(error);
+    await expect(request).rejects.toBe(error);
+  });
+
+  test('rejects incomplete successful account reads before a key can be used', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(Response.json({}, {
+      headers: { 'x-iroha-fanout-routes-denied': '1' }
+    }));
+    await expect(connectFetch('https://taira.sora.org/v1/accounts/alice/signing-key'))
+      .rejects.toThrow(/routed read is incomplete/);
+  });
+
+  test.each(['127.0.0.1', 'localhost', '[::1]'])('prevents a dead-end pairing on HTTP loopback %s', async (host) => {
+    globalThis.fetch = vi.fn();
+    await expect(createRegisteredConnectSession(`http://${host}:8080`, NETWORK_ID))
+      .rejects.toThrow(/HTTPS Torii endpoint for account verification/u);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
   test('registers one exact-network session without exposing app credentials to UI state', async () => {
@@ -73,7 +101,13 @@ describe('connect helpers', () => {
     });
     expect(body.sid).toBe(registered.preview.sid);
     expect(body.app_pk).toBe(registered.sdkResponse.app_pk);
-    expect(registered.preview.publicKeyHex).toHaveLength(64);
+    const appKey = Buffer.from(body.app_pk, 'base64url');
+    expect(appKey).toHaveLength(1184);
+    expect(registered.preview.publicKeyHex).toBe(appKey.toString('hex'));
+    expect(new URL(registered.response.wallet_uri).searchParams.get('app_pk')).toBe(body.app_pk);
+    await expect(QRCode.toDataURL(registered.response.wallet_uri, {
+      errorCorrectionLevel: 'L', margin: 4
+    })).resolves.toMatch(/^data:image\/png;base64,/u);
     expect(registered.preview.walletUri).toContain(`sid=${registered.preview.sid}`);
     expect(registered.preview.wsUrl).toBe(
       `wss://taira.sora.org/v1/connect/ws?sid=${registered.preview.sid}&role=app`
@@ -86,6 +120,22 @@ describe('connect helpers', () => {
     expect(registered.response).not.toHaveProperty('token_app');
     expect(registered.response).not.toHaveProperty('token_management');
     expect(registered.sdkResponse.token_app).toBe('a'.repeat(43));
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await retireConnectSession('https://taira.sora.org', registered);
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({
+      method: 'DELETE', redirect: 'error', credentials: 'omit', cache: 'no-store',
+      signal: expect.any(AbortSignal),
+      headers: { Authorization: `Bearer ${'c'.repeat(43)}` }
+    });
+  });
+
+  test('explains a rejected ML-KEM registration without retrying with another transport', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({ code: 'query_validation_failed', message: 'malformed request' }, { status: 400 })
+    );
+    await expect(createRegisteredConnectSession('https://taira.sora.org', NETWORK_ID))
+      .rejects.toThrow(/HTTP 400.*ML-KEM-768/u);
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
   test('rejects retired UUID chain identifiers', async () => {

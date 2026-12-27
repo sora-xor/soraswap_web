@@ -1,13 +1,9 @@
-// The native SDK admits account addresses and derives signing keys for release tooling.
-import { irohaRoot } from './iroha-workspace.mjs';
-import path from 'node:path';
-
-process.env.IROHA_JS_NATIVE_DIR ??= path.resolve(irohaRoot, 'javascript/iroha_js/native');
-
+// Use the pinned SDK's commitment codec and Ed25519 keys for release tooling.
 export {
-  AccountAddress,
+  AccountIdBytes,
   NetworkId,
   buildCanonicalJsonRequest,
+  buildRegisterSmartContractCodeInstruction,
   deriveContractAddress,
   publicKeyFromPrivate,
   signEd25519

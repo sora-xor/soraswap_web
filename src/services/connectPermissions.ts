@@ -33,7 +33,8 @@ function option<T>(r: Reader, decode: (r: Reader) => T) {
   return r.field(decode);
 }
 
-const utf8 = new TextDecoder('utf-8', { fatal: true });
+// Each field is a signed string. Preserve a leading U+FEFF as part of its name.
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 function strings(r: Reader) {
   const count = r.length();
   if (count > 256) throw new Error('Too many Connect permission fields.');

@@ -1,0 +1,89 @@
+--- /dev/null
++++ b/javascript/iroha_js/src/contractStateKey.js
+@@ -0,0 +1,70 @@
++import { Buffer } from "buffer";
++import { blake2b256 } from "./blake2b.js";
++import { assertCanonicalIrohaName } from "./instructionBuilderPrimitives.js";
++import {
++  BufferReader, COMPACT_LEN_FLAG, readNoritoField, validateNoritoFrame, withNoritoWireLayout,
++} from "./noritoValueCodecs.js";
++import { NumericV1 } from "./numericV1.js";
++
++// ivm_abi::state_value::state_value_schema_hash_v1 of the encoded scalar schemas.
++const SCHEMAS = {
++  Name: "edc9e57d252c5de2e018946d0954e0d5db315595be901003a67074390c3688cb",
++  int: "39bbc9695850a42789ce31433059f464d604dcddc75f95877644286936995bff",
++};
++const STATE_MAP_MAX_KEY_BYTES = 4096;
++const PREFIX = "record-";
++
++function frame(bytes, expectedTypeName, flags) {
++  if (bytes.length < 4 || bytes.readUInt32BE(0) !== 0x4e525430) throw new Error("Invalid NRT0 frame");
++  const decoded = validateNoritoFrame(bytes, {
++    expectedTypeName, expectedLayout: "current", expectedPaddingLength: 0, requireNonEmptyPayload: true,
++  });
++  if (decoded.flags !== flags) throw new Error("Unexpected state map key frame flags");
++  return new BufferReader(decoded.payload, expectedTypeName, flags);
++}
++
++function decodeNamePointer(pointer) {
++  // Name TLV v1: u16 type, u8 version, u32 length, Norito Name, Iroha hash.
++  if (pointer.length < 39 || pointer.readUInt16BE(0) !== 3 || pointer[2] !== 1 ||
++      pointer.readUInt32BE(3) !== pointer.length - 39) {
++    throw new Error("Invalid state map Name pointer");
++  }
++  const payload = pointer.subarray(7, -32);
++  const digest = blake2b256(payload);
++  digest[31] |= 1;
++  if (!pointer.subarray(-32).equals(Buffer.from(digest))) throw new Error("Invalid state map Name hash");
++  const name = frame(payload, "iroha_data_model::name::model::Name", COMPACT_LEN_FLAG);
++  const utf8 = readNoritoField(name, "name");
++  name.assertEof();
++  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(utf8);
++  return assertCanonicalIrohaName(text, "state map key");
++}
++
++/** Validate a standalone Name pointer from a committed contract event. */
++export function decodeContractNamePointer(bytes) {
++  if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected a Name pointer");
++  return withNoritoWireLayout("current", () => decodeNamePointer(Buffer.from(bytes)), 0);
++}
++
++/** Decode a Torii record- suffix for one scalar StateMap key, preserving arbitrary precision. */
++export function decodeContractStateKey(suffix, keyType) {
++  if (keyType !== "Name" && keyType !== "int") throw new TypeError("Unsupported state map key type");
++  if (typeof suffix !== "string" || suffix.length > PREFIX.length + STATE_MAP_MAX_KEY_BYTES * 2 ||
++      !/^record-(?:[0-9a-f]{2})+$/u.test(suffix)) {
++    throw new TypeError("Invalid Torii state map record suffix");
++  }
++  return withNoritoWireLayout("current", () => {
++    const bytes = Buffer.from(suffix.slice(PREFIX.length), "hex");
++    const outer = frame(bytes, "iroha.kotodama.StateValueRecordV1", 0);
++    const record = new BufferReader(readNoritoField(outer, "record"), "StateValueRecordV1", 0);
++    outer.assertEof();
++    if (record.readBytes(4, "magic").toString("hex") !== "4b525631" ||
++        record.readBytes(32, "schema").toString("hex") !== SCHEMAS[keyType] ||
++        record.readU16LE("count") !== 1 || record.readU8("tag") !== 2) {
++      throw new Error("Expected a single " + keyType + " pointer in the state map key");
++    }
++    const pointer = record.readBytes(record.readU32LE("length"), "pointer");
++    record.assertEof();
++    return keyType === "int" ? NumericV1.decodeIntEnvelope(pointer).toString() : decodeNamePointer(pointer);
++  }, 0);
++}
+--- a/javascript/iroha_js/src/browser.js
++++ b/javascript/iroha_js/src/browser.js
+@@ -1,2 +1,3 @@
++export { decodeContractNamePointer, decodeContractStateKey } from "./contractStateKey.js";
+ export { AnonymousBallotClientV1, AnonymousBallotRefusal } from "./anonymousBallot.js";
+ export {
+--- a/javascript/iroha_js/browser.d.ts
++++ b/javascript/iroha_js/browser.d.ts
+@@ -1,3 +1,7 @@
++/** Decode a standalone typed Name pointer from a contract event. */
++export function decodeContractNamePointer(bytes: Uint8Array): string;
++/** Decode the canonical StateValueRecordV1 suffix from a Torii contract-state prefix row. */
++export function decodeContractStateKey(suffix: string, keyType: "Name" | "int"): string;
+ export { AnonymousBallotClientV1, AnonymousBallotRefusal } from "./anonymous-ballot.js";
+ /** Type surface for the tree-shakeable, browser-safe aggregate entry point. */
+ export type * from "./index.js";

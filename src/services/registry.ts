@@ -1,4 +1,5 @@
 import { generatedSoraswapRegistry } from '@/generated/soraswapRegistry';
+import taira from '@/data/taira.json';
 import type {
   ModuleRegistrySummary,
   RegistryCoverageSummary,
@@ -63,7 +64,12 @@ const MODULE_ROLE_MAP: Record<string, ContractRole[]> = {
 
 export const resolveContractKeyForRole = (role: ContractRole) => CONTRACT_KEY_BY_ROLE[role];
 
-export const createRegistryAccess = (registry: SoraswapContractRegistry) => {
+export const createRegistryAccess = (source: SoraswapContractRegistry) => {
+  // Refuse stale generated modules even when an endpoint reports the same old genesis.
+  const registry: SoraswapContractRegistry =
+    source.status === 'ready' && source.sourceEnv === 'testnet' && source.networkId !== taira.networkId
+      ? { status: 'unavailable', sourceEnv: 'testnet', reason: 'current-deployment-evidence-required', contracts: [] }
+      : source;
   const registryEntries = registry.contracts;
   const registryByContractKey = new Map(
     registryEntries.map((entry) => [entry.contractKey, entry])

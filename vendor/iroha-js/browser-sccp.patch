@@ -1,41 +1,85 @@
 --- a/javascript/iroha_js/src/toriiBrowserClient.js
 +++ b/javascript/iroha_js/src/toriiBrowserClient.js
-@@ -30,7 +30,8 @@
- } from "./explorerTransactionProof.js";
- import { readAccountCapabilitiesResponseV1 } from "./accountCapabilities.js";
+@@ -39,4 +39,5 @@
  import {
 -  SCCP_CAPABILITIES_MAX_BYTES, normalizeSccpCapabilitiesV1,
 +  SCCP_CAPABILITIES_MAX_BYTES, SCCP_REGISTRY_MAX_BYTES, SCCP_RECENT_MAX_BYTES,
 +  normalizeSccpCapabilitiesV1, normalizeSccpRegistryV1, normalizeSccpRecentMessagesV1, sccpRecentParams,
  } from "./sccpRead.js";
- import { isExactJsonMediaType } from "./toriiBoundedResponse.js";
- import { inspectToriiAccountIdentityViaNativeTransport, requireToriiNativeIdentity } from "./nativeAccountInspection.js";
-@@ -2273,6 +2274,22 @@
-     ));
+ import {
+@@ -2292,4 +2293,32 @@
    }
 
++  // Torii owns I105 validation in browsers. Check each distinct literal only
++  // after the bounded public page has passed all of its structural checks.
++  async #inspectSccpAccounts(decode, signal) {
++    const accounts = new Set();
++    const page = decode(account => accounts.add(account));
++    const ids = [...accounts];
++    for (let i = 0; i < ids.length; i += 4) {
++      await Promise.all(ids.slice(i, i + 4).map(id => this.inspectAccountIdentity(id, { signal })));
++    }
++    return page;
++  }
++
 +  async getSccpRegistryV1(options = {}) {
 +    const opts = signalOnlyOptions(options, "getSccpRegistryV1 options");
-+    return normalizeSccpRegistryV1(await this.#sccpPublicJson(
-+      "/v1/sccp/registry", SCCP_REGISTRY_MAX_BYTES, signalFrom(opts),
-+    ));
++    const signal = signalFrom(opts);
++    const value = await this.#sccpPublicJson("/v1/sccp/registry", SCCP_REGISTRY_MAX_BYTES, signal);
++    return this.#inspectSccpAccounts(check => normalizeSccpRegistryV1(value, check), signal);
 +  }
 +
 +  async listSccpRecentMessagesV1(options = {}) {
 +    const opts = requireSupportedOptions(options, "listSccpRecentMessagesV1 options",
 +      new Set(["signal", "direction", "network", "before", "limit"]));
 +    const params = sccpRecentParams(opts);
-+    return normalizeSccpRecentMessagesV1(await this.#sccpPublicJson(
-+      "/v1/sccp/messages/recent", SCCP_RECENT_MAX_BYTES, signalFrom(opts), params,
-+    ), params);
++    const signal = signalFrom(opts);
++    const value = await this.#sccpPublicJson("/v1/sccp/messages/recent", SCCP_RECENT_MAX_BYTES, signal, params);
++    return this.#inspectSccpAccounts(check => normalizeSccpRecentMessagesV1(value, params, check), signal);
 +  }
 +
    /**
     * Page native bond records (`GET /v1/bonds`) as native snake_case JSON:
-    * `{ items, nextCursor, total? }`, at most 20 records and 16 MiB per page.
+--- a/javascript/iroha_js/src/sccpRead.js
++++ b/javascript/iroha_js/src/sccpRead.js
+@@ -101,8 +101,5 @@
+ }
+ const hash = hex(32);
+-function account(value, context) {
+-  text(value, context);
+-  parseCanonicalI105AccountLiteral(value);
+-}
++const account = text;
+ function tagged(tag, content, variants) {
+   return (value, context) => {
+@@ -240,9 +237,10 @@
+
+ /** Check native registry records and preserve their original snake_case JSON. */
+-export function normalizeSccpRegistryV1(value) {
++export function normalizeSccpRegistryV1(value, checkAccount = parseCanonicalI105AccountLiteral) {
+   const context = "SCCP registry response";
+   array(route, Object.keys(EXTERNAL_NETWORKS).length)(value, context);
+   uniqueNetworks(value, context);
+   for (const entry of value) {
++    checkAccount(entry.escrow);
+     if (entry.route_id !== ROUTE_IDS[entry.network.network]) fail(`${context}.route_id`, "the current network route id");
+     for (const item of Object.values(entry.revisions)) {
+@@ -292,5 +290,5 @@
+
+ /** Check the requested direction, network, page bound, native rows and cursor. */
+-export function normalizeSccpRecentMessagesV1(value, params) {
++export function normalizeSccpRecentMessagesV1(value, params, checkAccount = parseCanonicalI105AccountLiteral) {
+   const context = "SCCP recent messages response";
+   fields({ messages: array(message, params.limit), next_before: nullable(text) })(value, context);
+@@ -298,4 +296,5 @@
+   const seen = new Set();
+   for (const entry of value.messages) {
++    if (entry.direction === "outbound") checkAccount(entry.detail.record.sender);
+     if (entry.direction !== params.direction) fail(`${context}.direction`, "the requested direction");
+     if (params.network !== undefined && entry.detail.record.network.network !== EXTERNAL_NETWORKS[params.network]) {
 --- a/javascript/iroha_js/index.d.ts
 +++ b/javascript/iroha_js/index.d.ts
-@@ -10418,6 +10418,8 @@
+@@ -10422,6 +10422,8 @@
    getAccountCapabilities(options?: { signal?: AbortSignal }): Promise<AccountCapabilitiesV1>;
    /** Public native SCCP metadata; no credentials, proof verification or write authority. */
    getSccpCapabilitiesV1(options?: SccpPublicReadOptionsV1): Promise<SccpCapabilitiesV1>;
@@ -44,3 +88,14 @@
    /** Every native bond record (`GET /v1/bonds`). */
    listBonds(options?: BondRecordPageOptions): Promise<BondRecordPage>;
    /** One native bond record (`GET /v1/bonds/{bond_id}`); null when the bond is not registered. */
+--- a/javascript/iroha_js/sccp-read.d.ts
++++ b/javascript/iroha_js/sccp-read.d.ts
+@@ -100,7 +100,7 @@
+ }
+ export interface SccpRouteV1 {
+   network: SccpExternalNetworkV1;
+-  route_id: "taira_eth_xor" | "taira_bsc_xor" | "taira_ton_xor";
++  route_id: "taira_eth_xor" | "taira_bsc_xor" | "taira_ton_xor" | "taira_ton_testnet_xor" | "taira_ton_testnet_kusd";
+   /** Canonical I105 account literal. */
+   escrow: string;
+   stranded: string;

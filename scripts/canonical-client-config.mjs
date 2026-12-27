@@ -1,12 +1,15 @@
-import { AccountAddress, publicKeyFromPrivate, NetworkId } from './iroha-node.mjs';
-import { readFile, stat } from 'node:fs/promises';
+import { AccountIdBytes, publicKeyFromPrivate, NetworkId } from './iroha-node.mjs';
+import { constants } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { parse } from 'smol-toml';
+import taira from '../src/data/taira.json' with { type: 'json' };
 
-const TAIRA_CHAIN_DISCRIMINANT = 369;
-const LOCAL_CHAIN_DISCRIMINANT = 753;
-const CURRENT_PROFILES = new Set(['taira', 'sora', 'local', 'default']);
+const PUBLIC_PROFILES = new Map([['taira', taira.accountPrefix], ['minamoto', 753]]);
 const CURRENT_ENVIRONMENTS = new Set(['testnet', 'local', 'production']);
 const MAX_PUBLIC_IDENTITY_FILE_BYTES = 512;
+// SoraSwap uses Ed25519 for detached submission. Six prefix characters, 64 hex digits, optional LF.
+const MAX_ED25519_FILE_BYTES = 71;
 
 const requireExactString = (value, label) => {
   if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) {
@@ -15,47 +18,54 @@ const requireExactString = (value, label) => {
   return value;
 };
 
-const readOptionalQuotedTomlField = (config, sectionName, field) => {
-  let activeSection = '';
-  for (const line of config.split(/\r?\n/u)) {
-    const section = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/u);
-    if (section) {
-      activeSection = section[1];
-      continue;
+const parseClient = (bytes, filePath) => {
+  try {
+    // Keep TOML integers distinguishable from floating-point literals such as 369.0.
+    return parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes), { integersAsBigInt: true });
+  } catch {
+    // TOML diagnostics can quote the surrounding private key.
+    throw new Error(`${filePath} must contain valid UTF-8 TOML`);
+  }
+};
+
+const readClientFile = async (configPath, relative, label, privateFile = false) => {
+  const filePath = path.resolve(path.dirname(configPath), requireExactString(relative, label));
+  const limit = privateFile ? MAX_ED25519_FILE_BYTES : MAX_PUBLIC_IDENTITY_FILE_BYTES;
+  const handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile()) throw new Error(`${label} must reference a regular file`);
+    if (privateFile && process.getuid && (
+      before.uid !== BigInt(process.getuid()) || (before.mode & 0o077n) !== 0n || before.nlink !== 1n
+    )) {
+      throw new Error(`${label} must be a private, single-link file owned by the current user`);
     }
-    if (activeSection !== sectionName) continue;
-    const assignment = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*"([^"]*)"\s*(?:#.*)?$/u);
-    if (assignment?.[1] === field) return assignment[2];
-  }
-  return null;
-};
-
-const readQuotedTomlField = (config, sectionName, field, label) => {
-  const value = readOptionalQuotedTomlField(config, sectionName, field);
-  if (value !== null) return value;
-  throw new Error(`${label} is missing`);
-};
-
-const readOptionalIntegerTomlField = (config, sectionName, field) => {
-  let activeSection = '';
-  for (const line of config.split(/\r?\n/u)) {
-    const section = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/u);
-    if (section) {
-      activeSection = section[1];
-      continue;
+    if (before.size > limit) throw new Error(`${label} exceeds ${limit} bytes`);
+    const buffer = Buffer.alloc(limit + 1);
+    try {
+      const { bytesRead } = await handle.read(buffer);
+      const after = await handle.stat({ bigint: true });
+      if (BigInt(bytesRead) !== before.size || after.size !== before.size ||
+          after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) {
+        throw new Error(`${label} changed during the read`);
+      }
+      return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, bytesRead));
+    } finally {
+      buffer.fill(0);
     }
-    if (activeSection !== sectionName) continue;
-    const assignment = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*([0-9]+)\s*(?:#.*)?$/u);
-    if (assignment?.[1] === field) return Number(assignment[2]);
+  } finally {
+    await handle.close();
   }
-  return null;
 };
 
-const requireU16 = (value, label) => {
-  if (!Number.isSafeInteger(value) || value < 0 || value > 65_535) {
-    throw new Error(`${label} must be a u16 integer`);
+const readSigningKey = async (account, filePath) => {
+  const { private_key: inline, private_key_file: file } = account;
+  if ((inline === undefined) === (file === undefined)) {
+    throw new Error(`${filePath} must configure exactly one of account.private_key or account.private_key_file`);
   }
-  return value;
+  if (file === undefined) return decodeEd25519PrivateKey(inline);
+  const text = await readClientFile(filePath, file, 'account.private_key_file', true);
+  return decodeEd25519PrivateKey(text.endsWith('\n') ? text.slice(0, -1) : text);
 };
 
 const decodeEd25519PublicKey = (literal) => {
@@ -93,119 +103,45 @@ const parseCanonicalNetworkId = (literal, label) => {
 };
 
 const readCanonicalNetworkId = async (config, filePath) => {
-  const inline = readOptionalQuotedTomlField(config, '', 'network_id');
-  const identityFile = readOptionalQuotedTomlField(config, '', 'network_id_file');
-  if ((inline === null) === (identityFile === null)) {
-    throw new Error(
-      `${filePath} must configure exactly one of network_id or network_id_file`
-    );
+  const { network_id: inline, network_id_file: file } = config;
+  if ((inline === undefined) === (file === undefined)) {
+    throw new Error(`${filePath} must configure exactly one of network_id or network_id_file`);
   }
-  if (inline !== null) {
-    return parseCanonicalNetworkId(inline, `${filePath} network_id`);
+  if (file === undefined) return parseCanonicalNetworkId(inline, `${filePath} network_id`);
+  const text = await readClientFile(filePath, file, 'network_id_file');
+  if (!/^[^\r\n]+\n$/u.test(text)) {
+    throw new Error(`${filePath} network_id_file must contain exactly one LF-terminated canonical NetworkId`);
   }
-
-  const configuredPath = requireExactString(
-    identityFile,
-    `${filePath} network_id_file`
-  );
-  const identityPath = path.resolve(path.dirname(filePath), configuredPath);
-  const metadata = await stat(identityPath);
-  if (!metadata.isFile()) {
-    throw new Error(`${filePath} network_id_file must reference a regular file`);
-  }
-  if (metadata.size > MAX_PUBLIC_IDENTITY_FILE_BYTES) {
-    throw new Error(
-      `${filePath} network_id_file exceeds ${MAX_PUBLIC_IDENTITY_FILE_BYTES} bytes`
-    );
-  }
-  const bytes = await readFile(identityPath);
-  if (bytes.length > MAX_PUBLIC_IDENTITY_FILE_BYTES) {
-    throw new Error(
-      `${filePath} network_id_file exceeds ${MAX_PUBLIC_IDENTITY_FILE_BYTES} bytes`
-    );
-  }
-  const encoded = bytes.toString('utf8');
-  if (!Buffer.from(encoded, 'utf8').equals(bytes)) {
-    throw new Error(`${filePath} network_id_file must contain UTF-8 text`);
-  }
-  if (
-    !encoded.endsWith('\n') ||
-    encoded.length === 1 ||
-    encoded.slice(0, -1).includes('\n') ||
-    encoded.includes('\r')
-  ) {
-    throw new Error(
-      `${filePath} network_id_file must contain exactly one LF-terminated canonical NetworkId`
-    );
-  }
-  const networkId = parseCanonicalNetworkId(
-    encoded.slice(0, -1),
-    `${filePath} network_id_file`
-  );
-  if (encoded !== `${networkId.toString()}\n`) {
-    throw new Error(`${filePath} network_id_file must use the canonical record encoding`);
-  }
-  return networkId;
+  return parseCanonicalNetworkId(text.slice(0, -1), `${filePath} network_id_file`);
 };
 
-const resolveChainDiscriminant = (
-  filePath,
-  profile,
-  configuredChainDiscriminant,
-  expectedEnvironment
-) => {
-  if (profile !== null && !CURRENT_PROFILES.has(profile)) {
-    throw new Error(`${filePath} account.profile is not a current canonical profile`);
+// Match iroha::config::resolve_account_chain_discriminant. The selected
+// environment constrains the configured identity, it never supplies one.
+const resolveChainDiscriminant = (filePath, profile, explicit, environment) => {
+  if (explicit !== undefined && (typeof explicit !== 'bigint' || explicit < 1n || explicit > 65_535n)) {
+    throw new Error(`${filePath} account.chain_discriminant must be a nonzero TOML u16 integer`);
   }
-  if (configuredChainDiscriminant !== null) {
-    requireU16(configuredChainDiscriminant, `${filePath} account.chain_discriminant`);
+  if (profile !== null && !PUBLIC_PROFILES.has(profile)) {
+    throw new Error(`${filePath} account.profile must be taira or minamoto`);
   }
-
-  if (expectedEnvironment === 'testnet') {
-    if (profile !== null && profile !== 'taira') {
-      throw new Error(`${filePath} account.profile must be exactly taira for testnet`);
-    }
-    if (
-      configuredChainDiscriminant !== null &&
-      configuredChainDiscriminant !== TAIRA_CHAIN_DISCRIMINANT
-    ) {
-      throw new Error(
-        `${filePath} account.chain_discriminant must be ${TAIRA_CHAIN_DISCRIMINANT} for Taira`
-      );
-    }
-    return TAIRA_CHAIN_DISCRIMINANT;
+  if (profile === null && explicit === undefined) {
+    throw new Error(`${filePath} requires account.profile or an explicit account.chain_discriminant`);
   }
-
-  if (expectedEnvironment === 'local') {
-    if (profile === 'taira') {
-      throw new Error(`${filePath} account.profile cannot be taira for a local target`);
-    }
-    return configuredChainDiscriminant ?? LOCAL_CHAIN_DISCRIMINANT;
+  const profiled = PUBLIC_PROFILES.get(profile);
+  if (profiled !== undefined && explicit !== undefined && Number(explicit) !== profiled) {
+    throw new Error(`${filePath} account.chain_discriminant must be ${profiled} for profile ${profile}`);
   }
-
-  if (expectedEnvironment === 'production') {
-    if (profile !== null) {
-      throw new Error(`${filePath} account.profile must be absent for production`);
-    }
-    if (configuredChainDiscriminant === null) {
-      throw new Error(`${filePath} account.chain_discriminant is required for production`);
-    }
-    return configuredChainDiscriminant;
+  const value = profiled ?? Number(explicit);
+  if (environment === 'testnet' && value !== PUBLIC_PROFILES.get('taira')) {
+    throw new Error(`${filePath} account.chain_discriminant must be 369 for Taira`);
   }
-
-  if (configuredChainDiscriminant !== null) {
-    if (profile === 'taira' && configuredChainDiscriminant !== TAIRA_CHAIN_DISCRIMINANT) {
-      throw new Error(
-        `${filePath} account.chain_discriminant must be ${TAIRA_CHAIN_DISCRIMINANT} for profile taira`
-      );
-    }
-    return configuredChainDiscriminant;
+  if ((environment === 'local' || environment === 'production') && profile === 'taira') {
+    throw new Error(`${filePath} account.profile cannot be taira for a ${environment} target`);
   }
-  if (profile === 'taira') return TAIRA_CHAIN_DISCRIMINANT;
-  if (profile === 'sora' || profile === 'local' || profile === 'default') {
-    return LOCAL_CHAIN_DISCRIMINANT;
+  if (environment === 'production' && explicit === undefined) {
+    throw new Error(`${filePath} account.chain_discriminant is required for production`);
   }
-  throw new Error(`${filePath} account.chain_discriminant is missing`);
+  return value;
 };
 
 export const readCanonicalClientConfig = async (filePath, options = {}) => {
@@ -214,38 +150,43 @@ export const readCanonicalClientConfig = async (filePath, options = {}) => {
     throw new Error(`Unsupported expected client environment ${JSON.stringify(expectedEnvironment)}`);
   }
 
-  const config = await readFile(filePath, 'utf8');
-  const toriiUrl = requireExactString(
-    readQuotedTomlField(config, '', 'torii_url', `${filePath} torii_url`),
-    `${filePath} torii_url`
-  ).replace(/\/+$/u, '');
+  const config = parseClient(await readFile(filePath), filePath);
+  const chain = requireExactString(config.chain, `${filePath} chain`);
+  if (expectedEnvironment === 'testnet' && chain !== taira.chain) {
+    throw new Error(`${filePath} chain does not match Taira (${taira.chain})`);
+  }
+  const toriiUrl = requireExactString(config.torii_url, `${filePath} torii_url`).replace(/\/+$/u, '');
   const networkId = await readCanonicalNetworkId(config, filePath);
-  const publicKey = decodeEd25519PublicKey(
-    readQuotedTomlField(config, 'account', 'public_key', `${filePath} account.public_key`)
-  );
-  const privateKey = decodeEd25519PrivateKey(
-    readQuotedTomlField(config, 'account', 'private_key', `${filePath} account.private_key`)
-  );
-  const profile = readOptionalQuotedTomlField(config, 'account', 'profile');
+  if (expectedEnvironment === 'testnet' && networkId.toString() !== taira.networkId) {
+    throw new Error(`${filePath} NetworkId does not match the current Taira genesis block`);
+  }
+  const { account } = config;
+  if (!account || typeof account !== 'object' || Array.isArray(account)) {
+    throw new Error(`${filePath} account must be a TOML table`);
+  }
+  const profile = account.profile === undefined ? null
+    : requireExactString(account.profile, 'account.profile').toLowerCase();
   const chainDiscriminant = resolveChainDiscriminant(
-    filePath,
-    profile,
-    readOptionalIntegerTomlField(config, 'account', 'chain_discriminant'),
-    expectedEnvironment
+    filePath, profile, account.chain_discriminant, expectedEnvironment
   );
+  const publicKey = decodeEd25519PublicKey(account.public_key);
+  const privateKey = await readSigningKey(account, filePath);
 
-  if (!publicKeyFromPrivate(privateKey).equals(publicKey)) {
+  // Both client literals above are explicitly Ed25519. The SDK defaults to ML-DSA.
+  const algorithm = 'ed25519';
+  if (!publicKeyFromPrivate(privateKey, { algorithm }).equals(publicKey)) {
     throw new Error(`${filePath} account.private_key does not match account.public_key`);
   }
-  const authority = AccountAddress.fromAccount({ publicKey }).toI105(chainDiscriminant);
+  const authority = AccountIdBytes.singleKey(algorithm, publicKey).toI105(chainDiscriminant);
   return {
     authority,
     publicKey,
     privateKey,
+    chain,
     networkId,
     toriiUrl,
     profile,
     chainDiscriminant,
-    canonicalAuth: Object.freeze({ accountId: authority, networkId, privateKey }),
+    canonicalAuth: Object.freeze({ accountId: authority, chain, networkId, privateKey }),
   };
 };

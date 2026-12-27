@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { NetworkId } from './iroha-node.mjs';
 import { validateCurrentContractManifest } from './contract-manifest.mjs';
 import { validateCurrentDeploymentRecord } from './deployment-record.mjs';
@@ -77,18 +78,40 @@ const rejectDuplicateField = (contracts, field) => {
   }
 };
 
-const pickSource = async () => {
-  const candidate = sourceCandidates.find((entry) => entry.env === requestedEnv);
-  if (!candidate) {
-    throw new Error(`Unsupported SORASWAP_REGISTRY_ENV "${requestedEnv}".`);
+// A shared spot deployment has its own evidence directory. Never complete a
+// partial pair with a contract from the full release or from a local network.
+const spotKeys = ['dlmm.dlmm_pool', 'dlmm.dlmm_router'];
+const swapParams = [
+  { name: 'amount_in', type_name: 'quantity' },
+  { name: 'input_is_base', type_name: 'int' },
+  { name: 'min_out', type_name: 'quantity' },
+];
+
+const validateSpotContract = (deployment, manifest) => {
+  const name = deployment.contractKey.split('.')[1];
+  const alias = `${name}::dlmm.universal`;
+  if (deployment.contractAlias !== alias || deployment.contractSource !== `contracts/dlmm/${name}.ko`) {
+    throw new Error(`Taira spot evidence must bind ${deployment.contractKey} to ${alias} and its exact source.`);
   }
-  const pairs = await collectDeploymentPairs(candidate.dir);
-  if (pairs.length === 0) {
-    throw new Error(
-      `No exact deployment manifest pairs found for requested env "${requestedEnv}".`,
-    );
+  const requireBinding = (selector, kind, params, result) => {
+    const entry = manifest.entrypoints.find((item) => item.name === selector);
+    const authorization = kind === 'View'
+      ? { kind: 'Anyone', value: null }
+      : { kind: 'Permission', value: 'AssetOps' };
+    if (entry?.kind.kind !== kind || !isDeepStrictEqual(entry.params, params) ||
+        entry.return_type !== result || !isDeepStrictEqual(entry.authorization, authorization)) {
+      throw new Error(`Taira spot ${alias} must declare the current ${kind} binding for ${selector}.`);
+    }
+  };
+  if (name === 'dlmm_pool') {
+    requireBinding('pool_config', 'View', [], '(AssetDefinitionId, AssetDefinitionId, AccountId, int, int, int)');
+  } else {
+    requireBinding('quote_direct', 'View', swapParams, 'quantity');
+    requireBinding('route_swap', 'Kotoage', swapParams, 'quantity');
+    if (!manifest.permissions.some((item) => item.name === 'AssetOps' && item.scope.kind === 'Instance')) {
+      throw new Error('The Taira spot router must declare instance-scoped AssetOps.');
+    }
   }
-  return { ...candidate, pairs };
 };
 
 const buildRegistryPayload = async (source) => {
@@ -109,7 +132,6 @@ const buildRegistryPayload = async (source) => {
     const normalized = validateCurrentDeploymentRecord(deploy, {
       expectedEnvironment: source.env,
       expectedContractKey: pair.contractKey,
-      expectedChainDiscriminant: source.env === 'testnet' ? 369 : undefined,
       label: `Deployment metadata for ${pair.deployPath}`,
     });
     if (
@@ -134,16 +156,19 @@ const buildRegistryPayload = async (source) => {
         `Deployment metadata for ${pair.deployPath} does not match its manifest hashes.`,
       );
     }
+    if (source.spot) validateSpotContract(normalized, manifest);
 
     const exactFingerprint = {
       block1HashHex: normalized.genesisHashHex,
       chain: normalized.chain,
+      chainDiscriminant: normalized.chainDiscriminant,
       toriiUrl: normalized.fingerprintToriiUrl,
     };
     if (
       chainFingerprint &&
       (exactFingerprint.block1HashHex !== chainFingerprint.block1HashHex ||
         exactFingerprint.chain !== chainFingerprint.chain ||
+        exactFingerprint.chainDiscriminant !== chainFingerprint.chainDiscriminant ||
         exactFingerprint.toriiUrl !== chainFingerprint.toriiUrl)
     ) {
       throw new Error(`Deployment metadata for ${pair.deployPath} targets a different chain.`);
@@ -155,6 +180,7 @@ const buildRegistryPayload = async (source) => {
       contractKey: pair.contractKey,
       contractAlias: normalized.contractAlias,
       contractAddress: normalized.contractAddress,
+      chainDiscriminant: normalized.chainDiscriminant,
       codeHashHex: normalized.codeHashHex,
       abiHashHex: normalized.abiHashHex,
       dataspaceAlias: normalized.dataspaceAlias,
@@ -186,15 +212,22 @@ const buildRegistryPayload = async (source) => {
   };
 };
 
-export const buildRegistryPayloadFromDirectory = async (directory, environment) => {
+export const buildRegistryPayloadFromDirectory = async (directory, environment, { spot = false } = {}) => {
   const exactEnvironment = requireExactString(environment, 'Registry environment');
+  if (spot && exactEnvironment !== 'testnet') throw new Error('--spot requires the testnet environment.');
+  if (spot && !(await lstat(directory).catch(() => null))?.isDirectory()) {
+    throw new Error(`Missing or invalid Taira spot evidence directory: ${directory}.`);
+  }
   const pairs = await collectDeploymentPairs(directory);
+  if (spot && !isDeepStrictEqual(pairs.map(({ contractKey }) => contractKey), spotKeys)) {
+    throw new Error(`Taira spot evidence must contain exactly ${spotKeys.join(' and ')}.`);
+  }
   if (pairs.length === 0) {
     throw new Error(
       `No exact deployment manifest pairs found for requested env "${exactEnvironment}".`,
     );
   }
-  return buildRegistryPayload({ env: exactEnvironment, dir: directory, pairs });
+  return buildRegistryPayload({ env: exactEnvironment, dir: directory, pairs, spot });
 };
 
 export const renderRegistryModule = (payload) =>
@@ -232,11 +265,15 @@ export const writeRegistryModuleAtomic = async (payload, targetPath = outputPath
 
 const main = async () => {
   const args = process.argv.slice(2);
-  if (args.some((arg) => arg !== '--check') || args.length > 1) {
-    throw new Error('Usage: node scripts/sync-soraswap-registry.mjs [--check]');
+  if (args.some((arg) => !['--check', '--spot'].includes(arg)) || new Set(args).size !== args.length) {
+    throw new Error('Usage: node scripts/sync-soraswap-registry.mjs [--spot] [--check]');
   }
-  const payload = await buildRegistryPayload(await pickSource());
-  if (args[0] === '--check') {
+  const candidate = sourceCandidates.find((entry) => entry.env === requestedEnv);
+  if (!candidate) throw new Error(`Unsupported SORASWAP_REGISTRY_ENV "${requestedEnv}".`);
+  const spot = args.includes('--spot');
+  const directory = spot ? path.join(candidate.dir, 'spot') : candidate.dir;
+  const payload = await buildRegistryPayloadFromDirectory(directory, requestedEnv, { spot });
+  if (args.includes('--check')) {
     await verifyRegistryModule(payload);
     process.stdout.write(
       `Verified exact registry from ${payload.sourceEnv} deployment evidence at ${path.relative(repoRoot, outputPath)}\n`,

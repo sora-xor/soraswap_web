@@ -16,11 +16,11 @@ import {
   quantityToScaledInteger
 } from '@/services/amounts';
 import {
-  createAuthorityFeePayment,
+  createAuthorityDraftRequest,
   fetchDlmmMirrorState,
   fetchDlmmPoolConfig,
   prepareContractCallDraft,
-  quoteDlmmActiveBin
+  quoteDlmmDirect
 } from '@/services/contracts';
 import { formatNumber } from '@/services/format';
 import { buildDlmmAddLiquidityIntent, buildSwapIntent, type PerpsSwapIntentInput } from '@/services/intents';
@@ -909,16 +909,9 @@ watch(
         payAssetMeta.scale ?? 28,
         `${payToken.value} amount`
       );
-      const quote = await quoteDlmmActiveBin(props.postCanonicalJson, context.authorityAccountId, context.contractAddress, {
-        reserveBase: mirrorState.reserveBase,
-        reserveQuote: mirrorState.reserveQuote,
+      const quote = await quoteDlmmDirect(props.postCanonicalJson, context.authorityAccountId, context.contractAddress, {
         amountIn: amountInQuantity,
-        feePips: poolConfig.feePips,
-        activeBin: poolConfig.activeBin,
-        binStep: poolConfig.binStep,
-        inputIsBase: payAssetMeta.id === poolConfig.baseAssetId,
-        minReserveBase: mirrorState.minReserveBase,
-        minReserveQuote: mirrorState.minReserveQuote
+        inputIsBase: payAssetMeta.id === poolConfig.baseAssetId
       });
       if (requestId !== spotQuoteRequestId) return;
       spotQuoteQuantity.value = quote;
@@ -1294,15 +1287,13 @@ const buildIntent = async (isCurrent: ExecutionRequestGuard) => {
   const minOut = buildSpotMinimumOut();
 
   const intent = buildSwapIntent({
-    ...intentInput,
     mode: 'Spot',
-    authorityAccountId: props.authorityAccountId,
     payAssetId: payAssetMeta.id,
     receiveAssetId: receiveAssetMeta.id,
     spotBaseAssetId: poolConfig.baseAssetId,
     spotQuoteAssetId: poolConfig.quoteAssetId,
     amountIn: amountInQuantity,
-    slippage: minOut
+    minimumOut: minOut
   });
   assertCurrentExecutionRequest(isCurrent);
   intentJson.value = JSON.stringify(intent.payload, null, 2);
@@ -1354,13 +1345,12 @@ const prepareDraft = async () => {
     if (!intent.contractAddress) {
       throw new Error(`No deployed contract address is configured for ${intent.contractKey} yet.`);
     }
-    const request: ContractCallDraftRequest = {
+    const request = await createAuthorityDraftRequest(props.postCanonicalJson, {
       authority: authorityAccountId,
       contract_address: intent.contractAddress,
       entrypoint: intent.entrypoint,
-      payload: intent.payload,
-      fee_payment: createAuthorityFeePayment()
-    };
+      payload: intent.payload
+    }, draftAttempt.signal);
     const response = await prepareContractCallDraft(props.postCanonicalJson, request, draftAttempt.signal);
     if (!isCurrent()) return;
     draftRequest.value = request;

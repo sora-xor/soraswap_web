@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
-import { buildRegisterSmartContractCodeInstruction } from '@iroha/iroha-js/browser';
+// Published artifacts require a canonical Ed25519 provenance signer.
+import { buildRegisterSmartContractCodeInstruction } from './iroha-node.mjs';
 import { requireCanonicalHashLiteral } from './deployment-record.mjs';
 
 const manifestFields = [
@@ -42,9 +43,16 @@ export const validateCurrentContractManifest = (manifest, options = {}) => {
   if (!isDeepStrictEqual(instruction.RegisterSmartContractCode.manifest, raw)) {
     throw new Error(`${label} does not match the canonical SDK manifest.`);
   }
-  const entrypoints = (raw.entrypoints || []).map(({ name }) => name);
-  if (new Set(entrypoints).size !== entrypoints.length || (options.requireMain && !entrypoints.includes('main'))) {
-    throw new Error(`${label} must have distinct entrypoint names and include the requested main entrypoint.`);
+  const descriptors = raw.entrypoints ?? [];
+  if (new Set(descriptors.map(({ name }) => name)).size !== descriptors.length) {
+    throw new Error(`${label} must have distinct entrypoint names.`);
   }
+  if (options.requireMain && !descriptors.some(({ name, kind, params }) =>
+    name === 'main' && kind.kind === 'View' && params.length === 0)) {
+    throw new Error(`${label} must declare a parameterless main view.`);
+  }
+  // Lifecycle hooks cannot be offered as ordinary wallet calls.
+  const namesOf = (kind) => descriptors.filter((entry) => entry.kind.kind === kind).map(({ name }) => name);
+  const entrypoints = { views: namesOf('View'), calls: namesOf('Kotoage') };
   return { manifest, codeHashHex, abiHashHex, entrypoints };
 };

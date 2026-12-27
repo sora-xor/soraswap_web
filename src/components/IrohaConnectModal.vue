@@ -5,7 +5,6 @@ import { Icons } from '@/components/ui/Icons';
 import { resolveWalletConnectLaunchUri } from '@/services/connect';
 import type {
   AppRuntimeConfig,
-  ConnectLivePhase,
   ConnectPreview,
   ConnectSessionResponse,
   LiveConnectState
@@ -36,7 +35,7 @@ const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'disconnect'): void;
   (e: 'generate-connect'): void;
-  (e: 'set-account', value: string): void;
+  (e: 'show-connected'): void;
 }>();
 
 const qrDataUrl = ref('');
@@ -50,44 +49,51 @@ let sakuraEmissionTimer: number | undefined;
 let sakuraSeedTimers: number[] = [];
 let sakuraRemovalTimers: number[] = [];
 
-const walletPairingUri = computed(() =>
-  props.connectResponse?.wallet_uri || props.connectPreview?.walletUri || ''
+const approvedAccount = computed(() =>
+  props.liveConnect.phase === 'approved' ? props.liveConnect.approvedAccountId : null
 );
-const walletLaunchUri = computed(() => resolveWalletConnectLaunchUri(props.connectPreview, props.connectResponse));
-const sessionId = computed(() => props.connectPreview?.sid || props.connectResponse?.sid || '');
-const approvedAccount = computed(() => props.liveConnect.approvedAccountId || '');
+const readOnly = computed(() => !!approvedAccount.value &&
+  (!props.liveConnect.canSignTransactions || !props.liveConnect.canAuthorizeTorii));
+const sessionId = computed(() => props.connectPreview?.sid === props.liveConnect.sessionId
+  ? props.liveConnect.sessionId : null);
+// The preview alone is not a registered wallet link. Only expose the link
+// while its own app socket is listening for this exact approval.
+const walletPairingUri = computed(() => {
+  if (!props.open || props.connectBusy || props.connectError || !sessionId.value ||
+      props.liveConnect.phase !== 'awaiting_approval' || props.liveConnect.socketState !== 'open' ||
+      props.connectResponse?.sid !== sessionId.value) return '';
+  return props.connectResponse.wallet_uri;
+});
+watch(walletPairingUri, () => { copyState.value = ''; });
+const walletLaunchUri = computed(() => walletPairingUri.value
+  ? resolveWalletConnectLaunchUri(props.connectPreview, props.connectResponse) : '');
 const statusKind = computed<'idle' | 'creating' | 'waiting' | 'connected' | 'failed'>(() => {
   if (props.connectBusy) return 'creating';
-  if (props.liveConnect.phase === 'approved') return 'connected';
-  if (props.connectError || props.liveConnect.lastError || props.liveConnect.phase === 'error' || props.liveConnect.phase === 'rejected') {
-    return 'failed';
-  }
-  if (walletLaunchUri.value || isWaitingPhase(props.liveConnect.phase)) return 'waiting';
+  if (approvedAccount.value) return 'connected';
+  if (props.connectError || ['error', 'closed', 'rejected'].includes(props.liveConnect.phase)) return 'failed';
+  if (walletPairingUri.value) return 'waiting';
+  if (sessionId.value) return 'creating';
   return 'idle';
 });
 
 const statusText = computed(() => {
-  if (statusKind.value === 'creating') return 'Creating session';
-  if (statusKind.value === 'connected') return 'Wallet connected';
-  if (statusKind.value === 'failed') return 'Connection needs attention';
+  if (statusKind.value === 'creating') return sessionId.value ? 'Opening connection…' : 'Preparing session…';
+  if (statusKind.value === 'connected') return readOnly.value ? 'Connected for viewing only' : 'Wallet connected';
+  if (statusKind.value === 'failed') {
+    if (props.liveConnect.phase === 'rejected') return 'Wallet declined the connection';
+    if (props.connectError) return props.connectError;
+    if (props.liveConnect.phase === 'closed') return 'Session ended. Try again to get a new code.';
+    return props.liveConnect.lastError || 'Connection failed. Try again.';
+  }
   if (statusKind.value === 'waiting') return 'Waiting for wallet approval';
   return 'Create a session';
 });
 
-const qrPlaceholder = computed(() => {
-  if (props.connectBusy) return 'Creating QR';
-  if (walletLaunchUri.value) return 'Rendering QR';
-  return 'No session';
-});
-
 const sessionButtonLabel = computed(() => {
-  if (props.connectBusy) return 'Creating session';
+  if (props.connectBusy) return 'Preparing session…';
+  if (statusKind.value === 'failed') return 'Try again';
   return sessionId.value ? 'Refresh session' : 'Create connect session';
 });
-
-function isWaitingPhase(phase: ConnectLivePhase) {
-  return phase === 'registered' || phase === 'opening' || phase === 'awaiting_approval';
-}
 
 watch(
   walletPairingUri,
@@ -122,6 +128,7 @@ watch(
 watch(
   () => props.open,
   (isOpen) => {
+    if (typeof window === 'undefined') return;
     if (isOpen) {
       startSakuraEmission();
     } else {
@@ -145,11 +152,6 @@ const copy = async (value: string, label: string) => {
   } catch {
     copyState.value = `${label} copy failed`;
   }
-};
-
-const useApprovedAccount = () => {
-  if (!props.liveConnect.approvedAccountId) return;
-  emit('set-account', props.liveConnect.approvedAccountId);
 };
 
 function emitSakuraPetal() {
@@ -270,7 +272,7 @@ onBeforeUnmount(() => {
               <div v-if="qrError" class="notice is-danger">{{ qrError }}</div>
             </div>
 
-            <div class="connect-qr-stack">
+            <div v-if="walletPairingUri" class="connect-qr-stack">
               <div class="connect-qr-stage">
                 <div class="connect-qr-surface">
                   <img
@@ -280,22 +282,20 @@ onBeforeUnmount(() => {
                     class="connect-qr-image"
                   />
                   <div v-else class="connect-qr-placeholder">
-                    <component v-if="connectBusy" :is="Icons.Loader" :size="22" class="spin" />
-                    {{ qrPlaceholder }}
+                    Rendering QR
                   </div>
                 </div>
               </div>
               <div class="connect-session-actions">
                 <a
                   class="button"
-                  :class="{ 'is-disabled': !walletLaunchUri }"
-                  :href="walletLaunchUri || undefined"
-                  :aria-disabled="!walletLaunchUri"
+                  v-if="walletLaunchUri"
+                  :href="walletLaunchUri"
                 >
                   <component :is="Icons.External" :size="16" />
                   Open Fearless
                 </a>
-                <button class="button is-soft" type="button" :disabled="!walletPairingUri" @click="copy(walletPairingUri, 'Pairing link')">
+                <button class="button is-soft" type="button" @click="copy(walletPairingUri, 'Pairing link')">
                   <component :is="Icons.Copy" :size="16" />
                   Copy pairing link
                 </button>
@@ -319,26 +319,27 @@ onBeforeUnmount(() => {
                 <span>App public key</span>
                 <strong class="mono">{{ connectPreview?.publicKeyHex || '--' }}</strong>
               </div>
-              <button class="button is-ghost" type="button" :disabled="connectBusy" @click="emit('generate-connect')">
+              <button v-if="!approvedAccount || liveConnect.canRetryWithApproval" class="button is-ghost" type="button"
+                :disabled="connectBusy || liveConnect.pendingRequest" @click="emit('generate-connect')">
                 <component :is="Icons.Refresh" :size="16" />
-                {{ sessionButtonLabel }}
+                {{ approvedAccount ? 'Reconnect to sign' : sessionButtonLabel }}
               </button>
             </div>
 
             <div class="connect-account-panel">
               <span>Connected account</span>
               <button v-if="approvedAccount" type="button" class="button is-ghost" @click="emit('disconnect')">Disconnect</button>
-              <p v-if="approvedAccount && !liveConnect.canSignTransactions">Connected for account viewing. This wallet has not granted transaction signing.</p>
-              <p v-else-if="approvedAccount && !liveConnect.canAuthorizeTorii">Transaction signing approved. An authorized Torii signing key is required for swaps.</p>
+              <p v-if="liveConnect.transactionSigningBlocker">{{ liveConnect.transactionSigningBlocker }}</p>
+              <p v-else-if="readOnly && !liveConnect.lastError">Approve Torii requests and transaction signing to trade.</p>
               <strong class="mono">{{ approvedAccount || 'No wallet connected' }}</strong>
               <div class="connect-account-actions">
                 <button
                   class="button is-soft"
                   type="button"
                   :disabled="!liveConnect.approvedAccountId"
-                  @click="useApprovedAccount"
+                  @click="emit('show-connected')"
                 >
-                  Use approved wallet
+                  View in Wallet
                 </button>
               </div>
             </div>

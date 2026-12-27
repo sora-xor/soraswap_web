@@ -1,7 +1,7 @@
 import { blake2b } from '@noble/hashes/blake2.js';
+import { browserTransactionIntentHashHex } from '@iroha/iroha-js/browser';
 import { contractPayloadDigestHex } from '@iroha/iroha-js/contract-payload';
 import { getRegistryEntry } from '@/services/registry';
-import { normalizePipelineTransactionStatus } from '@/services/torii';
 import type {
   ContractCallDraftRequest,
   ContractCallResponse,
@@ -319,8 +319,8 @@ const resolveWriteDeployment = (request: ContractCallDraftRequest): SoraswapRegi
   if (!entry || entry.contractAddress !== request.contract_address) {
     throw new Error('Contract calls require an exact address from the generated deployment registry.');
   }
-  if (!entry.entrypoints.includes(request.entrypoint)) {
-    throw new Error(`${request.entrypoint} is not declared by ${entry.contractKey} in the generated registry.`);
+  if (!entry.entrypoints.calls.includes(request.entrypoint)) {
+    throw new Error(`${request.entrypoint} is not a callable transaction entrypoint on ${entry.contractKey}.`);
   }
   return entry;
 };
@@ -479,6 +479,11 @@ export const assertSignedContractCallRequest = (
   return deployment;
 };
 
+export const detachedCallHash = (request: ContractCallSubmitRequest, deployment: SoraswapRegistryEntry) =>
+  browserTransactionIntentHashHex(decodeCanonicalBase64(
+    request.transaction_payload_b64, 'Detached transaction payload', { maximumBytes: TRANSACTION_PAYLOAD_MAX_BYTES }
+  ), deployment.chainDiscriminant);
+
 export const validateContractCallSubmission = (
   value: unknown,
   request: ContractCallSubmitRequest,
@@ -515,15 +520,11 @@ export const validateContractCallSubmission = (
   }
   const txHash = requireHash(response.tx_hash_hex, 'Contract call submission transaction hash');
   const entrypointHash = requireHash(response.entrypoint_hash_hex, 'Contract call submission entrypoint hash');
-  const pipelineStatus = normalizePipelineTransactionStatus(response.pipeline_status, txHash);
-  if (
-    pipelineStatus.status.kind !== 'Queued' ||
-    pipelineStatus.status.block_height !== undefined ||
-    pipelineStatus.scope !== 'local' ||
-    pipelineStatus.resolved_from !== 'queue'
-  ) {
-    throw new Error('Contract call submission did not return the exact local queued pipeline status.');
+  if (txHash !== detachedCallHash(request, deployment) || entrypointHash !== txHash) {
+    throw new Error('Contract call submission requires the canonical transaction and entrypoint hash of the signed payload.');
   }
+  // Certified admission leaves pipeline status to the separate global status query.
+  requireExactNull(response.pipeline_status, 'Contract call submission pipeline status');
   requireExactNull(
     response.transaction_payload_b64,
     'Submitted contract call unsigned transaction payload'

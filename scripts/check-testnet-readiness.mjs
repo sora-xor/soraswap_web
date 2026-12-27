@@ -1,15 +1,17 @@
 import { access } from 'node:fs/promises';
 import path from 'node:path';
-import { irohaRoot } from './iroha-workspace.mjs';
+import { hasIrohaCli, irohaCliPath } from './iroha-workspace.mjs';
 import {
+  assertContractSigningPolicy,
   assertDeploymentNetworkBinding,
+  checkSwapAssets,
+  checkProductMaps,
   probeConnectSession,
-  probeContractArtifact,
-  probeContractDraft,
+  probeDeploymentReadiness,
   probeToriiPublicSurface,
+  probeWalletAccountReads,
   readCanonicalClientConfig,
   readDeploymentRecords,
-  runDeploymentProbes,
 } from './readiness-probes.mjs';
 
 const repoRoot = process.cwd();
@@ -19,11 +21,6 @@ const dataspaceId = '0';
 const siblingConfigPath = path.resolve(repoRoot, '../soraswap/config/testnet/taira.client.toml');
 const siblingExamplePath = path.resolve(repoRoot, '../soraswap/config/testnet/taira.client.toml.example');
 const testnetDeploymentDir = path.resolve(repoRoot, '../soraswap/deployments/testnet');
-const irohaCliCandidates = [
-  process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR, 'debug/iroha') : '',
-  path.resolve(irohaRoot, 'target/debug/iroha'),
-  '/tmp/iroha-codex-target/debug/iroha'
-].filter(Boolean);
 
 const exists = async (targetPath) => {
   try {
@@ -32,13 +29,6 @@ const exists = async (targetPath) => {
   } catch {
     return false;
   }
-};
-
-const firstExistingPath = async (candidates) => {
-  for (const candidate of candidates) {
-    if (await exists(candidate)) return candidate;
-  }
-  return '';
 };
 
 const appendProbeFailures = (blockers, label, results) => {
@@ -52,10 +42,10 @@ const main = async () => {
   const configuredClientPath = process.env.SORASWAP_CLIENT_CONFIG
     ? path.resolve(repoRoot, process.env.SORASWAP_CLIENT_CONFIG)
     : siblingConfigPath;
-  const [configExists, exampleExists, irohaCliPath] = await Promise.all([
+  const cliReady = hasIrohaCli();
+  const [configExists, exampleExists] = await Promise.all([
     exists(configuredClientPath),
     exists(siblingExamplePath),
-    firstExistingPath(irohaCliCandidates),
   ]);
   const activeClientConfig = configExists ? configuredClientPath : '';
   if (!activeClientConfig) {
@@ -74,8 +64,8 @@ const main = async () => {
       blockers.push(`testnet client config is invalid: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  if (!irohaCliPath) {
-    blockers.push('no built iroha CLI binary was found in the known cargo target directories');
+  if (!cliReady) {
+    blockers.push(`iroha CLI is missing or not executable at ${irohaCliPath}`);
   }
   const authority = clientConfig?.authority || '';
 
@@ -83,7 +73,6 @@ const main = async () => {
   try {
     deployments = await readDeploymentRecords(testnetDeploymentDir, {
       expectedEnvironment: 'testnet',
-      expectedChainDiscriminant: 369,
     });
     if (deployments.length === 0) {
       blockers.push(`no contract deployment records were found in ${testnetDeploymentDir}`);
@@ -102,51 +91,70 @@ const main = async () => {
   }
 
   let surface;
+  let signingAllowed = false;
   let deploymentBinding = 'unverified';
   let connect = 'unverified';
+  let accountReads = 'unverified';
+  let assetReadiness = 'unverified';
   try {
-    surface = await probeToriiPublicSurface(toriiUrl);
+    surface = await probeToriiPublicSurface(toriiUrl, { expectedEnvironment: 'testnet' });
   } catch (error) {
     blockers.push(`current public Torii surface is unavailable: ${error instanceof Error ? error.message : String(error)}`);
   }
   if (surface) {
+    try {
+      assertContractSigningPolicy(surface);
+      signingAllowed = true;
+    } catch (error) {
+      blockers.push(error instanceof Error ? error.message : String(error));
+    }
     if (clientConfig && clientConfig.networkId.toString() !== surface.networkIdLiteral) {
       blockers.push('testnet client NetworkId does not match the live Torii genesis block');
     }
+    if (deployments.length > 0) {
+      try {
+        assertDeploymentNetworkBinding(deployments, surface.genesisBlockHash, clientConfig?.chain);
+        deploymentBinding = 'matches live Torii';
+      } catch (error) {
+        deploymentBinding = 'mismatch';
+        blockers.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+    assetReadiness = await checkSwapAssets(toriiUrl, blockers);
     try {
-      assertDeploymentNetworkBinding(deployments, surface.genesisBlockHash);
-      deploymentBinding = 'matches live Torii';
+      await probeWalletAccountReads(toriiUrl, surface);
+      accountReads = 'available';
     } catch (error) {
-      deploymentBinding = 'mismatch';
-      blockers.push(error instanceof Error ? error.message : String(error));
+      accountReads = 'unavailable';
+      blockers.push(`wallet account verification failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     try {
       await probeConnectSession(toriiUrl, surface.networkId);
       connect = 'available (session, app socket, and cleanup verified)';
     } catch (error) {
       connect = 'unavailable';
-      blockers.push(`public Connect session handshake failed: ${error instanceof Error ? error.message : String(error)}`);
+      blockers.push(`public ML-KEM-768 Connect session handshake failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
   let artifactResults = [];
+  let mapResults = [];
+  let viewResults = [];
   let draftResults = [];
-  if (surface && clientConfig?.toriiUrl === toriiUrl &&
+  if (surface && signingAllowed && clientConfig?.toriiUrl === toriiUrl &&
       clientConfig.networkId.toString() === surface.networkIdLiteral &&
       deployments.length > 0 && deploymentBinding === 'matches live Torii') {
-    artifactResults = await runDeploymentProbes(
-      deployments,
-      (deployment) => probeContractArtifact(toriiUrl, clientConfig.canonicalAuth, deployment)
-    );
+    ({ artifactResults, mapResults, viewResults, draftResults } = await probeDeploymentReadiness(
+      toriiUrl, clientConfig.canonicalAuth, deployments
+    ));
     appendProbeFailures(blockers, 'authenticated contract artifact probe failed for', artifactResults);
-    draftResults = await runDeploymentProbes(
-      deployments,
-      (deployment) => probeContractDraft(toriiUrl, clientConfig.canonicalAuth, deployment)
-    );
+    appendProbeFailures(blockers, 'authenticated contract view failed for', viewResults);
     appendProbeFailures(blockers, 'authenticated contract-call draft failed for', draftResults);
   }
 
+  const mapReadiness = artifactResults.length ? checkProductMaps(mapResults, blockers) : 'unverified';
   const artifactReady = artifactResults.filter((result) => result.ok).length;
+  const viewReady = viewResults.filter((result) => result.ok).length;
   const draftReady = draftResults.filter((result) => result.ok).length;
   const findings = [
     ['Torii URL', toriiUrl],
@@ -154,16 +162,23 @@ const main = async () => {
     ['Dataspace ID', dataspaceId],
     ['Torii health', surface?.health || 'unavailable'],
     ['Torii readiness', surface?.readiness || 'unavailable'],
+    ['Committed block height', surface?.blockHeight ?? 'unavailable'],
     ['Torii API version', surface?.apiVersion || 'unavailable'],
     ['Live NetworkId', surface?.networkIdLiteral || 'unavailable'],
+    ['Account network prefix', surface?.networkPrefix ?? 'unavailable'],
+    ['Allowed signing algorithms', surface?.allowedSigning.join(', ') || 'unavailable'],
     ['Deployment binding', deploymentBinding],
+    ['Verified swap asset aliases and definitions', assetReadiness],
+    ['Wallet account inspection and signing-key lookup', accountReads],
     ['Connect public handshake', connect],
     ['Expected testnet deployments', String(deployments.length)],
     ['Published contract artifacts', `${artifactReady}/${deployments.length}`],
+    ['Verified LP and market keys', mapReadiness],
+    ['Verified main views', `${viewReady}/${deployments.length}`],
     ['Active draft-ready contracts', `${draftReady}/${deployments.length}`],
     ['Client config', activeClientConfig || 'missing'],
     ['Example config', exampleExists ? siblingExamplePath : 'missing'],
-    ['iroha CLI binary', irohaCliPath || 'missing'],
+    ['iroha CLI binary', cliReady ? irohaCliPath : 'missing'],
     ['Signer authority', authority || 'missing'],
   ];
 
@@ -174,7 +189,7 @@ const main = async () => {
   process.stdout.write('\n');
 
   if (blockers.length === 0) {
-    process.stdout.write('Ready: every current public route and deployment-bound draft probe passed.\n');
+    process.stdout.write('Ready: every current public route and deployment-bound artifact, view and draft probe passed.\n');
     return;
   }
   for (const blocker of blockers) {

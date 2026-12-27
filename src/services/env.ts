@@ -64,6 +64,7 @@ export const resolveRuntimePreset = (
 
 export const STORAGE_KEYS = {
   theme: 'soraswap.theme',
+  pendingSubmissions: 'soraswap.pending-submissions.v1',
   watchAccount: 'soraswap.watch-account',
   runtimeConfig: 'soraswap.runtime-config.v5'
 } as const;

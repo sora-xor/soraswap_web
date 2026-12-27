@@ -1,0 +1,211 @@
+{
+  "verifiedAt": "2026-12-27T05:07:44.215Z",
+  "network": "Taira",
+  "torii": "https://taira.sora.org",
+  "networkId": "hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5",
+  "market": "Shared SoraSwap XOR / test USDT",
+  "route": "MCP SDK client and SoraSwap server over stdio, direct Torii, global state verification via Torii MCP",
+  "baseAsset": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
+  "quoteAsset": "7Dsw1EgqCsPmv9HpEztf26xEL2qo",
+  "quoteAlias": "usdt#soraswap.universal",
+  "feePips": 3000,
+  "pool": {
+    "contractAlias": "dlmm_pool::dlmm.universal",
+    "contractAddress": "irohac1qyqqqqqqqqqqqqyuqkh2twafjy9xrl5fnz2azfqxt8p48gcjkt039",
+    "codeHash": "b1becdd37bede9e71e9c27aa259388b32961b791524047fb59b07432d28f0c61",
+    "abiHash": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5",
+    "artifactSha256": "f721b7147436e7e727dc08f48d616b52717b6682cf5efaeb5008ca7c63ab12e0",
+    "commitHash": "bd5ec9afc9d86b941227c7a14f36f9ea0bd7fdf7b932fa0d19b247f6c584ccc5",
+    "commitBlock": 2197
+  },
+  "router": {
+    "contractAlias": "dlmm_router::dlmm.universal",
+    "contractAddress": "irohac1qyqqqqqqqqqqqqxu0nse59fvvxc5vl0tr0srdfu6h2celfsxfs2ge",
+    "codeHash": "e69199cdaa53c9c965efe0fa785fab76e39ef57ca4e078d996b657d6f2cb3a67",
+    "abiHash": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5",
+    "artifactSha256": "6b23b97a93e5cd5a931c4ea61368252239812fa4283445cf42e1144f9e9ab303",
+    "commitHash": "a85a18ed3f7ec1203328d96fcf206c0636e684aa00a2b53884e7c2baf2eefaed",
+    "commitBlock": 2200
+  },
+  "feeUpdate": {
+    "hash": "ea3527157b14a54c9df6b061c1bccd6f49f9b0dec119e51d87f9b93c0bb1c4b7",
+    "block": 2211,
+    "instructionSha256": "2a8e2c044352e7cae80745e18aa9184c29044758547c80ce9d38f71e25021932"
+  },
+  "feePolicy": {
+    "perGasUnitFee": "0.000000051",
+    "perByteFee": "0.000182465"
+  },
+  "reference": {
+    "gas": 180,
+    "meteredBytes": 548,
+    "xorPerTeu": "0.1"
+  },
+  "budget": {
+    "XOR": "1.9",
+    "USDT": "1"
+  },
+  "maxFeePerSwapXor": "0.45",
+  "swaps": [
+    {
+      "trade": {
+        "networkId": "hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5",
+        "pay": "XOR",
+        "receive": "USDT",
+        "amountIn": "1",
+        "expectedOut": "1",
+        "minimumOut": "1",
+        "slippageBps": 50,
+        "funded": true,
+        "hash": "4582db49cf56fdd5e5e1268bfeacd2b199f55781bc8c8398f2ff20db92b56787",
+        "blockHeight": 2212,
+        "outcome": "succeeded",
+        "netDebited": "1.401072754",
+        "netReceived": "1",
+        "feeLimits": [
+          {
+            "kind": {
+              "kind": "nexus",
+              "value": null
+            },
+            "asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
+            "max_amount": "0.441436959"
+          }
+        ],
+        "feeAsset": "XOR",
+        "feeDebited": "0.401072754",
+        "traderDigest": "c4179b7d85a7089ff36afd1f93722f0af15d0be17a1ef9d363d69ae2afeb8139"
+      },
+      "balances": {
+        "before": {
+          "XOR": "24801.1713",
+          "USDT": "1"
+        },
+        "after": {
+          "XOR": "24799.770227246",
+          "USDT": "2"
+        }
+      },
+      "routerHistory": {
+        "record": 2,
+        "amountIn": "1",
+        "amountOut": "1",
+        "minOut": "1",
+        "height": "2212",
+        "signerMatched": true
+      },
+      "preflightGasLimit": 4748729,
+      "preflightFeeCeilings": [
+        {
+          "kind": {
+            "kind": "nexus",
+            "value": null
+          },
+          "asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
+          "max_amount": "0.441436959"
+        }
+      ],
+      "gasLimit": 4748729,
+      "meteredBytes": 1092,
+      "gasUsed": 3957274
+    },
+    {
+      "trade": {
+        "networkId": "hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5",
+        "pay": "USDT",
+        "receive": "XOR",
+        "amountIn": "1",
+        "expectedOut": "0.9920398",
+        "minimumOut": "0.987079601",
+        "slippageBps": 50,
+        "funded": true,
+        "hash": "ebaad661f67c3526cef5cc9d8272e60a290bf23067f2160384ecb2d7597bf3bb",
+        "blockHeight": 2213,
+        "outcome": "succeeded",
+        "netDebited": "1",
+        "netReceived": "0.588945307",
+        "feeLimits": [
+          {
+            "kind": {
+              "kind": "nexus",
+              "value": null
+            },
+            "asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
+            "max_amount": "0.44342514"
+          }
+        ],
+        "feeAsset": "XOR",
+        "feeDebited": "0.403094493",
+        "traderDigest": "c4179b7d85a7089ff36afd1f93722f0af15d0be17a1ef9d363d69ae2afeb8139"
+      },
+      "balances": {
+        "before": {
+          "USDT": "2",
+          "XOR": "24799.770227246"
+        },
+        "after": {
+          "USDT": "1",
+          "XOR": "24800.359172553"
+        }
+      },
+      "routerHistory": {
+        "record": 3,
+        "amountIn": "1",
+        "amountOut": "0.9920398",
+        "minOut": "0.987079601",
+        "height": "2213",
+        "signerMatched": true
+      },
+      "preflightGasLimit": 4744780,
+      "preflightFeeCeilings": [
+        {
+          "kind": {
+            "kind": "nexus",
+            "value": null
+          },
+          "asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
+          "max_amount": "0.44342514"
+        }
+      ],
+      "gasLimit": 4744780,
+      "meteredBytes": 1104,
+      "gasUsed": 3953983
+    }
+  ],
+  "confirmation": {
+    "scope": "global",
+    "resolvedFrom": "state",
+    "transactions": [
+      {
+        "action": "Deploy shared pool",
+        "hash": "bd5ec9afc9d86b941227c7a14f36f9ea0bd7fdf7b932fa0d19b247f6c584ccc5",
+        "block": 2197,
+        "status": "Applied"
+      },
+      {
+        "action": "Deploy shared router",
+        "hash": "a85a18ed3f7ec1203328d96fcf206c0636e684aa00a2b53884e7c2baf2eefaed",
+        "block": 2200,
+        "status": "Applied"
+      },
+      {
+        "action": "Set Taira root fees in TEU",
+        "hash": "ea3527157b14a54c9df6b061c1bccd6f49f9b0dec119e51d87f9b93c0bb1c4b7",
+        "block": 2211,
+        "status": "Applied"
+      },
+      {
+        "action": "Swap XOR to USDT via MCP",
+        "hash": "4582db49cf56fdd5e5e1268bfeacd2b199f55781bc8c8398f2ff20db92b56787",
+        "block": 2212,
+        "status": "Applied"
+      },
+      {
+        "action": "Swap USDT to XOR via MCP",
+        "hash": "ebaad661f67c3526cef5cc9d8272e60a290bf23067f2160384ecb2d7597bf3bb",
+        "block": 2213,
+        "status": "Applied"
+      }
+    ]
+  }
+}

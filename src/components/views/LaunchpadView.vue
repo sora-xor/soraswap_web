@@ -7,7 +7,7 @@ import {
   resolveAssetDefinitionMetadata,
   type AssetDefinitionMetadata
 } from '@/services/assets';
-import { createAuthorityFeePayment, prepareContractCallDraft } from '@/services/contracts';
+import { createAuthorityDraftRequest, prepareContractCallDraft } from '@/services/contracts';
 import { formatNumber } from '@/services/format';
 import { createLatestRequestGate } from '@/services/latestRequest';
 import {
@@ -306,8 +306,8 @@ const loadAllocations = async () => {
 
 const loadCurrentSlot = async () => {
   try {
-    const metrics = await toriiClient.fetchExplorerMetrics(props.toriiUrl);
-    currentSlot.value = metrics.blockHeight || null;
+    const height = await toriiClient.fetchCommittedHeight(props.toriiUrl);
+    currentSlot.value = height || null;
     if (
       currentSlot.value !== null &&
       createClaimStartSlot.value === '0' &&
@@ -781,13 +781,12 @@ const prepareDraft = async () => {
     }
     const intent = await buildIntent(isCurrent);
     if (!isCurrent()) return;
-    const request: ContractCallDraftRequest = {
+    const request = await createAuthorityDraftRequest(props.postCanonicalJson, {
       authority: authorityAccountId,
       contract_address: contractAddress,
       entrypoint: intent.entrypoint,
-      payload: intent.payload,
-      fee_payment: createAuthorityFeePayment()
-    };
+      payload: intent.payload
+    }, draftAttempt.signal);
     const response = await prepareContractCallDraft(props.postCanonicalJson, request, draftAttempt.signal);
     if (!isCurrent()) return;
     draftRequest.value = request;

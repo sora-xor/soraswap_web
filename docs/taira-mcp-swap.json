@@ -1,0 +1,229 @@
+{
+  "verifiedAt": "2026-12-27T03:07:21.815Z",
+  "network": "Taira",
+  "torii": "https://taira.sora.org",
+  "networkId": "hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5",
+  "market": "Isolated SoraSwap test deployment",
+  "pool": {
+    "contractAlias": "dlmm_pool::swaptestedbe751288.universal",
+    "contractAddress": "irohac1qyqqqqqqqqqqqq9sc683mmu6l79z4hc7nnspqt928zjprvcn04as3",
+    "codeHash": "5ed91da85b973b67bf7ba1722b07e5c334f6a6e1959f0e27936ea6db06a3b6b1",
+    "abiHash": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5",
+    "artifactSha256": "a18c492a88760ba9e6d77a2a12c2d92ba65ed621c3f96b8c0edd4d423279e184"
+  },
+  "router": {
+    "contractAlias": "dlmm_router::swaptestedbe751288.universal",
+    "contractAddress": "irohac1qyqqqqqqqqqqqqx0tfc9czslzpwz33qjyxwy0t9ru7p5vdc30g682",
+    "codeHash": "f8677df2dae938a8e758bbc42d55063844971d3a712c0a9d7d335c0f96477d13",
+    "abiHash": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5",
+    "artifactSha256": "39b8fd6683e27e87067ba3145a68ba828faafb55cd9093337608d73305f9c9ba"
+  },
+  "route": "MCP SDK client and SoraSwap server over in-memory transport, direct Torii and global state confirmation via Torii MCP",
+  "baseAsset": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
+  "quoteAsset": "6uQKHTgGQxetmpJ74XjGSZ9GkEgP",
+  "quoteAlias": "testquote#swaptestedbe751288.universal",
+  "feePips": 3000,
+  "trade": {
+    "networkId": "hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5",
+    "pay": "XOR",
+    "receive": "TESTQUOTE",
+    "amountIn": "1",
+    "expectedOut": "0.997",
+    "minimumOut": "0.992015",
+    "slippageBps": 50,
+    "funded": true,
+    "hash": "d931f21d6d846e33ffa9eca120be3574abb727204de5cf8317d73447c94a1289",
+    "blockHeight": 2190,
+    "outcome": "succeeded",
+    "netDebited": "198.84775",
+    "netReceived": "0.997",
+    "feeDebited": "197.84775",
+    "feeAsset": "XOR"
+  },
+  "preflightGasLimit": 4748346,
+  "preflightFeeCeilings": [
+    {
+      "kind": {
+        "kind": "nexus",
+        "value": null
+      },
+      "asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
+      "max_amount": "237.4173"
+    }
+  ],
+  "routerHistory": {
+    "record": 1,
+    "amountIn": "1",
+    "amountOut": "0.997",
+    "minOut": "0.992015",
+    "height": "2190",
+    "signerMatched": true
+  },
+  "balances": {
+    "before": {
+      "XOR": "24788.6532",
+      "TESTQUOTE": "0"
+    },
+    "after": {
+      "XOR": "24589.80545",
+      "TESTQUOTE": "0.997"
+    }
+  },
+  "confirmation": {
+    "scope": "global",
+    "resolvedFrom": "state",
+    "transactions": [
+      {
+        "action": "Faucet",
+        "hash": "d150c12047ff2c24aff7b24a06840c70a51619ac048360090e47d7e75fe6bdbd",
+        "block": 2166,
+        "status": "Applied"
+      },
+      {
+        "action": "test namespace",
+        "hash": "624b54cabde1852511185e026d00f9be3333ab50bffc8966ac5c8b384bab1c0b",
+        "block": 2167,
+        "status": "Applied"
+      },
+      {
+        "action": "test quote asset",
+        "hash": "de835071e8775d65b50221176cb21e3e438c0362d68f140775931126b93da7db",
+        "block": 2168,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_router upload_chunk",
+        "hash": "34221276e0272c78ba6d426bd9d74dfe8a697cc20eee22f164edab18a6ec21a1",
+        "block": 2169,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_router finalize_upload",
+        "hash": "d4d13dabf90468fe331f96fa20899b78d3fbbffa25d6eca1d02c86f2b28e33f1",
+        "block": 2170,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_router register_manifest",
+        "hash": "2e549fc3fd3e2461e6d63f83dfe7753846e1f90e8a34d9e94ae4e8ede49c4723",
+        "block": 2171,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_router commit_deployment",
+        "hash": "bd268d3313b13fdc7b747bd35946542c5528345cb27b4fa3967ef74057528d4d",
+        "block": 2172,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_router permissions",
+        "hash": "674f83fddf22a1db952a01b319e4f03f4c902efe8fdfa930ba4f691de0a829e7",
+        "block": 2173,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_pool upload_chunk",
+        "hash": "9eafa3815e39f21d11b0c3aa47c7c0ba1f399fc020f5a20b43889f5168ee686b",
+        "block": 2174,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_pool finalize_upload",
+        "hash": "59a78d049ad498323ed1f0a8113909fbd9d7933538e00b2ab6746d3c69874145",
+        "block": 2175,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_pool register_manifest",
+        "hash": "ae6a2a3f3945ecd300281ad123f6eed05927d1acd83cad9b9b613dc758817591",
+        "block": 2176,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_pool commit_deployment",
+        "hash": "82228b2938e35ac16a51181d6682814d17ee08b252b1bee71c87015777811ab1",
+        "block": 2177,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_pool permissions",
+        "hash": "62c83abbfefbd9967290ea134b81a4d8323fd5e173d46d3cdf4a6b0c48e0fec9",
+        "block": 2178,
+        "status": "Applied"
+      },
+      {
+        "action": "pool initialization",
+        "hash": "b3db42c66b571a881dcbf04d44b8a38a39a693f35a7991efbe64321fd00a4609",
+        "block": 2179,
+        "status": "Applied"
+      },
+      {
+        "action": "router initialization",
+        "hash": "42609bbb93899c1bf2ee1098d28a78d9dfaba7fcd0ad578672a112f3c24ec985",
+        "block": 2180,
+        "status": "Applied"
+      },
+      {
+        "action": "pool liquidity",
+        "hash": "a66957e5ac0b9c01b57474abae26f0863bc5664424aa64159a2779d80d89c24b",
+        "block": 2181,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_router corrected upload_chunk",
+        "hash": "b829567e117e937f45be4a6ab0ac21ca65bd462c59296670cf4d7feb894972b3",
+        "block": 2182,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_router corrected finalize_upload",
+        "hash": "86c29dffbddad119a04e980c90fdf6f798dedf60e80a0c5ad3f712e4c14c3a3f",
+        "block": 2183,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_router corrected register_manifest",
+        "hash": "d1c4de210eeeaa7dd6579cf361e790aadfce5fb30b0cf9b32138a7d5159e404f",
+        "block": 2184,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_router corrected commit_deployment",
+        "hash": "d638db8198e8f61297b198a1025f5c68e7b328a95e818f6d33520aaab3069ae9",
+        "block": 2185,
+        "status": "Applied"
+      },
+      {
+        "action": "dlmm_router corrected permissions",
+        "hash": "6d36d64483f9d66ab57cf5d4f33a23b23b9691134537646d53fdc289c3f4755d",
+        "block": 2186,
+        "status": "Applied"
+      },
+      {
+        "action": "corrected router initialization",
+        "hash": "4153a31fa459451f6fbe714aef7769f290808a6a32df0de6906d3b90b26093af",
+        "block": 2187,
+        "status": "Applied"
+      },
+      {
+        "action": "pool debit permission",
+        "hash": "dec53ea876474832c7cb93eda22c27776ca2359e2d58605d7f128f38d3caab41",
+        "block": 2188,
+        "status": "Applied"
+      },
+      {
+        "action": "enable test swaps",
+        "hash": "b2f5815019e8e7b3c0c08464d6c0eb98dca10bb1d9bb11854e329f59349b003b",
+        "block": 2189,
+        "status": "Applied"
+      },
+      {
+        "action": "MCP route_swap",
+        "hash": "d931f21d6d846e33ffa9eca120be3574abb727204de5cf8317d73447c94a1289",
+        "block": 2190,
+        "status": "Applied"
+      }
+    ]
+  },
+  "scope": "Isolated test with a disposable signer. The test pool used a unique disabled governor trigger. The paired router replaced the first router before any swap."
+}

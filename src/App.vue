@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import AgentSwapReview from '@/components/AgentSwapReview.vue';
 import IrohaConnectModal from '@/components/IrohaConnectModal.vue';
 import Layout from '@/components/Layout.vue';
 import CrosschainView from '@/components/views/CrosschainView.vue';
@@ -8,22 +9,21 @@ import LaunchpadView from '@/components/views/LaunchpadView.vue';
 import MoreView from '@/components/views/MoreView.vue';
 import SwapView from '@/components/views/SwapView.vue';
 import WalletView from '@/components/views/WalletView.vue';
-import { useLiveConnectSession } from '@/composables/useLiveConnectSession';
+import { transactionStatusText, useSubmissionReceipt } from '@/composables/useSubmissionReceipt';
+import { useWalletPairing } from '@/composables/useWalletPairing';
 import { useRuntimeConfig } from '@/composables/useRuntimeConfig';
 import { useToriiRuntime } from '@/composables/useToriiRuntime';
 import { useWalletWatch } from '@/composables/useWalletWatch';
-import { createRegisteredConnectSession, retireConnectSession } from '@/services/connect';
+import { createAgentTrading } from '@/services/agentTrading';
 import { bytesToBase64 } from '@/services/connectSignature';
-import { submitContractCallDetached } from '@/services/contracts';
+import { submitReviewedContractCall } from '@/services/contracts';
 import { resolveRuntimePreset, STORAGE_KEYS } from '@/services/env';
 import { createLatestRequestGate, throwIfRequestObsolete } from '@/services/latestRequest';
 import { isRegistryNetworkMatch, summarizeRegistryCoverage } from '@/services/registry';
-import { waitForPipelineTransactionStatus } from '@/services/torii';
+import { registerWebMcp } from '@/services/webMcp';
 import { buildPath, getRoutePathFromLocation, isHashRouting, parseRoute, resolveHashRoutingEntryPath } from '@/viewRoutes';
 import type {
   AppRuntimeConfig,
-  ConnectPreview,
-  ConnectSessionResponse,
   ContractCallDraftRequest,
   ContractCallResponse,
   ContractCallSubmitResult,
@@ -151,98 +151,33 @@ const liveNetworkId = computed(() => runtimeSnapshot.value.endpoint?.networkId ?
 const registryCoverage = computed(() =>
   summarizeRegistryCoverage(liveNetworkId.value)
 );
-const liveConnect = useLiveConnectSession(computed(() => runtimeConfig.value.toriiUrl), {
-  appName: computed(() => runtimeConfig.value.connectAppName),
-  appUrl: computed(() => runtimeConfig.value.connectAppUrl)
-});
-
-const connectPreview = ref<ConnectPreview | null>(null);
-const connectResponse = ref<ConnectSessionResponse | null>(null);
-const connectBusy = ref(false);
-const connectError = ref<string | null>(null);
-let connectRequestGeneration = 0;
-
-watch(
-  () =>
-    [
-      runtimeConfig.value.toriiUrl,
-      runtimeConfig.value.connectAppName,
-      runtimeConfig.value.connectAppUrl,
-      liveNetworkId.value
-    ] as const,
-  () => {
-    connectRequestGeneration += 1;
-    liveConnect.close('runtime settings changed');
-    connectPreview.value = null;
-    connectResponse.value = null;
-    connectError.value = null;
-    connectBusy.value = false;
-  }
-);
-
-const generateConnect = async () => {
-  const generation = ++connectRequestGeneration;
-  connectBusy.value = true;
-  connectError.value = null;
-  try {
-    const networkId = liveNetworkId.value;
-    if (!networkId) {
-      throw new Error('Torii block 1 must prove the endpoint NetworkId before creating a Connect session.');
-    }
-    const endpoint = runtimeConfig.value.toriiUrl;
-    const registered = await createRegisteredConnectSession(
-      endpoint,
-      networkId
-    );
-    if (generation !== connectRequestGeneration) {
-      void retireConnectSession(endpoint, registered).catch(() => {});
-      return;
-    }
-    connectPreview.value = registered.preview;
-    connectResponse.value = registered.response;
-    try {
-      liveConnect.start(registered);
-    } catch (error) {
-      liveConnect.close('Could not open wallet connection');
-      throw error;
-    }
-  } catch (caught) {
-    if (generation !== connectRequestGeneration) return;
-    connectError.value = caught instanceof Error ? caught.message : String(caught);
-  } finally {
-    if (generation === connectRequestGeneration) {
-      connectBusy.value = false;
-    }
-  }
-};
-
-const needsFreshConnectSession = () => {
-  if (!connectPreview.value || !connectResponse.value) return true;
-  return liveConnect.state.phase === 'idle' || liveConnect.state.phase === 'closed' || liveConnect.state.phase === 'error' || liveConnect.state.phase === 'rejected';
-};
+const {
+  liveConnect, connectPreview, connectResponse, connectBusy, connectError,
+  generateConnect, ensurePairing, cancelPairing
+} = useWalletPairing(runtimeConfig, liveNetworkId, runtime);
+const { approvedAccount, mutationAuthority } = liveConnect;
 
 const openWalletConnect = () => {
   walletConnectOpen.value = true;
-  if (!connectBusy.value && needsFreshConnectSession()) {
-    void generateConnect();
-  }
+  ensurePairing();
 };
 
 const closeWalletConnect = () => {
   walletConnectOpen.value = false;
-  if (liveConnect.state.phase === 'approved') return;
+  if (!approvedAccount.value) cancelPairing();
+};
 
-  connectRequestGeneration += 1;
-  connectBusy.value = false;
-  connectError.value = null;
-  connectPreview.value = null;
-  connectResponse.value = null;
-  liveConnect.close('connect modal closed');
+const showConnectedWallet = () => {
+  if (!approvedAccount.value) return;
+  walletWatch.setAccountId(approvedAccount.value);
+  closeWalletConnect();
+  changeView('wallet');
 };
 
 const disconnectWallet = () => {
-  liveConnect.close('Disconnected by user');
-  closeWalletConnect();
+  clearReceipts();
+  walletConnectOpen.value = false;
+  cancelPairing();
 };
 
 const refreshAll = async () => {
@@ -262,11 +197,6 @@ const writeGateReason = computed(() => {
   return 'Release-registry addresses are only inputs. Before any wallet signature, Torii must return an unsigned draft matching the exact address, code hash, ABI hash, dataspace, entrypoint, fee, and canonical signing bytes.';
 });
 
-const mutationAuthority = computed(() =>
-  liveConnect.state.phase === 'approved' && liveConnect.state.canSignTransactions && liveConnect.state.canAuthorizeTorii
-    ? liveConnect.state.approvedAccountId
-    : null
-);
 const connectReady = computed(() => Boolean(mutationAuthority.value));
 const mutationWalletAssets = computed(() =>
   walletState.value.accountId === mutationAuthority.value
@@ -280,6 +210,18 @@ const approvedSigningPublicKeyHex = computed(() =>
     : ''
 );
 const contractSubmissions = createLatestRequestGate();
+const {
+  receipts, suspended: receiptsSuspended, storageFailed: receiptStorageFailed,
+  clear: clearReceipts, recordDispatch, trackSubmission, checkReceipt
+} = useSubmissionReceipt(
+  () => ({
+    toriiUrl: runtimeConfig.value.toriiUrl,
+    networkId: liveNetworkId.value,
+    authority: approvedAccount.value,
+    signingKey: approvedSigningPublicKeyHex.value
+  }),
+  authority => { if (walletState.value.accountId === authority) void walletWatch.refresh(); }
+);
 
 watch(
   () => [
@@ -313,11 +255,24 @@ const requestDetachedConnectSignature = async (
   };
 };
 
+let submitting = false;
 const submitDraftViaConnect = async (input: {
   request: ContractCallDraftRequest;
   draft: ContractCallResponse;
   signal: AbortSignal;
+  onDispatch?: (hash: string) => void;
+  beforeDispatch?: () => void;
 }): Promise<ContractCallSubmitResult> => {
+  if (submitting) throw new Error('Wait for the current transaction to finish.');
+  submitting = true;
+  try {
+    return await submitConnected(input);
+  } finally {
+    submitting = false;
+  }
+};
+
+const submitConnected = async (input: Parameters<typeof submitDraftViaConnect>[0]) => {
   const submission = contractSubmissions.begin();
   const toriiUrl = runtimeConfig.value.toriiUrl;
   const networkId = liveNetworkId.value;
@@ -341,42 +296,22 @@ const submitDraftViaConnect = async (input: {
   if (!isRegistryNetworkMatch(networkId)) {
     throw new Error('The release registry is not bound to the NetworkId proven by Torii block 1.');
   }
-  const feePayment = input.draft.operation_receipt.fee_payment;
-  if (!feePayment) {
-    throw new Error('Torii draft did not expose its exact quoted fee payment.');
-  }
-  const transactionPayload = input.draft.transaction_payload_b64;
-  if (!transactionPayload) {
-    throw new Error('Torii draft did not include its prepared transaction payload.');
-  }
-  const signature = await requestDetachedConnectSignature(
-    input.request.authority,
-    input.draft
+  const response = await submitReviewedContractCall(
+    liveConnect.postCanonicalJson, input.request, input.draft, requestDetachedConnectSignature,
+    (hash, entrypoint) => {
+      assertCurrent();
+      input.beforeDispatch?.();
+      const markUnconfirmed = recordDispatch(hash, {
+        contractAddress: input.request.contract_address,
+        entrypoint,
+        payloadDigest: input.draft.operation_receipt.payload_digest_hex
+      }, signal);
+      input.onDispatch?.(hash);
+      return markUnconfirmed;
+    }, signal
   );
   assertCurrent();
-  const response = await submitContractCallDetached(
-    liveConnect.postCanonicalJson,
-    {
-      ...input.request,
-      creation_time_ms: input.draft.creation_time_ms,
-      ...(input.draft.transaction_ttl_ms
-        ? { transaction_ttl_ms: input.draft.transaction_ttl_ms }
-        : {}),
-      fee_payment: feePayment,
-      public_key_hex: signature.publicKeyHex,
-      transaction_payload_b64: transactionPayload,
-      signature_b64: signature.signatureBase64
-    },
-    input.draft.operation_receipt.payload_digest_hex,
-    signal
-  );
-  assertCurrent();
-  const pipeline = await waitForPipelineTransactionStatus(toriiUrl, response.tx_hash_hex, {
-    maxAttempts: 6,
-    baseDelayMs: 250,
-    maxDelayMs: 2000,
-    signal
-  });
+  const pipeline = await trackSubmission(response.tx_hash_hex, signal);
   assertCurrent();
   return {
     response,
@@ -384,6 +319,47 @@ const submitDraftViaConnect = async (input: {
     pipelineOutcome: pipeline.outcome
   };
 };
+
+const agentReview = ref<InstanceType<typeof AgentSwapReview>>();
+const agentTrading = createAgentTrading(async () => {
+  const pending = () => receipts.value.find(item => item.outcome === 'pending');
+  return {
+    toriiUrl: runtimeConfig.value.toriiUrl,
+    networkId: liveNetworkId.value,
+    authority: mutationAuthority.value,
+    mode: 'connect',
+    maxSlippageBps: 9999,
+    networkIssue: !liveNetworkId.value ? 'Check Torii connectivity and the network proof in More.' : undefined,
+    setupIssue: !mutationAuthority.value ? 'Connect a wallet with Torii authorization and transaction signing.' : undefined,
+    pendingHash: pending()?.hash,
+    lastHash: receipts.value[0]?.hash,
+    post: liveConnect.postCanonicalJson,
+    confirm: async (review, signal) => {
+      if (walletConnectOpen.value || pending() || !agentReview.value) return false;
+      return agentReview.value.confirm(review, signal);
+    },
+    submit: ({ review, ...input }) => {
+      const beforeDispatch = () => {
+        if (Date.now() >= review.expiresAtMs) throw new Error('Quote expired. Request a new quote.');
+        if (pending()) throw new Error('Check the pending transaction in Wallet first.');
+      };
+      beforeDispatch();
+      return submitDraftViaConnect({ ...input, beforeDispatch });
+    },
+    onOutcome: (hash, outcome) => {
+      if (outcome !== 'pending' && pending()?.hash === hash) void checkReceipt(hash);
+    }
+  };
+});
+watch(() => [
+  runtimeConfig.value.toriiUrl, liveNetworkId.value, mutationAuthority.value,
+  liveConnect.state.sessionId, approvedSigningPublicKeyHex.value
+], () => agentTrading.invalidate(), { flush: 'sync' });
+let removeWebTools: (() => void) | undefined;
+onMounted(() => {
+  if (window.top === window) removeWebTools = registerWebMcp(agentTrading, document);
+});
+onBeforeUnmount(() => removeWebTools?.());
 
 const saveRuntimeConfig = async (input: Partial<AppRuntimeConfig>) => {
   runtimeConfigStore.update(input);
@@ -415,7 +391,7 @@ watch(
 watch(
   () => liveConnect.state.phase,
   (next) => {
-    if (next === 'approved') {
+    if (next === 'approved' && mutationAuthority.value) {
       walletConnectOpen.value = false;
     }
   }
@@ -439,6 +415,20 @@ watch(
     @toggle-theme="theme = theme === 'night' ? 'paper' : 'night'"
     @refresh-runtime="refreshAll"
   >
+    <section v-if="activeView === 'wallet' && (receipts.length || receiptsSuspended)" class="panel stack">
+      <h2 class="panel-title">Wallet submissions</h2>
+      <p v-if="receiptsSuspended" class="notice">Reconnect the signing wallet to check pending transactions.</p>
+      <p v-if="receiptStorageFailed" class="notice is-warn">Save the pending transaction hashes before leaving this tab.</p>
+      <div v-for="receipt in receipts" :key="receipt.hash" class="stack stack--tight">
+        <span class="mono" style="overflow-wrap: anywhere">{{ receipt.hash }}</span>
+        <span role="status">{{ transactionStatusText(receipt) }}</span>
+        <div v-if="receipt.outcome === 'pending'" class="action-row">
+          <button type="button" class="button is-ghost" :disabled="receipt.checking || receipt.admission === 'sending'" @click="checkReceipt(receipt.hash)">
+            {{ receipt.checking ? 'Checking…' : 'Check status' }}
+          </button>
+        </div>
+      </div>
+    </section>
     <Transition name="view-stage" mode="out-in">
       <div :key="activeView" class="view-transition-shell">
         <WalletView
@@ -523,6 +513,7 @@ watch(
     </Transition>
   </Layout>
 
+  <AgentSwapReview ref="agentReview" />
   <IrohaConnectModal
     :open="walletConnectOpen"
     :connect-preview="connectPreview"
@@ -534,6 +525,6 @@ watch(
     @disconnect="disconnectWallet"
     @close="closeWalletConnect"
     @generate-connect="generateConnect"
-    @set-account="walletWatch.setAccountId"
+    @show-connected="showConnectedWallet"
   />
 </template>

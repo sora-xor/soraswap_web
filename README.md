@@ -4,6 +4,12 @@ SoraSwap Web is the Vue 3 frontend for the SoraSwap DEX on Sora Nexus. Its first
 
 Fearless can open a registered Connect link from Safari or scan the pairing QR. The wallet signs its grants. Account sharing, transaction signatures and authenticated Torii requests have independent permissions. Swaps require a release registry for the selected network, a funded wallet, and both signing permissions.
 
+## Trade with an agent
+
+For a dedicated Taira bot, run `npm run mcp:taira:access` and `npm run mcp:taira:trade -- XOR USDT 1 --preflight`. See [shared spot setup](MCP.md#shared-taira-xorusdt) for credentials, fee ceilings and access grants. Run `npm run verify:mcp:rollout` without a signer to check [both trades after the fee quote fix](docs/taira-mcp-rollout.json), the preserved block and the currently served release. The earlier [two-way trade receipts](docs/taira-mcp-both.json) remain available through `npm run verify:mcp:both`.
+
+The [MCP quickstart](MCP.md) covers browser agents using WebMCP and bots using a local stdio server. Both offer the same five spot trading tools. Start with `npm run mcp:check` to see the verified network, required setup and pending transaction hash. Use `npm run mcp:check -- <hash>` to check a previous transaction without submitting anything. The command exits successfully only on global, state-resolved confirmation. Once configured, `npm run mcp:trade -- XOR USDT 1` runs a quote through the stdio client. Only `--execute` requests a swap.
+
 ## Current scope
 
 - Direct runtime reads from Torii: public endpoint health, account assets and transactions, contract state and views, pipeline status, and SCCP discovery
@@ -35,7 +41,7 @@ Default values:
 
 ## Commands
 
-Use Node.js 24 (`nvm use`) and `npm ci` to install the locked dependencies. Browser builds use the checked-in SDK. Node release tools and their unit tests use the official native binding from the Iroha checkout. Set `IROHA_REPO` to select a checkout or `IROHA_JS_NATIVE_DIR` to use a separately built binding and its checksum manifest.
+Use Node.js 24 (`nvm use`) and `npm ci` to install the locked dependencies. Browser builds use the checked-in SDK. The Taira bot can verify transactions with the Rust helper or the official Iroha JavaScript native binding. See [MCP setup](MCP.md) for signer requirements.
 
 - `npm install`
 - `npm run sync:iroha-sdk`
@@ -112,7 +118,7 @@ Explicit local resolution:
 
 Choose `SORASWAP_REGISTRY_ENV=testnet` or `SORASWAP_REGISTRY_ENV=local`. The generator refuses compiled-only metadata. The local verifier selects `local` automatically.
 
-Operator-produced deployment evidence remains ignored. The committed `src/generated/soraswapRegistry.ts` is therefore an explicit unavailable registry with no stale NetworkId, hashes, aliases, or addresses. A Taira release requires that evidence through `npm run prepare:taira-registry`; `npm run verify:registry:testnet` then fails unless the generated module exactly matches it.
+Operator-produced deployment evidence remains ignored. The generated `src/generated/soraswapRegistry.ts` contains public contract metadata. The shared spot profile uses only the exact Taira DLMM pool and router records in `../soraswap/deployments/testnet/spot/`. Run `npm run prepare:taira-spot` to refresh that profile. A full application release requires separate deployment evidence for all modules through `npm run prepare:taira-registry`. The full gate checks those records with `npm run verify:registry:testnet`.
 
 ## Sibling verification
 
@@ -124,13 +130,24 @@ Operator-produced deployment evidence remains ignored. The committed `src/genera
 - refresh the generated frontend registry
 - report current TAIRA readiness and deployment blockers
 
-`npm run verify:local` runs the local Nexus and SoraSwap contract flow end to end:
+`npm run verify:contracts` compiles a fresh copy of the sibling contract sources with Iroha's `koto`. It checks the bytecode hashes, manifests, web bindings and unsigned draft targets without starting peers or using a signer.
 
-- stop any stale sibling localnet
-- start `../soraswap` local Nexus
-- deploy all local SoraSwap contracts
-- execute a no-write `n3x.n3x_hub.main` smoke call through the contract-call path
-- verify canonical request authorization, deployment binding, payload-hash validation, detached signing, submission, and pipeline finality directly against local Torii
-- refresh the frontend registry and report local readiness
+`npm run verify:local` starts an isolated Nexus network on reserved loopback ports, deploys the contracts and runs the sibling smoke suite. It checks the local deployment records against the freshly compiled artifacts, verifies the isolated registry and runs the local doctor. It then submits `farms.farm.sync_slot` and checks the transaction hash and global pipeline finality. This advances local farm accounting. Finally it starts the stdio MCP server against the isolated registry, swaps one local XOR for USDT and verifies global finality and both account balances. The standalone `npm run verify:local:drafts` command submits the same transaction to an existing loopback network.
 
-`npm run doctor:local` reads the sibling localnet config and checks Torii and Connect. For each deployment in `../soraswap/deployments/local`, it authenticates the artifact read, verifies the network, dataspace, code hash and ABI hash, and prepares a draft bound to the deployed address.
+Both commands retain their private run directory under `../soraswap/tmp/soraswap-web-*`. The network runner uses the sibling's PID checks and the generated stop script to shut down only its own peers. The working frontend registry and sibling deployments stay unchanged. The local doctor and detached verifier resolve relative `SORASWAP_LOCALNET_DIR` paths under `SORASWAP_ROOT`, which defaults to the sibling contract project.
+
+Use `IROHA_REPO=/path/to/clean/iroha npm run verify:local -- --pinned` to check the release against the SDK revision. Build the official native binding in that checkout first. The runner compares the installed and vendored SDKs, runs `verify:iroha-sdk`, checks the Git revision and clean working tree, and verifies the native checksum manifest and embedded revision.
+
+Pinned verification builds `iroha3d`, `kagami`, `iroha`, `koto` and `account_literal_reencode` together using the checkout's lockfile and `target/debug` directory. It overrides external tool paths and checks the revisions reported by the node, Kagami and CLI before starting peers.
+
+The [pinned Iroha revision](vendor/iroha-js/SOURCE.txt) includes the Kotodama test driver for grants on individual global balances. The sibling contract unit suite (`make dev-test`) and the web integration run use the same compiler.
+
+The isolated runner creates a disposable treasury account in the network directory. Its owner grants the farm, referral and bridge contracts access to the specific balances required by bootstrap. Keep the run directory private because it contains local signer files.
+
+Browser pairing requires HTTPS for Torii's native account inspection, including on localhost. The local HTTP doctor checks session creation, socket transport and cleanup. These checks do not exercise wallet approval.
+
+Both doctors read the committed block height from the public `/v1/explorer/health` endpoint used by Options, DeFi and Launchpad. They check each configured swap token through the browser's Torii decoders. The alias resolver and asset definition must agree on the asset ID, and the definition must include a usable scale.
+
+After artifact verification, the doctors read one bootstrapped DLMM position and one perps market. They decode each key from its record path and confirm that an exact lookup returns the same owner or asset. Invalid keys, empty maps and inconsistent lookups block readiness.
+
+The doctors also check Torii's genesis, account network prefix, signing policy and Connect handshake. For each deployment they authenticate the artifact read, check the published manifest with the native SDK, verify the network, dataspace and hashes, read the parameterless `main` view and validate an unsigned draft with the browser's receipt checks. They serialize views and honor short retry delays on throttled reads. The doctors never sign or submit a transaction.

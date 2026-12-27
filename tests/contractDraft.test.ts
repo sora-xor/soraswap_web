@@ -1,5 +1,5 @@
 import { blake2b } from '@noble/hashes/blake2.js';
-import { describe, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 const fixtureContract = vi.hoisted(() => ({
   moduleId: 'n3x',
@@ -10,7 +10,8 @@ const fixtureContract = vi.hoisted(() => ({
   dataspaceId: '0',
   codeHashHex: '11'.repeat(32),
   abiHashHex: '22'.repeat(32),
-  entrypoints: ['main'],
+  entrypoints: { views: ['main'], calls: ['burn_and_redeem'] },
+  chainDiscriminant: 369,
   sourcePath: 'fixture'
 }));
 
@@ -32,12 +33,14 @@ import {
   validateContractCallDraft,
   validateContractCallSubmission
 } from '@/services/contractDraft';
-import { createAuthorityFeePayment } from '@/services/contracts';
+import { createAuthorityFeePayment, submitReviewedContractCall } from '@/services/contracts';
+import { DraftExpiredError } from '@/services/draftLifetime';
+import { UnconfirmedSubmissionError } from '@/services/submissionError';
 import { getRegistryEntry } from '@/services/registry';
-import type { ContractCallDraftRequest, ContractCallSubmitRequest } from '@/types';
+import type { ContractCallDraftRequest, ContractCallSubmitRequest, ToriiCanonicalJsonPost } from '@/types';
 
-const EMPTY_OBJECT_PAYLOAD_DIGEST =
-  '6e46dd10defc9b56c29a6ec56b508c21f54c08192194e4df25bf36f0c9c3c279';
+const REDEEM_PAYLOAD_DIGEST =
+  'd6f358b799ca390447fdd5dbd82a1946f135825b2732cf4e582540bda13139c0';
 
 const contract = getRegistryEntry('n3x.n3x_hub');
 if (!contract) {
@@ -47,8 +50,8 @@ if (!contract) {
 const request: ContractCallDraftRequest = {
   authority: 'approved-account',
   contract_address: contract.contractAddress,
-  entrypoint: 'main',
-  payload: {},
+  entrypoint: 'burn_and_redeem',
+  payload: { n3x_amount: '1' },
   fee_payment: createAuthorityFeePayment(5000)
 };
 
@@ -70,7 +73,7 @@ const createDraft = () => {
     entrypoint_hash_hex: null,
     transaction_payload_b64: Buffer.from(transactionPayload).toString('base64'),
     signing_message_b64: Buffer.from(signingMessage).toString('base64'),
-    entrypoint: 'main',
+    entrypoint: 'burn_and_redeem',
     operation_receipt: {
       operation_kind: 'contract_call',
       status: 'pending_signature',
@@ -83,14 +86,16 @@ const createDraft = () => {
       contract_address: contract.contractAddress,
       code_hash_hex: contract.codeHashHex,
       abi_hash_hex: contract.abiHashHex,
-      entrypoint: 'main',
+      entrypoint: 'burn_and_redeem',
       gas_limit: 5000,
       fee_payment: createAuthorityFeePayment(5000),
-      payload_digest_hex: EMPTY_OBJECT_PAYLOAD_DIGEST
+      payload_digest_hex: REDEEM_PAYLOAD_DIGEST
     }
   };
 };
 
+// Marked Blake2b-256 of the V1 external entrypoint 00000000 04 01020304.
+const TRANSACTION_HASH = '31dd729125a717fc12f55d403c23d164d8090910572744f076a2364a6ab454ef';
 const signedRequest: ContractCallSubmitRequest = {
   transaction_payload_b64: createDraft().transaction_payload_b64,
   ...request,
@@ -102,22 +107,104 @@ const signedRequest: ContractCallSubmitRequest = {
 const createSubmission = () => ({
   ...createDraft(),
   submitted: true,
-  tx_hash_hex: '1'.repeat(64),
-  pipeline_status: {
-    hash: '1'.repeat(64),
-    status: { kind: 'Queued' },
-    scope: 'local',
-    resolved_from: 'queue'
-  },
-  entrypoint_hash_hex: '2'.repeat(64),
+  tx_hash_hex: TRANSACTION_HASH,
+  entrypoint_hash_hex: TRANSACTION_HASH,
   transaction_payload_b64: null,
   signing_message_b64: null,
   operation_receipt: {
     ...createDraft().operation_receipt,
     status: 'submitted',
-    tx_hash_hex: '1'.repeat(64),
-    entrypoint_hash_hex: '2'.repeat(64)
+    tx_hash_hex: TRANSACTION_HASH,
+    entrypoint_hash_hex: TRANSACTION_HASH
   }
+});
+
+describe('reviewed transaction dispatch', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  const setup = () => {
+    vi.useFakeTimers();
+    const timing = { creation_time_ms: Date.now(), transaction_ttl_ms: 900_000 };
+    const expire = () => vi.setSystemTime(timing.creation_time_ms + timing.transaction_ttl_ms);
+    const timed = { ...request, ...timing };
+    const draft = validateContractCallDraft({ ...createDraft(), ...timing }, timed);
+    const signature = { publicKeyHex: signedRequest.public_key_hex, signatureBase64: signedRequest.signature_b64 };
+    const sign = vi.fn().mockResolvedValue(signature);
+    const markUnconfirmed = vi.fn();
+    const record = vi.fn().mockReturnValue(markUnconfirmed);
+    const controller = new AbortController();
+    const accepted = { ...createSubmission(), ...timing };
+    const post = vi.fn<ToriiCanonicalJsonPost>(async ({ beforeDispatch }) => {
+      beforeDispatch!();
+      return Response.json(accepted);
+    });
+    const submit = () => submitReviewedContractCall(post, timed, draft, sign, record, controller.signal);
+    return { submit, expire, sign, signature, record, markUnconfirmed, controller, accepted, post };
+  };
+
+  test('records the SDK hash just before sending the approved body', async () => {
+    const { submit, sign, record, markUnconfirmed, accepted, post } = setup();
+    await expect(submit()).resolves.toMatchObject({ tx_hash_hex: TRANSACTION_HASH });
+    expect(sign).toHaveBeenCalledOnce();
+    expect(post.mock.calls[0][0].body).toMatchObject({
+      ...signedRequest, creation_time_ms: accepted.creation_time_ms, transaction_ttl_ms: 900_000
+    });
+    expect(record).toHaveBeenCalledExactlyOnceWith(TRANSACTION_HASH, request.entrypoint);
+    expect(markUnconfirmed).not.toHaveBeenCalled();
+  });
+
+  test.each(['before signing', 'during signing', 'during HTTP approval'])('stops at the deadline %s', async step => {
+    const { submit, expire, sign, signature, post, record } = setup();
+    if (step === 'before signing') expire();
+    if (step === 'during signing') sign.mockImplementationOnce(async () => { expire(); return signature; });
+    if (step === 'during HTTP approval') post.mockImplementationOnce(async ({ beforeDispatch }) => {
+      expire();
+      beforeDispatch!();
+      throw new Error('Should never send an expired transaction');
+    });
+    await expect(submit()).rejects.toBeInstanceOf(DraftExpiredError);
+    expect(sign).toHaveBeenCalledTimes(step === 'before signing' ? 0 : 1);
+    expect(post).toHaveBeenCalledTimes(step === 'during HTTP approval' ? 1 : 0);
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  test('does not create a receipt for cancelled HTTP approval', async () => {
+    const { submit, post, record } = setup();
+    const error = new Error('User declined');
+    post.mockRejectedValueOnce(error);
+    await expect(submit()).rejects.toBe(error);
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  test.each(['network loss', 'substituted hash', 'altered lifetime'])('keeps the local identity after %s', async failure => {
+    const { submit, post, record, markUnconfirmed, accepted } = setup();
+    post.mockImplementationOnce(async ({ beforeDispatch }) => {
+      beforeDispatch!();
+      if (failure === 'network loss') throw new TypeError('Connection closed');
+      if (failure === 'substituted hash') accepted.tx_hash_hex = 'f'.repeat(64);
+      else accepted.transaction_ttl_ms++;
+      return Response.json(accepted);
+    });
+    const error = await submit().catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(UnconfirmedSubmissionError);
+    expect(error).toMatchObject({ hash: TRANSACTION_HASH });
+    expect(post).toHaveBeenCalledOnce();
+    expect(record).toHaveBeenCalledExactlyOnceWith(TRANSACTION_HASH, request.entrypoint);
+    expect(markUnconfirmed).toHaveBeenCalledOnce();
+  });
+
+  test('preserves the abort reason after dispatch without retrying', async () => {
+    const { submit, post, controller, markUnconfirmed, accepted } = setup();
+    const reason = new DOMException('View changed', 'AbortError');
+    post.mockImplementationOnce(async ({ beforeDispatch }) => {
+      beforeDispatch!();
+      controller.abort(reason);
+      return Response.json(accepted);
+    });
+    await expect(submit()).rejects.toBe(reason);
+    expect(post).toHaveBeenCalledOnce();
+    expect(markUnconfirmed).toHaveBeenCalledOnce();
+  });
 });
 
 describe('contract draft validation', () => {
@@ -126,7 +213,7 @@ describe('contract draft validation', () => {
       ok: true,
       submitted: false,
       contract_address: contract.contractAddress,
-      entrypoint: 'main'
+      entrypoint: 'burn_and_redeem'
     });
   });
 
@@ -265,17 +352,18 @@ describe('contract draft validation', () => {
   });
 
   test('accepts only canonical signed requests and bound submission receipts', () => {
-    expect(assertSignedContractCallRequest(signedRequest, EMPTY_OBJECT_PAYLOAD_DIGEST)).toBe(contract);
+    expect(assertSignedContractCallRequest(signedRequest, REDEEM_PAYLOAD_DIGEST)).toBe(contract);
     expect(
       validateContractCallSubmission(
         createSubmission(),
         signedRequest,
-        EMPTY_OBJECT_PAYLOAD_DIGEST
+        REDEEM_PAYLOAD_DIGEST
       )
     ).toMatchObject({
       ok: true,
       submitted: true,
-      tx_hash_hex: '1'.repeat(64)
+      pipeline_status: null,
+      tx_hash_hex: TRANSACTION_HASH
     });
   });
 
@@ -288,7 +376,7 @@ describe('contract draft validation', () => {
       { creation_time_ms: undefined }
     ]) {
       const malformed = { ...signedRequest, ...override } as ContractCallSubmitRequest;
-      expect(() => assertSignedContractCallRequest(malformed, EMPTY_OBJECT_PAYLOAD_DIGEST)).toThrow();
+      expect(() => assertSignedContractCallRequest(malformed, REDEEM_PAYLOAD_DIGEST)).toThrow();
     }
     const withDetachedPayload = { ...request, transaction_payload_b64: signedRequest.transaction_payload_b64 };
     expect(() => assertUnsignedContractCallRequest(withDetachedPayload)).toThrow('signature fields');
@@ -297,7 +385,7 @@ describe('contract draft validation', () => {
     expect(() => validateContractCallSubmission(
       missingHash,
       signedRequest,
-      EMPTY_OBJECT_PAYLOAD_DIGEST
+      REDEEM_PAYLOAD_DIGEST
     )).toThrow(/transaction hash/i);
 
     const mismatchedReceipt = createSubmission();
@@ -305,16 +393,38 @@ describe('contract draft validation', () => {
     expect(() => validateContractCallSubmission(
       mismatchedReceipt,
       signedRequest,
-      EMPTY_OBJECT_PAYLOAD_DIGEST
+      REDEEM_PAYLOAD_DIGEST
     )).toThrow(/receipt/i);
+  });
 
-    const mismatchedPipeline = createSubmission();
-    mismatchedPipeline.pipeline_status.hash = '3'.repeat(64);
-    expect(() => validateContractCallSubmission(
-      mismatchedPipeline,
-      signedRequest,
-      EMPTY_OBJECT_PAYLOAD_DIGEST
-    )).toThrow(/does not match/i);
+  test('requires explicit null pipeline status after certified admission', () => {
+    const { pipeline_status: _, ...submission } = createSubmission();
+    const queued = {
+      hash: submission.tx_hash_hex,
+      status: { kind: 'Queued' },
+      scope: 'local',
+      resolved_from: 'queue'
+    };
+    for (const response of [submission, { ...submission, pipeline_status: queued }]) {
+      expect(() => validateContractCallSubmission(
+        response, signedRequest, REDEEM_PAYLOAD_DIGEST
+      )).toThrow(/pipeline status must be exactly null/i);
+    }
+  });
+
+  test('requires the same marked transaction identity on the response and receipt', () => {
+    for (const hashes of [
+      { tx_hash_hex: TRANSACTION_HASH, entrypoint_hash_hex: '3'.repeat(64) },
+      { tx_hash_hex: '1'.repeat(64), entrypoint_hash_hex: '1'.repeat(64) },
+      { tx_hash_hex: '2'.repeat(64), entrypoint_hash_hex: '2'.repeat(64) }
+    ]) {
+      const response = createSubmission();
+      Object.assign(response, hashes);
+      Object.assign(response.operation_receipt, hashes);
+      expect(() => validateContractCallSubmission(
+        response, signedRequest, REDEEM_PAYLOAD_DIGEST
+      )).toThrow(/canonical transaction and entrypoint hash/i);
+    }
   });
 
   test('requires submission payload evidence to equal the validated draft digest', () => {
@@ -329,7 +439,7 @@ describe('contract draft validation', () => {
     expect(() => validateContractCallSubmission(
       substitutedDigest,
       signedRequest,
-      EMPTY_OBJECT_PAYLOAD_DIGEST
+      REDEEM_PAYLOAD_DIGEST
     )).toThrow(/validated draft/i);
   });
 });

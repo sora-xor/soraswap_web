@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { NetworkId, deriveContractAddress } from './iroha-node.mjs';
+import taira from '../src/data/taira.json' with { type: 'json' };
 
 const DEPLOYMENT_RECORD_FIELDS = new Set([
   'abi_hash_hex',
@@ -106,8 +107,8 @@ const requireExactArray = (value, label) => {
 
 export const requireLowerHashHex = (value, label) => {
   const exact = requireExactString(value, label);
-  if (!/^[0-9a-f]{64}$/u.test(exact) || /^0{64}$/u.test(exact)) {
-    throw new Error(`${label} must be an exact nonzero lowercase 32-byte hash.`);
+  if (!/^[0-9a-f]{63}[13579bdf]$/u.test(exact)) {
+    throw new Error(`${label} must be an exact nonzero lowercase 32-byte hash with the Iroha marker.`);
   }
   return exact;
 };
@@ -386,6 +387,15 @@ export const validateCurrentDeploymentRecord = (value, options = {}) => {
     fingerprint,
     `${label} response`,
   );
+  // A coherent receipt can still belong to a retired chain.
+  if (environment === 'testnet') {
+    if (chain !== taira.chain || response.network_id !== taira.networkId) {
+      throw new Error(`${label} does not match the current Taira chain and NetworkId.`);
+    }
+    if (response.chain_discriminant !== taira.accountPrefix) {
+      throw new Error(`${label} response.chain_discriminant is not bound to the expected chain discriminant ${taira.accountPrefix}.`);
+    }
+  }
   if (
     options.expectedChainDiscriminant !== undefined &&
     response.chain_discriminant !== options.expectedChainDiscriminant

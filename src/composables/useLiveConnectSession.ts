@@ -1,30 +1,28 @@
 import { readConnectPermissions } from '@/services/connectPermissions';
+import { contractRequestBody } from '@/services/contractRequest';
 import { ToriiBrowserClient } from '@iroha/iroha-js/torii-browser';
 import { buildCanonicalJsonRequest } from '@iroha/iroha-js/canonical-request';
 import {
   ConnectApprovalRejectedError,
-  ConnectSessionClosedError
+  ConnectSessionClosedError,
+  ConnectSignRequestError
 } from '@iroha/iroha-js/connect-browser';
 import type {
   BrowserConnectAppSession,
   BrowserConnectCanonicalRequestAuth,
   BrowserConnectSessionPreview
 } from '@iroha/iroha-js/connect-browser';
-import { onScopeDispose, reactive, toValue, watch, type MaybeRefOrGetter } from 'vue';
+import { computed, onScopeDispose, reactive, toValue, watch, type MaybeRefOrGetter } from 'vue';
 import {
   createConnectAppSession,
   createConnectCanonicalRequestAuth,
   retireConnectSession,
   TORII_CANONICAL_REQUEST_DOMAIN_TAG,
   SORASWAP_CONNECT_PERMISSIONS,
-  shouldAllowInsecureConnectWebSocket,
+  connectFetch,
   toHex,
   type RegisteredConnectSession
 } from '@/services/connect';
-import {
-  validatedTransactionPayloadBytes,
-  verifyPreparedTransactionSignature
-} from '@/services/connectSignature';
 import type {
   DetachedSignablePayload,
   LiveConnectState,
@@ -38,6 +36,8 @@ const createInitialState = (): LiveConnectState => ({
   approvedAccountId: null,
   signingPublicKeyHex: null,
   canSignTransactions: false,
+  canRetryWithApproval: false,
+  transactionSigningBlocker: null,
   canAuthorizeTorii: false,
   pendingRequest: false,
   lastError: null,
@@ -48,6 +48,27 @@ const touch = (state: LiveConnectState) => {
   state.lastUpdatedAt = Date.now();
 };
 
+const waitForViewRetry = async (response: Response, signal?: AbortSignal) => {
+  // Leave the original error readable by the caller when Torii did not request a short wait.
+  const error = await response.clone().json().catch(() => null);
+  signal?.throwIfAborted();
+  const seconds = error?.details?.retry_after_seconds;
+  if (error?.code !== 'proof_rate_limited' || error.details?.endpoint !== 'v1/contracts/view' ||
+      !Number.isSafeInteger(seconds) || seconds < 1 || seconds > 5) return false;
+  await new Promise<void>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      signal?.removeEventListener('abort', cancel);
+      resolve();
+    }, seconds * 1000);
+    const cancel = () => {
+      globalThis.clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+  });
+  return true;
+};
+
 export const useLiveConnectSession = (
   toriiUrl: MaybeRefOrGetter<string>,
   input: {
@@ -56,6 +77,11 @@ export const useLiveConnectSession = (
   }
 ) => {
   const state = reactive<LiveConnectState>(createInitialState());
+  // An approved account can recover its receipts without granting new signatures.
+  const approvedAccount = computed(() => state.phase === 'approved' ? state.approvedAccountId : null);
+  const mutationAuthority = computed(() =>
+    state.canSignTransactions && state.canAuthorizeTorii ? approvedAccount.value : null
+  );
   let appSession: BrowserConnectAppSession | null = null;
   let canonicalRequestAuth: BrowserConnectCanonicalRequestAuth | null = null;
   let canonicalRequestNetworkId: BrowserConnectSessionPreview['networkId'] | null = null;
@@ -101,7 +127,9 @@ export const useLiveConnectSession = (
     void Promise.resolve(previousSession?.close('replaced by newer connect session')).catch(() => {}).finally(() => retire(previousRegistration));
     const baseUrl = toValue(toriiUrl);
     registeredSession = { baseUrl, session: registered };
-    const torii = new ToriiBrowserClient(baseUrl, { networkId: registered.sdkPreview.networkId, timeoutMs: 15000 });
+    const torii = new ToriiBrowserClient(baseUrl, {
+      networkId: registered.sdkPreview.networkId, timeoutMs: 15000, fetchImpl: connectFetch
+    });
     Object.assign(state, createInitialState(), {
       phase: 'registered',
       socketState: 'opening',
@@ -119,7 +147,7 @@ export const useLiveConnectSession = (
         name: toValue(input.appName),
         url: toValue(input.appUrl) || null
       },
-      allowInsecure: shouldAllowInsecureConnectWebSocket(baseUrl)
+      fetchImpl: connectFetch
     });
     appSession = nextSession;
     canonicalRequestNetworkId = registered.sdkPreview.networkId;
@@ -132,8 +160,11 @@ export const useLiveConnectSession = (
     });
     nextSession.socket.addEventListener('error', () => {
       if (currentGeneration !== generation) return;
-      state.lastError ||= 'Connect WebSocket error';
-      if (state.phase !== 'approved') state.phase = 'error';
+      // Invalidate a pending approval immediately, including one that is
+      // still verifying its permissions when the socket fails.
+      close('Wallet connection failed');
+      state.phase = 'error';
+      state.lastError = 'The wallet connection failed. Check your connection and try again.';
       touch(state);
     });
     nextSession.socket.addEventListener('close', (event) => {
@@ -145,6 +176,8 @@ export const useLiveConnectSession = (
       state.signingPublicKeyHex = null;
       state.pendingRequest = false;
       state.canSignTransactions = false;
+      state.canRetryWithApproval = false;
+      state.transactionSigningBlocker = null;
       state.canAuthorizeTorii = false;
       state.socketState = 'closed';
       if (state.phase !== 'rejected' && state.phase !== 'error') state.phase = 'closed';
@@ -166,7 +199,13 @@ export const useLiveConnectSession = (
             } catch (error) {
               if (currentGeneration !== generation || appSession !== nextSession) return;
               // A wallet without a registered off-chain key can still share its account.
-              state.lastError = error instanceof Error ? error.message : String(error);
+              if (error instanceof ConnectSignRequestError && error.code === 'SIGNING_KEY_REQUIRED') {
+                state.lastError = 'This account needs a registered off-chain signing key for Torii requests. Reconnect after wallet setup to trade. You can still check balances and transaction status.';
+              } else {
+                state.lastError = error instanceof Error && error.name === 'TimeoutError'
+                  ? 'Torii took too long to verify your signing key. You can still view your account.'
+                  : error instanceof Error ? error.message : String(error);
+              }
             }
           }
           if (currentGeneration !== generation || appSession !== nextSession) return;
@@ -175,15 +214,31 @@ export const useLiveConnectSession = (
               'Connect canonical-request signer is bound to a different approved account.'
             );
           }
-          if (grants?.methods.includes('sign_transaction')) {
+          // Connect accepts multiple controllers, but /v1/contracts/call decodes
+          // detached signatures strictly as Ed25519. Keep sign_raw independent.
+          let transactionSigningBlocker: string | null = null;
+          const transactionGranted = grants?.methods.includes('sign_transaction');
+          if (approval.signingAlgorithm !== 'ed25519') {
+            transactionSigningBlocker = 'Trading requires an Ed25519 account. You can still view this account in Wallet.';
+          } else if (!transactionGranted) {
+            transactionSigningBlocker = 'This wallet has not granted transaction signing.';
+          } else {
             const capabilities = await torii.getAccountCapabilities();
             if (currentGeneration !== generation || appSession !== nextSession) return;
             if (capabilities.network_id !== registered.sdkPreview.networkId.toString()) throw new Error('Wallet signer network changed.');
-            networkPrefix = capabilities.network_prefix;
+            if (capabilities.allowed_signing.includes('ed25519')) {
+              networkPrefix = capabilities.network_prefix;
+            } else {
+              transactionSigningBlocker = 'This network does not allow Ed25519 transaction signing.';
+            }
           }
           canonicalRequestAuth = nextCanonicalRequestAuth;
-          state.canSignTransactions = !!grants?.methods.includes('sign_transaction');
+          state.transactionSigningBlocker = transactionSigningBlocker;
+          state.canSignTransactions = networkPrefix !== null;
           state.canAuthorizeTorii = !!nextCanonicalRequestAuth;
+          // A new grant cannot fix an incompatible controller or network.
+          state.canRetryWithApproval = approval.signingAlgorithm === 'ed25519' &&
+            (!transactionGranted || (state.canSignTransactions && !state.canAuthorizeTorii));
         } catch (error) {
           if (currentGeneration !== generation) return;
           resetSession();
@@ -257,6 +312,10 @@ export const useLiveConnectSession = (
     state.lastError = null;
     touch(state);
     try {
+      const { validatedTransactionPayloadBytes, verifyPreparedTransactionSignature } = await import('@/services/connectSignature');
+      if (signingGeneration !== generation || appSession !== signingSession || signingSession.socket.readyState !== 1) {
+        throw new Error('Connect session changed before signing.');
+      }
       const signature = await signingSession.signTransaction(
         validatedTransactionPayloadBytes(draft, prefix)
       );
@@ -278,7 +337,7 @@ export const useLiveConnectSession = (
     }
   };
 
-  const postCanonicalJson: ToriiCanonicalJsonPost = async ({ path, authority, body, signal }) => {
+  const postCanonicalJson: ToriiCanonicalJsonPost = async ({ path, authority, body, signal, beforeDispatch }) => {
     signal?.throwIfAborted();
     if (
       !appSession ||
@@ -315,30 +374,54 @@ export const useLiveConnectSession = (
     state.lastError = null;
     touch(state);
     try {
-      const request = await buildCanonicalJsonRequest({
-        accountId: authority,
-        networkId: signingNetworkId,
-        baseUrl,
-        nativeIdentity: signingAuth.nativeIdentity,
-        method: 'POST',
-        path,
-        body,
-        sign: signingAuth.sign
-      });
-      if (
-        signingGeneration !== generation ||
-        appSession !== signingSession ||
-        signingSession.socket.readyState !== 1 ||
-        canonicalRequestAuth !== signingAuth ||
-        canonicalRequestNetworkId !== signingNetworkId ||
-        state.phase !== 'approved'
-      ) {
-        throw new Error(
-          'Connect session changed before the canonical request signature could be used.'
-        );
+      const bodyText = contractRequestBody(body);
+      const assertCurrent = () => {
+        signal?.throwIfAborted();
+        if (
+          signingGeneration !== generation ||
+          appSession !== signingSession ||
+          signingSession.socket.readyState !== 1 ||
+          canonicalRequestAuth !== signingAuth ||
+          canonicalRequestNetworkId !== signingNetworkId ||
+          state.phase !== 'approved'
+        ) {
+          throw new Error('Connect session changed before the canonical request signature could be used.');
+        }
+      };
+      const signAndPost = async () => {
+        assertCurrent();
+        const request = await buildCanonicalJsonRequest({
+          accountId: authority,
+          networkId: signingNetworkId,
+          baseUrl,
+          nativeIdentity: signingAuth.nativeIdentity,
+          // Torii verifies sign_raw against the registered off-chain key.
+          // The wallet approval key separately signs the transaction itself.
+          publicKey: signingAuth.publicKey,
+          method: 'POST',
+          path,
+          bodyText,
+          sign: signingAuth.sign
+        });
+        assertCurrent();
+        // Bound the HTTP round trip, including response body reads, without
+        // consuming this budget while the wallet is waiting for approval.
+        const timeout = AbortSignal.timeout(15_000);
+        const transport = signal ? AbortSignal.any([signal, timeout]) : timeout;
+        beforeDispatch?.();
+        try {
+          return await fetch(target, { ...request, signal: transport, redirect: 'error' });
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (timeout.aborted) throw new Error('Torii did not respond within 15 seconds.', { cause: error });
+          throw error;
+        }
+      };
+      const response = await signAndPost();
+      if (path === '/v1/contracts/view' && response.status === 429 && await waitForViewRetry(response, signal)) {
+        return await signAndPost();
       }
-      signal?.throwIfAborted();
-      return await fetch(target, { ...request, signal, redirect: 'error' });
+      return response;
     } catch (error) {
       if (signingGeneration === generation) state.lastError = error instanceof Error ? error.message : String(error);
       throw error;
@@ -347,5 +430,5 @@ export const useLiveConnectSession = (
     }
   };
 
-  return { state, start, close, signPreparedTransaction, postCanonicalJson };
+  return { state, approvedAccount, mutationAuthority, start, close, signPreparedTransaction, postCanonicalJson };
 };

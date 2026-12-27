@@ -1,5 +1,7 @@
 import { TOKEN_ASSET_ALIASES } from '@/data/soraswap';
+import { SORASWAP_DATASPACE_ID } from '@/services/env';
 import type {
+  AccountAssetItem,
   AssetAliasBinding,
   AssetAliasResolveResponse,
   AssetDefinitionResponse
@@ -7,9 +9,28 @@ import type {
 import { readResponseMessage } from '@/services/norito';
 import { requireCompleteRoutedRead } from '@/services/routedRead';
 
-const aliasResolutionCache = new Map<string, Promise<string>>();
+const aliasResolutionCache = new Map<string, Promise<AssetAliasResolveResponse>>();
 const assetDefinitionCache = new Map<string, Promise<AssetDefinitionResponse>>();
-const tokenMetadataCache = new Map<string, Promise<TokenAssetMetadata>>();
+
+// Share concurrent reads. Only permanent bindings survive a completed read.
+// A failed request from the previous network must not evict a newer result.
+const readBinding = async <T extends { alias_binding?: AssetAliasBinding }>(
+  cache: Map<string, Promise<T>>, key: string, read: () => Promise<T>
+) => {
+  const existing = cache.get(key);
+  if (existing) return existing;
+  const pending = read();
+  cache.set(key, pending);
+  let permanent = false;
+  try {
+    const result = await pending;
+    permanent = result.alias_binding?.status === 'permanent';
+    return result;
+  } finally {
+    if (!permanent && cache.get(key) === pending) cache.delete(key);
+  }
+};
+
 const CANONICAL_QUANTITY = /^(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?$/u;
 const ALIAS_BINDING_STATUSES = new Set([
   'permanent',
@@ -137,6 +158,7 @@ const validateAssetDefinitionResponse = (value: unknown, selector: string) => {
       'mintable',
       'name',
       'owned_by',
+      'owning_dataspace',
       'owning_domain',
       'spec',
       'total_quantity'
@@ -149,6 +171,17 @@ const validateAssetDefinitionResponse = (value: unknown, selector: string) => {
   exactString(response.owned_by, 'Asset definition response.owned_by');
   for (const field of ['alias', 'description', 'logo', 'owning_domain'] as const) {
     if (response[field] !== null) exactString(response[field], `Asset definition response.${field}`);
+  }
+  // Direct dataspace homes are nonzero u64s encoded as decimal text, even above 2^53.
+  const dataspace = response.owning_dataspace;
+  if (dataspace !== null) {
+    if (typeof dataspace !== 'string' || !/^[1-9][0-9]{0,19}$/u.test(dataspace) ||
+        BigInt(dataspace) > 0xffff_ffff_ffff_ffffn) {
+      throw new Error('Asset definition response.owning_dataspace must be a nonzero u64 decimal string or null.');
+    }
+    if (response.owning_domain !== null) {
+      throw new Error('An asset definition cannot have both an owning domain and an owning dataspace.');
+    }
   }
   const spec = exactRecord(response.spec, 'Asset definition response.spec');
   requireFields(spec, ['scale'], [], 'Asset definition response.spec');
@@ -198,6 +231,8 @@ const validateAssetDefinitionResponse = (value: unknown, selector: string) => {
     ) {
       throw new Error('Taira XOR must resolve to its exact permanent asset definition with scale 9.');
     }
+  } else if (response.id !== selector) {
+    throw new Error('Torii returned a different asset definition ID than requested.');
   }
   return response as unknown as AssetDefinitionResponse;
 };
@@ -205,6 +240,7 @@ const validateAssetDefinitionResponse = (value: unknown, selector: string) => {
 export interface AssetDefinitionMetadata {
   id: string;
   alias: string | null;
+  balanceScopePolicy: AssetDefinitionResponse['balance_scope_policy'];
   scale: number | null;
   name: string;
 }
@@ -212,6 +248,18 @@ export interface AssetDefinitionMetadata {
 export interface TokenAssetMetadata extends AssetDefinitionMetadata {
   token: string;
 }
+
+export const swapBalanceQuantity = (
+  assets: readonly AccountAssetItem[],
+  authority: string | null,
+  definition: AssetDefinitionMetadata
+) => {
+  // The IVM chooses the execution dataspace for restricted balances, independently of asset ownership.
+  const scope = definition.balanceScopePolicy === 'Global' ? 'global' : `dataspace:${SORASWAP_DATASPACE_ID}`;
+  return assets.find((row) =>
+    row.account_id === authority && row.asset === definition.id && row.scope === scope
+  )?.quantity ?? '0';
+};
 
 export const requireAssetScale = (metadata: { scale: unknown }, label: string) => {
   if (!Number.isSafeInteger(metadata.scale) || (metadata.scale as number) < 0) {
@@ -223,14 +271,11 @@ export const requireAssetScale = (metadata: { scale: unknown }, label: string) =
 };
 
 const fetchAliasResolution = async (baseUrl: string, alias: string): Promise<string> => {
-  const cacheKey = `${baseUrl}::${alias}`;
-  if (aliasResolutionCache.has(cacheKey)) {
-    return aliasResolutionCache.get(cacheKey)!;
-  }
-
-  const pending = (async () => {
+  const resolved = await readBinding(aliasResolutionCache, `${baseUrl}::${alias}`, async () => {
     const response = await fetch(new URL('/v1/assets/aliases/resolve', `${baseUrl}/`).toString(), {
       method: 'POST',
+      signal: AbortSignal.timeout?.(15_000),
+      redirect: 'error',
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json'
@@ -247,23 +292,14 @@ const fetchAliasResolution = async (baseUrl: string, alias: string): Promise<str
       throw new Error(`${response.status} ${response.statusText}: ${message || 'request failed'}`);
     }
 
-    const resolved = validateAliasResolveResponse(await response.json(), alias);
-    return resolved.asset_definition_id;
-  })();
-
-  aliasResolutionCache.set(cacheKey, pending);
-  try {
-    return await pending;
-  } catch (caught) {
-    aliasResolutionCache.delete(cacheKey);
-    throw caught;
-  }
+    return validateAliasResolveResponse(await response.json(), alias);
+  });
+  return resolved.asset_definition_id;
 };
 
 export const clearAssetAliasCache = () => {
   aliasResolutionCache.clear();
   assetDefinitionCache.clear();
-  tokenMetadataCache.clear();
 };
 
 export const fetchAssetDefinition = async (
@@ -276,15 +312,13 @@ export const fetchAssetDefinition = async (
     throw new Error(`${label} is required.`);
   }
 
-  const cacheKey = `${baseUrl}::${trimmed}`;
-  if (assetDefinitionCache.has(cacheKey)) {
-    return assetDefinitionCache.get(cacheKey)!;
-  }
-
-  const pending = (async () => {
+  return readBinding(assetDefinitionCache, `${baseUrl}::${trimmed}`, async () => {
     const response = await fetch(
       new URL(`/v1/assets/definitions/${encodeURIComponent(trimmed)}`, `${baseUrl}/`).toString(),
       {
+        cache: 'no-store',
+        signal: AbortSignal.timeout?.(15_000),
+        redirect: 'error',
         headers: {
           Accept: 'application/json'
         }
@@ -301,15 +335,7 @@ export const fetchAssetDefinition = async (
     }
 
     return validateAssetDefinitionResponse(await response.json(), trimmed);
-  })();
-
-  assetDefinitionCache.set(cacheKey, pending);
-  try {
-    return await pending;
-  } catch (caught) {
-    assetDefinitionCache.delete(cacheKey);
-    throw caught;
-  }
+  });
 };
 
 export const resolveAssetDefinitionMetadata = async (
@@ -321,6 +347,7 @@ export const resolveAssetDefinitionMetadata = async (
   return {
     id: definition.id,
     alias: definition.alias,
+    balanceScopePolicy: definition.balance_scope_policy,
     scale: definition.spec.scale,
     name: definition.name
   };
@@ -361,21 +388,6 @@ export const resolveTokenAssetMetadata = async (
     throw new Error(`No deployable asset alias is configured for ${token}.`);
   }
 
-  const cacheKey = `${baseUrl}::${token}`;
-  if (tokenMetadataCache.has(cacheKey)) {
-    return tokenMetadataCache.get(cacheKey)!;
-  }
-
-  const pending = resolveAssetDefinitionMetadata(baseUrl, alias, `${token} asset`).then((definition) => ({
-    ...definition,
-    token
-  }));
-
-  tokenMetadataCache.set(cacheKey, pending);
-  try {
-    return await pending;
-  } catch (caught) {
-    tokenMetadataCache.delete(cacheKey);
-    throw caught;
-  }
+  const definition = await resolveAssetDefinitionMetadata(baseUrl, alias, `${token} asset`);
+  return { ...definition, token };
 };

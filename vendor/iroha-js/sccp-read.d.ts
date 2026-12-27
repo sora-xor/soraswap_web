@@ -2,9 +2,9 @@
 export type SccpUnsignedIntegerV1 = number | bigint;
 /** Fixed-size native byte arrays are uppercase hex text without a prefix. */
 export type SccpHexV1 = string;
-export type SccpExternalNetworkKeyV1 = "ethereum-mainnet" | "bsc-mainnet" | "ton-mainnet";
+export type SccpExternalNetworkKeyV1 = "ethereum-mainnet" | "bsc-mainnet" | "ton-mainnet" | "ton-testnet" | "ton-testnet-kusd";
 export interface SccpExternalNetworkV1 {
-  network: "ethereum_mainnet" | "bsc_mainnet" | "ton_mainnet";
+  network: "ethereum_mainnet" | "bsc_mainnet" | "ton_mainnet" | "ton_testnet" | "ton_testnet_kusd";
   profile: null;
 }
 export interface SccpPublicReadOptionsV1 { signal?: AbortSignal }
@@ -100,7 +100,7 @@ export interface SccpRouteRevisionV1 {
 }
 export interface SccpRouteV1 {
   network: SccpExternalNetworkV1;
-  route_id: "taira_eth_xor" | "taira_bsc_xor" | "taira_ton_xor";
+  route_id: "taira_eth_xor" | "taira_bsc_xor" | "taira_ton_xor" | "taira_ton_testnet_xor" | "taira_ton_testnet_kusd";
   /** Canonical I105 account literal. */
   escrow: string;
   stranded: string;

@@ -1,25 +1,21 @@
-import { ToriiBrowserClient } from '@iroha/iroha-js/torii-browser';
+import { ToriiBrowserClient, ToriiHttpError } from '@iroha/iroha-js/torii-browser';
 import { NetworkId, toHex } from '@iroha/iroha-js/connect-browser';
+import taira from '@/data/taira.json';
+import { TAIRA_TORII_URL } from '@/services/env';
 import type {
   AccountAssetPage,
   AccountTransactionPage,
-  ExplorerMetrics,
   PipelineStatusPollResult,
   PipelineStatusOutcome,
   PipelineStatusScope,
-  PipelineTransactionKind,
   PipelineTransactionStatusResponse
 } from '@/types';
 import { readResponseMessage } from '@/services/norito';
-import { requireCompleteRoutedRead } from '@/services/routedRead';
+import { createToriiFetch, requireCompleteRoutedRead, requireGlobalPipelineRead } from '@/services/routedRead';
 
 // Treat an incomplete routed read as a failure before the SDK decodes the response.
-const readClient = (baseUrl: string) => new ToriiBrowserClient(baseUrl, {
-  fetchImpl: async (input, init) => {
-    const response = await fetch(input, init);
-    requireCompleteRoutedRead(response);
-    return response;
-  },
+const readClient = (baseUrl: string, checkRead = requireCompleteRoutedRead) => new ToriiBrowserClient(baseUrl, {
+  fetchImpl: createToriiFetch({ checkRead, retryGet: true }),
   timeoutMs: 15000
 });
 
@@ -44,101 +40,23 @@ const objectRecord = (value: unknown, label: string): Record<string, unknown> =>
   return value as Record<string, unknown>;
 };
 
-const exactRecord = (value: unknown, fields: readonly string[], label: string) => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object.`);
+// The global metrics route requires a canonical account request. Explorer health
+// exposes committed_height() without prompting a wallet for every slot refresh.
+export const committedHeight = (value: unknown): number => {
+  const health = objectRecord(value, 'Torii explorer health');
+  if (
+    Object.keys(health).length !== 3 ||
+    (health.head_created_at !== null && typeof health.head_created_at !== 'string') ||
+    typeof health.sampled_at !== 'string' || !health.sampled_at
+  ) {
+    throw new TypeError('Torii explorer health response does not match the current schema.');
   }
-  const record = value as Record<string, unknown>;
-  const expected = new Set(fields);
-  const unexpected = Object.keys(record).filter((field) => !expected.has(field));
-  const missing = fields.filter((field) => !Object.prototype.hasOwnProperty.call(record, field));
-  if (unexpected.length > 0 || missing.length > 0) {
-    throw new TypeError(
-      `${label} has ${[
-        unexpected.length > 0 ? `unsupported fields: ${unexpected.join(', ')}` : '',
-        missing.length > 0 ? `missing fields: ${missing.join(', ')}` : ''
-      ].filter(Boolean).join('; ')}.`
-    );
+  const height = health.head_height;
+  if (typeof height !== 'number' || !Number.isSafeInteger(height) || height < 1) {
+    throw new TypeError('Torii explorer health head_height must be a positive safe integer.');
   }
-  return record;
+  return height;
 };
-
-const unsignedSafeInteger = (value: unknown, label: string, allowZero = true) => {
-  if (!Number.isSafeInteger(value) || (value as number) < (allowZero ? 0 : 1)) {
-    throw new TypeError(`${label} must be ${allowZero ? 'a non-negative' : 'a positive'} safe integer.`);
-  }
-  return value as number;
-};
-
-const explorerDurationMs = (value: unknown, label: string) => {
-  if (value === null) return null;
-  const duration = exactRecord(value, ['ms'], label);
-  return unsignedSafeInteger(duration.ms, `${label}.ms`);
-};
-
-const LOWER_HEX_32_PATTERN = /^[0-9a-f]{64}$/u;
-
-export const normalizeExplorerMetrics = (payload: unknown): ExplorerMetrics => {
-  const metrics = exactRecord(
-    payload,
-    [
-      'peers',
-      'domains',
-      'accounts',
-      'assets',
-      'transactions_accepted',
-      'transactions_rejected',
-      'block',
-      'block_created_at',
-      'finalized_block',
-      'avg_commit_time',
-      'avg_block_time'
-    ],
-    'Torii explorer metrics response'
-  );
-  if (metrics.block_created_at !== null && typeof metrics.block_created_at !== 'string') {
-    throw new TypeError('Torii explorer metrics response.block_created_at must be a string or null.');
-  }
-  return {
-    peers: unsignedSafeInteger(metrics.peers, 'Torii explorer metrics response.peers'),
-    domains: unsignedSafeInteger(metrics.domains, 'Torii explorer metrics response.domains'),
-    accounts: unsignedSafeInteger(metrics.accounts, 'Torii explorer metrics response.accounts'),
-    assets: unsignedSafeInteger(metrics.assets, 'Torii explorer metrics response.assets'),
-    transactionsAccepted: unsignedSafeInteger(
-      metrics.transactions_accepted,
-      'Torii explorer metrics response.transactions_accepted'
-    ),
-    transactionsRejected: unsignedSafeInteger(
-      metrics.transactions_rejected,
-      'Torii explorer metrics response.transactions_rejected'
-    ),
-    blockHeight: unsignedSafeInteger(metrics.block, 'Torii explorer metrics response.block'),
-    blockCreatedAt: metrics.block_created_at,
-    finalizedBlockHeight: unsignedSafeInteger(
-      metrics.finalized_block,
-      'Torii explorer metrics response.finalized_block'
-    ),
-    averageCommitTimeMs: explorerDurationMs(
-      metrics.avg_commit_time,
-      'Torii explorer metrics response.avg_commit_time'
-    ),
-    averageBlockTimeMs: explorerDurationMs(
-      metrics.avg_block_time,
-      'Torii explorer metrics response.avg_block_time'
-    )
-  };
-};
-
-const PIPELINE_STATUS_KINDS = new Set<PipelineTransactionKind>([
-  'Queued',
-  'Approved',
-  'Committed',
-  'Applied',
-  'Rejected',
-  'Expired'
-]);
-const PIPELINE_STATUS_SCOPES = new Set<PipelineStatusScope>(['local', 'global']);
-const PIPELINE_STATUS_SOURCES = new Set(['cache', 'queue', 'state']);
 
 const classifyGlobalPipelineStatus = (
   status: PipelineTransactionStatusResponse | null
@@ -153,67 +71,24 @@ const classifyGlobalPipelineStatus = (
   return 'pending';
 };
 
-export const normalizePipelineTransactionStatus = (
-  payload: unknown,
-  expectedHash?: string
-): PipelineTransactionStatusResponse => {
-  const response = exactRecord(
-    payload,
-    ['hash', 'status', 'scope', 'resolved_from'],
-    'Torii pipeline transaction status'
-  );
-  if (typeof response.hash !== 'string' || !LOWER_HEX_32_PATTERN.test(response.hash)) {
-    throw new TypeError('Torii pipeline transaction status.hash must be a lowercase 32-byte hash.');
+export const assertTairaIdentity = (networkId: string, prefix: number) => {
+  if (networkId !== taira.networkId) {
+    throw new Error('The endpoint does not match the current Taira genesis block. Check your Torii URL.');
   }
-  if (expectedHash !== undefined && response.hash !== expectedHash) {
-    throw new TypeError('Torii pipeline transaction status.hash does not match the requested transaction.');
+  if (prefix !== taira.accountPrefix) {
+    throw new Error(`Taira requires account prefix ${taira.accountPrefix}. This endpoint reports ${prefix}.`);
   }
-  const statusRecord = objectRecord(
-    response.status,
-    'Torii pipeline transaction status.status'
-  );
-  const status = exactRecord(
-    statusRecord,
-    Object.prototype.hasOwnProperty.call(statusRecord, 'block_height')
-      ? ['kind', 'block_height']
-      : ['kind'],
-    'Torii pipeline transaction status.status'
-  );
-  if (typeof status.kind !== 'string' || !PIPELINE_STATUS_KINDS.has(status.kind as PipelineTransactionKind)) {
-    throw new TypeError('Torii pipeline transaction status.status.kind is unsupported.');
-  }
-  if (status.block_height !== undefined) {
-    unsignedSafeInteger(
-      status.block_height,
-      'Torii pipeline transaction status.status.block_height',
-      false
-    );
-  }
-  if (typeof response.scope !== 'string' || !PIPELINE_STATUS_SCOPES.has(response.scope as PipelineStatusScope)) {
-    throw new TypeError('Torii pipeline transaction status.scope is unsupported.');
-  }
-  if (
-    typeof response.resolved_from !== 'string' ||
-    !PIPELINE_STATUS_SOURCES.has(response.resolved_from)
-  ) {
-    throw new TypeError('Torii pipeline transaction status.resolved_from is unsupported.');
-  }
-  return {
-    hash: response.hash,
-    status: {
-      kind: status.kind as PipelineTransactionKind,
-      ...(status.block_height === undefined ? {} : { block_height: status.block_height as number })
-    },
-    scope: response.scope as PipelineStatusScope,
-    resolved_from: response.resolved_from as 'cache' | 'queue' | 'state'
-  };
 };
 
 export const toriiClient = {
-  async probeEndpoint(baseUrl: string) {
+  async probeEndpoint(baseUrl: string, parentSignal?: AbortSignal, signer?: { networkId: string; prefix: number }) {
     const startedAt = Date.now();
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000), ...(parentSignal ? [parentSignal] : [])]);
+    const read = createToriiFetch({ retryGet: true });
     const probeText = async (path: string, expected: string) => {
-      const response = await fetch(new URL(path, baseUrl), {
+      const response = await read(new URL(path, baseUrl), {
+        signal, cache: 'no-store', redirect: 'error',
         headers: { Accept: 'text/plain' }
       });
       if (!response.ok) {
@@ -231,16 +106,28 @@ export const toriiClient = {
     const [, , genesisValue, capabilities] = await Promise.all([
       probeText('/health', 'Healthy'),
       probeText('/readyz', 'Ready'),
-      client.getExplorerBlock(1),
-      client.getAccountCapabilities()
-    ]);
+      client.getExplorerBlock(1, { signal }),
+      client.getAccountCapabilities({ signal })
+    ]).catch(error => {
+      controller.abort();
+      throw error;
+    });
+    signal.throwIfAborted();
     const genesis = objectRecord(genesisValue, 'Torii explorer genesis block');
     if (genesis.height !== 1 || genesis.prev_block_hash !== null || typeof genesis.hash !== 'string') {
       throw new Error('Torii explorer genesis must identify block 1 with no predecessor.');
     }
     const network = NetworkId.parse(genesis.hash);
-    if (network.toString() !== capabilities.network_id) {
+    if (network.toString() !== genesis.hash || network.toString() !== capabilities.network_id) {
       throw new Error('Torii account capabilities do not match the genesis NetworkId.');
+    }
+    const host = new URL(baseUrl).hostname.replace(/\.$/u, '');
+    if (host === new URL(TAIRA_TORII_URL).hostname || genesis.hash === taira.networkId) {
+      assertTairaIdentity(genesis.hash, capabilities.network_prefix);
+    }
+    if (signer && (genesis.hash !== signer.networkId || capabilities.network_prefix !== signer.prefix ||
+        !capabilities.allowed_signing.includes('ed25519'))) {
+      throw new Error('The endpoint does not match the bot network, account prefix or Ed25519 signing policy.');
     }
     return {
       healthy: true as const,
@@ -251,16 +138,46 @@ export const toriiClient = {
     };
   },
 
-  async fetchExplorerMetrics(baseUrl: string) {
-    return normalizeExplorerMetrics(await readClient(baseUrl).getExplorerMetrics());
+  async fetchCommittedHeight(baseUrl: string) {
+    return committedHeight(await readClient(baseUrl).getExplorerHealth());
   },
 
-  fetchAccountAssets(baseUrl: string, accountId: string, limit = 24): Promise<AccountAssetPage> {
-    return readClient(baseUrl).accountAssets(accountId).list({ limit });
+  fetchRecentBlocks(baseUrl: string, signal?: AbortSignal) {
+    return readClient(baseUrl).explorerBlocks.list({
+      limit: 64,
+      select: ['height', 'created_at', 'transactions_total', 'transactions_rejected']
+    }, { signal });
   },
 
-  fetchAccountTransactions(baseUrl: string, accountId: string, limit = 24): Promise<AccountTransactionPage> {
-    return readClient(baseUrl).accountTransactions(accountId).list({ limit });
+  async fetchAccountAssets(baseUrl: string, accountId: string, limit = 24, signal?: AbortSignal): Promise<AccountAssetPage> {
+    // Swap shortcuts need every balance partition. Only publish a complete set.
+    const items: AccountAssetPage['items'] = [];
+    const cursors = new Set<string>();
+    for await (const page of readClient(baseUrl).accountAssets(accountId).pages({ limit }, { signal })) {
+      if (page.nextCursor !== null) {
+        if (cursors.has(page.nextCursor)) throw new Error('Torii repeated an account asset cursor.');
+        cursors.add(page.nextCursor);
+      }
+      items.push(...page.items);
+    }
+    return { items, nextCursor: null };
+  },
+
+  async fetchAccountTransactions(baseUrl: string, accountId: string, limit = 24, signal?: AbortSignal): Promise<AccountTransactionPage> {
+    const history = readClient(baseUrl).accountTransactions(accountId);
+    try {
+      return await history.list({ limit }, { signal });
+    } catch (error) {
+      // A sparse account can exceed Torii's read budget before filling a page.
+      // Retry only this read, once, with the smallest page and the server's delay.
+      if (limit <= 1 || !(error instanceof ToriiHttpError) || error.status !== 429 ||
+          error.code !== 'query_validation_failed') throw error;
+      const delay = Number(error.details?.retry_after_seconds);
+      if (!Number.isInteger(delay) || delay < 1 || delay > 5) throw error;
+      await sleep(delay * 1000, signal);
+      signal?.throwIfAborted();
+      return history.list({ limit: 1 }, { signal });
+    }
   },
 
   async fetchPipelineTransactionStatus(
@@ -269,9 +186,13 @@ export const toriiClient = {
     scope: PipelineStatusScope = 'global',
     signal?: AbortSignal
   ) {
-    const status = await readClient(baseUrl).getTransactionStatus(hash, { scope, signal });
+    const client = readClient(baseUrl, scope === 'global' ? requireGlobalPipelineRead : requireCompleteRoutedRead);
+    const status = await client.getTransactionStatus(hash, { scope, signal });
     if (status && status.hash !== hash) {
       throw new Error('Torii pipeline transaction status.hash does not match the requested transaction.');
+    }
+    if (status && status.scope !== scope) {
+      throw new Error('Torii pipeline transaction status.scope does not match the requested scope.');
     }
     return status;
   }

@@ -14,6 +14,7 @@ import type {
   BrowserConnectSessionResponse
 } from '@iroha/iroha-js/connect-browser';
 import type { ConnectPreview, ConnectSessionResponse } from '@/types';
+import { createToriiFetch } from '@/services/routedRead';
 
 export {
   createConnectAppSession,
@@ -35,16 +36,7 @@ export interface RegisteredConnectSession {
   sdkResponse: BrowserConnectSessionResponse;
 }
 
-export const shouldAllowInsecureConnectWebSocket = (baseUrl: string) => {
-  try {
-    const url = new URL(baseUrl);
-    if (url.protocol !== 'http:') return false;
-    const host = url.hostname.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
-  } catch {
-    return false;
-  }
-};
+export const connectFetch = createToriiFetch();
 
 const toAppPreview = (preview: BrowserConnectSessionPreview): ConnectPreview => ({
   sid: preview.sidBase64Url,
@@ -70,13 +62,25 @@ export const createRegisteredConnectSession = async (
       endpoint.search || endpoint.hash || endpoint.pathname !== '/') {
     throw new Error('Wallet pairing requires a Torii origin without credentials, path, query, or fragment.');
   }
-  if (endpoint.protocol !== 'https:' && !shouldAllowInsecureConnectWebSocket(toriiUrl)) {
-    throw new Error('Connect requires HTTPS for public Torii endpoints.');
+  // Even a loopback socket cannot approve a wallet without native account inspection.
+  if (endpoint.protocol !== 'https:') {
+    throw new Error('Wallet pairing requires an HTTPS Torii endpoint for account verification.');
   }
   const networkId = NetworkId.parse(networkIdLiteral);
   const node = endpoint.origin;
   const sdkPreview = createConnectSessionPreview({ networkId, node });
-  const sdkResponse = await registerConnectSessionBase(node, sdkPreview, { node });
+  const sdkResponse = await registerConnectSessionBase(node, sdkPreview, {
+    node,
+    async fetchImpl(url, init) {
+      const response = await connectFetch(url, init);
+      if (response.status === 400) {
+        throw new Error(
+          'Torii rejected wallet pairing (HTTP 400). Check that the endpoint supports ML-KEM-768 Connect on the selected network.'
+        );
+      }
+      return response;
+    }
+  });
   return {
     preview: toAppPreview(sdkPreview),
     response: toAppSessionResponse(sdkResponse),
@@ -91,4 +95,7 @@ export const resolveWalletConnectLaunchUri = (
 ) => resolveConnectLaunchUriForProtocol('wallet', preview, session, 'fearless');
 
 export const retireConnectSession = (baseUrl: string, session: RegisteredConnectSession) =>
-  deleteConnectSession(baseUrl, session.sdkResponse.sid, { tokenManagement: session.sdkResponse.token_management });
+  deleteConnectSession(baseUrl, session.sdkResponse.sid, {
+    tokenManagement: session.sdkResponse.token_management,
+    fetchImpl: connectFetch
+  });

@@ -1,3 +1,7 @@
+/** Decode a standalone typed Name pointer from a contract event. */
+export function decodeContractNamePointer(bytes: Uint8Array): string;
+/** Decode the canonical StateValueRecordV1 suffix from a Torii contract-state prefix row. */
+export function decodeContractStateKey(suffix: string, keyType: "Name" | "int"): string;
 export { AnonymousBallotClientV1, AnonymousBallotRefusal } from "./anonymous-ballot.js";
 /** Type surface for the tree-shakeable, browser-safe aggregate entry point. */
 export type * from "./index.js";
@@ -54,6 +58,7 @@ export {
   BrowserTransactionCodecError,
   browserSignedTransactionHashHex,
   browserTransactionCodec,
+  browserTransactionIntentHashHex,
   browserTransactionPayloadHashHex,
   buildBrowserExecutableBatchPayload,
   buildBrowserInstructionTransactionPayload,

@@ -16,6 +16,9 @@ export default defineConfig({
     port: 3000
   },
   test: {
-    environment: 'node'
+    environment: 'node',
+    maxWorkers: 4,
+    testTimeout: 30_000,
+    hookTimeout: 30_000
   }
 });

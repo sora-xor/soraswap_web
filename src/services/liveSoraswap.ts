@@ -1,3 +1,4 @@
+import { decodeContractStateKey } from '@iroha/iroha-js/browser';
 import { fetchContractState } from '@/services/contracts';
 import type {
   LiveAutomationJob,
@@ -27,7 +28,7 @@ const PREFIX_RESPONSE_FIELDS = new Set([
   'limit',
   'next_offset'
 ]);
-const DECODED_ENTRY_FIELDS = new Set(['path', 'found', 'value_json']);
+const DECODED_ENTRY_FIELDS = new Set(['path', 'found', 'value_json', 'key_json']);
 
 type LogicalStateMap = Map<string, unknown>;
 
@@ -142,6 +143,36 @@ const rejectUnknownFields = (
 
 const sortByKey = <T extends { id: string }>(items: T[]) =>
   [...items].sort((left, right) => left.id.localeCompare(right.id));
+
+type MapKeyType = 'Name' | 'int';
+
+export const decodeMapEntry = (entry: unknown, prefix: string, keyType: MapKeyType): LogicalStateEntry => {
+  if (!isRecord(entry) || typeof entry.path !== 'string') {
+    throw new Error(`Contract state ${prefix} returned a malformed entry.`);
+  }
+  rejectUnknownFields(entry, DECODED_ENTRY_FIELDS, `Contract state ${entry.path} entry`);
+  const suffix = logicalKeySuffix(entry.path, prefix);
+  if (!suffix) {
+    throw new Error(`Contract state ${prefix} returned an out-of-scope entry path.`);
+  }
+  if (typeof entry.key_json !== 'string') {
+    throw new Error(`Contract state ${prefix} requires a decoded key_json string.`);
+  }
+  let recordKey: string;
+  try {
+    recordKey = decodeContractStateKey(suffix, keyType);
+  } catch (cause) {
+    throw new Error(`Contract state ${prefix} returned an invalid ${keyType} record key.`, { cause });
+  }
+  if (entry.key_json !== recordKey) {
+    throw new Error(`Contract state ${prefix} key_json conflicts with the record key.`);
+  }
+  if (entry.found !== true) throw new Error(`Contract state ${entry.path} was reported as missing.`);
+  if (!Object.prototype.hasOwnProperty.call(entry, 'value_json')) {
+    throw new Error(`Contract state ${entry.path} did not include decoded JSON.`);
+  }
+  return { key: entry.key_json, value: entry.value_json };
+};
 
 const fetchLogicalMapEntries = async (
   baseUrl: string,

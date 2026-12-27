@@ -1,6 +1,6 @@
 {
   "name": "@iroha/iroha-js",
-  "version": "0.0.3-minamoto.1",
+  "version": "0.0.3-optimizations.808e759c18",
   "private": true,
   "type": "module",
   "exports": {

@@ -1,12 +1,12 @@
-import { AccountAddress, NetworkId, deriveContractAddress } from '../scripts/iroha-node.mjs';
+import { AccountIdBytes, NetworkId, deriveContractAddress } from '../scripts/iroha-node.mjs';
 
 export const FIXTURE_GENESIS_HASH =
-  'd78dd3be4dcd8150ca50b9fa0184a77e16c1042e2e4ce60bdd588c42a49e6c43';
+  '2536f59628ad89451c8b54a43ad37d59c7a002381d38041a682624624ffaee5b';
 const FIXTURE_SIGNING_PUBLIC_KEY = Buffer.from(
   'ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c',
   'hex',
 );
-const fixtureAccount = AccountAddress.fromAccount({ publicKey: FIXTURE_SIGNING_PUBLIC_KEY });
+const fixtureAccount = AccountIdBytes.singleKey('ed25519', FIXTURE_SIGNING_PUBLIC_KEY);
 
 const irohaLiteralCrc16 = (tag, body) => {
   let crc = 0xffff;
@@ -63,7 +63,7 @@ export const currentDeploymentRecord = (options = {}) => {
   const environment = options.environment || 'testnet';
   const generatedAt = options.generatedAt || '20260826T000000Z';
   const toriiUrl = options.toriiUrl || 'https://torii.example/';
-  const chain = options.chain || 'taira-chain';
+  const chain = options.chain || 'fc56984b-2be7-431d-840e-21514d1883f0';
   const genesisHashHex = options.genesisHashHex || FIXTURE_GENESIS_HASH;
   const deployNonce = options.deployNonce ?? 4;
   const codeHashHex = options.codeHashHex || '1'.repeat(64);

@@ -10,55 +10,26 @@ import {
 import { resolveContractAddressForRole } from '@/services/registry';
 
 describe('intent builders', () => {
-  test('buildSwapIntent emits router spot payloads', () => {
-    const spotRouterContractAddress = resolveContractAddressForRole('spotRouter');
-    const intent = buildSwapIntent({
-      mode: 'Spot',
-      authorityAccountId: 'i105authority',
-      payToken: 'XOR',
-      receiveToken: 'USDT',
-      payAssetId: 'xor-id',
-      receiveAssetId: 'usdt-id',
-      spotBaseAssetId: 'xor-id',
-      spotQuoteAssetId: 'usdt-id',
-      amountIn: '100',
-      slippage: '14',
-      perpsDirection: 'Long',
-      perpsPositionId: '1',
-      perpsSize: '300',
-      optionsSeriesId: '1',
-      optionsPositionId: '1'
-    });
+  const spot = {
+    mode: 'Spot' as const, payAssetId: 'xor-id', receiveAssetId: 'usdt-id',
+    spotBaseAssetId: 'xor-id', spotQuoteAssetId: 'usdt-id',
+    amountIn: '100', minimumOut: '14'
+  };
 
-    expect(intent.contractKey).toBe('dlmm.dlmm_router');
-    expect(intent.contractAddress).toBe(spotRouterContractAddress);
-    expect(intent.entrypoint).toBe('route_swap');
-    expect(intent.payload).toEqual({
-      amount_in: '100',
-      input_is_base: '1',
-      min_out: '14'
+  test('the spot call binds both sides and a minimum quantity to the router', () => {
+    expect(buildSwapIntent(spot)).toEqual({
+      contractKey: 'dlmm.dlmm_router', contractAddress: resolveContractAddressForRole('spotRouter'),
+      entrypoint: 'route_swap', payload: { amount_in: '100', input_is_base: '1', min_out: '14' }
     });
+    const reverse = buildSwapIntent({ ...spot, payAssetId: 'usdt-id', receiveAssetId: 'xor-id' });
+    expect(reverse.payload).toMatchObject({ input_is_base: '0' });
+    expect(() => buildSwapIntent({ ...spot, payAssetId: 'usdc-id' })).toThrow(/DLMM pair/);
+    expect(() => buildSwapIntent({ ...spot, receiveAssetId: 'xor-id' })).toThrow(/DLMM pair/);
+    expect(() => buildSwapIntent({ ...spot, minimumOut: '0' })).toThrow(/Minimum output/);
   });
 
   test('canonicalizes fractional Quantity form input before building the ABI payload', () => {
-    const intent = buildSwapIntent({
-      mode: 'Spot',
-      authorityAccountId: 'i105authority',
-      payToken: 'XOR',
-      receiveToken: 'USDT',
-      payAssetId: 'xor-id',
-      receiveAssetId: 'usdt-id',
-      spotBaseAssetId: 'xor-id',
-      spotQuoteAssetId: 'usdt-id',
-      amountIn: '000100.5000',
-      slippage: '.2500',
-      perpsDirection: 'Long',
-      perpsPositionId: '1',
-      perpsSize: '300',
-      optionsSeriesId: '1',
-      optionsPositionId: '1'
-    });
-
+    const intent = buildSwapIntent({ ...spot, amountIn: '000100.5000', minimumOut: '.2500' });
     expect(intent.payload).toMatchObject({ amount_in: '100.5', min_out: '0.25' });
   });
 

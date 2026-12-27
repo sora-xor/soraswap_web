@@ -1,39 +1,22 @@
-import { access } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
-import path from 'node:path';
+import { hasIrohaCli, irohaCliPath, irohaRoot } from './iroha-workspace.mjs';
 
-import { irohaRoot } from './iroha-workspace.mjs';
-const candidates = [
-  process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR, 'debug/iroha') : '',
-  path.resolve(irohaRoot, 'target/debug/iroha'),
-  '/tmp/iroha-codex-target/debug/iroha'
-].filter(Boolean);
-
-const exists = async (targetPath) => {
-  try {
-    await access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-for (const candidate of candidates) {
-  if (await exists(candidate)) {
-    process.stdout.write(`iroha CLI already available at ${candidate}\n`);
-    process.exit(0);
-  }
+// Let Cargo check freshness when the sibling checkout changes under an existing binary.
+if (!process.env.SORASWAP_IROHA_CLI_BIN) {
+  const result = spawnSync('cargo', ['build', '--locked', '-p', 'iroha_cli', '--bin', 'iroha'], {
+    cwd: irohaRoot,
+    env: {
+      ...process.env,
+      CARGO_INCREMENTAL: '0',
+      NORITO_SKIP_BINDINGS_SYNC: '1',
+    },
+    stdio: 'inherit',
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
-const result = spawnSync('cargo', ['build', '--bin', 'iroha'], {
-  cwd: irohaRoot,
-  env: {
-    ...process.env,
-    NORITO_SKIP_BINDINGS_SYNC: '1'
-  },
-  stdio: 'inherit'
-});
-
-if (result.status !== 0) {
-  process.exit(result.status ?? 1);
+if (!hasIrohaCli()) {
+  throw new Error(`iroha CLI is missing or not executable at ${irohaCliPath}`);
 }
+process.stdout.write(`iroha CLI available at ${irohaCliPath}\n`);

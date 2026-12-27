@@ -1,0 +1,1707 @@
+{
+  "seiyaku_name": "DlmmRouter",
+  "code_hash": "hash:E69199CDAA53C9C965EFE0FA785FAB76E39EF57CA4E078D996B657D6F2CB3A67#B8B9",
+  "abi_hash": "hash:53704F53D8CA5EEF21077F3F678B89DCD3D248A7AD25EB5E33514743DCD72CA5#10A5",
+  "compiler_fingerprint": "kotodama_lang/2.0.0-rc.2.0",
+  "features_bitmap": 0,
+  "access_set_hints": {
+    "read_keys": [
+      "*",
+      "account:$authority",
+      "account:*",
+      "asset:*",
+      "asset_def:*",
+      "state:*"
+    ],
+    "write_keys": [
+      "*",
+      "asset:*",
+      "asset_def:*",
+      "state:*"
+    ],
+    "dynamic_reads": [],
+    "dynamic_writes": []
+  },
+  "permissions": [
+    {
+      "name": "Admin",
+      "scope": {
+        "kind": "Instance",
+        "value": null
+      }
+    },
+    {
+      "name": "AssetOps",
+      "scope": {
+        "kind": "Instance",
+        "value": null
+      }
+    }
+  ],
+  "events": [
+    {
+      "name": "swap_executed",
+      "payload_type": {
+        "nodes": [
+          {
+            "kind": "Struct",
+            "value": {
+              "name": "DlmmRouter::swap_executed",
+              "fields": [
+                "record_id",
+                "amount_in",
+                "amount_out",
+                "min_out",
+                "input_is_base"
+              ]
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "entrypoints": [
+    {
+      "name": "hajimari",
+      "kind": {
+        "kind": "Hajimari",
+        "value": null
+      },
+      "params": [
+        {
+          "name": "base_asset",
+          "type_name": "AssetDefinitionId"
+        },
+        {
+          "name": "quote_asset",
+          "type_name": "AssetDefinitionId"
+        },
+        {
+          "name": "default_fee_pips",
+          "type_name": "int"
+        },
+        {
+          "name": "pool_contract",
+          "type_name": "bytes"
+        },
+        {
+          "name": "guardian",
+          "type_name": "AccountId"
+        }
+      ],
+      "argument_schema": {
+        "fields": [
+          {
+            "name": "base_asset",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "AssetDefinitionId",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "quote_asset",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "AssetDefinitionId",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "default_fee_pips",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Int",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "pool_contract",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Blob",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "guardian",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "AccountId",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "return_type": "()",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Unit",
+            "value": null
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "RuntimeLifecycle",
+        "value": null
+      },
+      "read_keys": [],
+      "write_keys": [
+        "state:RouterInitialized",
+        "state:RouterOwner",
+        "state:RouterGuardian",
+        "state:RouterPaused",
+        "state:BaseAsset",
+        "state:QuoteAsset",
+        "state:DefaultFeePips",
+        "state:RouterContractAccount",
+        "state:PoolContract",
+        "state:SwapHistoryHead"
+      ],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "execution_account",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [],
+      "argument_schema": null,
+      "return_type": "AccountId",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "AccountId",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [],
+      "write_keys": [],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "set_nested_transfer_permission",
+      "kind": {
+        "kind": "Kotoage",
+        "value": null
+      },
+      "params": [
+        {
+          "name": "transfer_permission",
+          "type_name": "Json"
+        },
+        {
+          "name": "enabled",
+          "type_name": "bool"
+        }
+      ],
+      "argument_schema": {
+        "fields": [
+          {
+            "name": "transfer_permission",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Json",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "enabled",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Bool",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "return_type": "()",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Unit",
+            "value": null
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Permission",
+        "value": "Admin"
+      },
+      "read_keys": [
+        "state:PoolContract",
+        "*",
+        "state:RouterOwner"
+      ],
+      "write_keys": [
+        "*"
+      ],
+      "access_hints_complete": false,
+      "access_hints_skipped": [
+        "contract call target is not compiler-resolved",
+        "opaque ISI access is not compiler-resolved"
+      ],
+      "triggers": []
+    },
+    {
+      "name": "main",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [],
+      "argument_schema": null,
+      "return_type": "int",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [
+        "state:RouterInitialized"
+      ],
+      "write_keys": [],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "set_paused",
+      "kind": {
+        "kind": "Kotoage",
+        "value": null
+      },
+      "params": [
+        {
+          "name": "paused",
+          "type_name": "int"
+        }
+      ],
+      "argument_schema": {
+        "fields": [
+          {
+            "name": "paused",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Int",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "return_type": "()",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Unit",
+            "value": null
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Permission",
+        "value": "Admin"
+      },
+      "read_keys": [
+        "state:RouterOwner",
+        "state:RouterGuardian"
+      ],
+      "write_keys": [
+        "state:RouterPaused"
+      ],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "assert_router_config",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [
+        {
+          "name": "default_fee_pips",
+          "type_name": "int"
+        }
+      ],
+      "argument_schema": {
+        "fields": [
+          {
+            "name": "default_fee_pips",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Int",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "return_type": "int",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [
+        "state:DefaultFeePips"
+      ],
+      "write_keys": [],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "router_config",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [],
+      "argument_schema": null,
+      "return_type": "(AssetDefinitionId, AssetDefinitionId, int, AccountId, bytes, int)",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Tuple",
+            "value": 6
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "AssetDefinitionId",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "AssetDefinitionId",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "AccountId",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Blob",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [
+        "state:BaseAsset",
+        "state:QuoteAsset",
+        "state:DefaultFeePips",
+        "state:RouterContractAccount",
+        "state:PoolContract",
+        "state:RouterPaused"
+      ],
+      "write_keys": [],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "router_assets",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [],
+      "argument_schema": null,
+      "return_type": "(AssetDefinitionId, AssetDefinitionId)",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Tuple",
+            "value": 2
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "AssetDefinitionId",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "AssetDefinitionId",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [
+        "state:BaseAsset",
+        "state:QuoteAsset"
+      ],
+      "write_keys": [],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "mirror_state",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [],
+      "argument_schema": null,
+      "return_type": "(int, int, int)",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Tuple",
+            "value": 3
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [
+        "state:RouterInitialized",
+        "state:DefaultFeePips",
+        "state:RouterPaused"
+      ],
+      "write_keys": [],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "execution_binding",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [],
+      "argument_schema": null,
+      "return_type": "int",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [],
+      "write_keys": [],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "contract_binding",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [],
+      "argument_schema": null,
+      "return_type": "int",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [],
+      "write_keys": [],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "swap_history_head",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [],
+      "argument_schema": null,
+      "return_type": "int",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [
+        "state:SwapHistoryHead"
+      ],
+      "write_keys": [],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "mirror_swap_history",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [
+        {
+          "name": "record_id",
+          "type_name": "int"
+        }
+      ],
+      "argument_schema": {
+        "fields": [
+          {
+            "name": "record_id",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Int",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "return_type": "(AccountId, int, quantity, quantity, quantity, int)",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Tuple",
+            "value": 6
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "AccountId",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          },
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [
+        "state:*"
+      ],
+      "write_keys": [],
+      "access_hints_complete": false,
+      "access_hints_skipped": [
+        "dynamic state path is not compiler-resolved"
+      ],
+      "triggers": []
+    },
+    {
+      "name": "quote_direct",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [
+        {
+          "name": "amount_in",
+          "type_name": "quantity"
+        },
+        {
+          "name": "input_is_base",
+          "type_name": "int"
+        },
+        {
+          "name": "min_out",
+          "type_name": "quantity"
+        }
+      ],
+      "argument_schema": {
+        "fields": [
+          {
+            "name": "amount_in",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "input_is_base",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Int",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "min_out",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "return_type": "quantity",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [
+        "state:PoolContract",
+        "*",
+        "state:RouterPaused",
+        "state:BaseAsset",
+        "state:QuoteAsset"
+      ],
+      "write_keys": [],
+      "access_hints_complete": false,
+      "access_hints_skipped": [
+        "contract call target is not compiler-resolved",
+        "opaque ISI access is not compiler-resolved"
+      ],
+      "triggers": []
+    },
+    {
+      "name": "quote_bin",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [
+        {
+          "name": "reserve_base",
+          "type_name": "quantity"
+        },
+        {
+          "name": "reserve_quote",
+          "type_name": "quantity"
+        },
+        {
+          "name": "amount_in",
+          "type_name": "quantity"
+        },
+        {
+          "name": "fee_pips",
+          "type_name": "int"
+        },
+        {
+          "name": "bin_id",
+          "type_name": "int"
+        },
+        {
+          "name": "bin_step",
+          "type_name": "int"
+        },
+        {
+          "name": "input_is_base",
+          "type_name": "int"
+        },
+        {
+          "name": "min_reserve_base",
+          "type_name": "quantity"
+        },
+        {
+          "name": "min_reserve_quote",
+          "type_name": "quantity"
+        },
+        {
+          "name": "bin_liquidity_cap",
+          "type_name": "quantity"
+        }
+      ],
+      "argument_schema": {
+        "fields": [
+          {
+            "name": "reserve_base",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "reserve_quote",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "amount_in",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "fee_pips",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Int",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "bin_id",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Int",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "bin_step",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Int",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "input_is_base",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Int",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "min_reserve_base",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "min_reserve_quote",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "bin_liquidity_cap",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "return_type": "quantity",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [
+        "state:BaseAsset",
+        "state:QuoteAsset",
+        "*"
+      ],
+      "write_keys": [],
+      "access_hints_complete": false,
+      "access_hints_skipped": [
+        "opaque ISI access is not compiler-resolved"
+      ],
+      "triggers": []
+    },
+    {
+      "name": "select_best_quote",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [
+        {
+          "name": "direct_out",
+          "type_name": "quantity"
+        },
+        {
+          "name": "via_base_out",
+          "type_name": "quantity"
+        }
+      ],
+      "argument_schema": {
+        "fields": [
+          {
+            "name": "direct_out",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "via_base_out",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "return_type": "quantity",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [],
+      "write_keys": [],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "route_swap",
+      "kind": {
+        "kind": "Kotoage",
+        "value": null
+      },
+      "params": [
+        {
+          "name": "amount_in",
+          "type_name": "quantity"
+        },
+        {
+          "name": "input_is_base",
+          "type_name": "int"
+        },
+        {
+          "name": "min_out",
+          "type_name": "quantity"
+        }
+      ],
+      "argument_schema": {
+        "fields": [
+          {
+            "name": "amount_in",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "input_is_base",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Int",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "min_out",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "return_type": "quantity",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Permission",
+        "value": "AssetOps"
+      },
+      "read_keys": [
+        "asset:*",
+        "asset_def:*",
+        "account:$authority",
+        "account:*",
+        "*",
+        "state:*"
+      ],
+      "write_keys": [
+        "asset:*",
+        "asset_def:*",
+        "*",
+        "state:*"
+      ],
+      "access_hints_complete": false,
+      "access_hints_skipped": [
+        "contract call target is not compiler-resolved",
+        "dynamic state path is not compiler-resolved",
+        "opaque ISI access is not compiler-resolved"
+      ],
+      "triggers": []
+    },
+    {
+      "name": "route_exact_in_base",
+      "kind": {
+        "kind": "Kotoage",
+        "value": null
+      },
+      "params": [
+        {
+          "name": "amount_in",
+          "type_name": "quantity"
+        },
+        {
+          "name": "min_out",
+          "type_name": "quantity"
+        }
+      ],
+      "argument_schema": {
+        "fields": [
+          {
+            "name": "amount_in",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "min_out",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "return_type": "quantity",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Permission",
+        "value": "AssetOps"
+      },
+      "read_keys": [
+        "asset:*",
+        "asset_def:*",
+        "account:$authority",
+        "account:*",
+        "*",
+        "state:*"
+      ],
+      "write_keys": [
+        "asset:*",
+        "asset_def:*",
+        "*",
+        "state:*"
+      ],
+      "access_hints_complete": false,
+      "access_hints_skipped": [
+        "contract call target is not compiler-resolved",
+        "dynamic state path is not compiler-resolved",
+        "opaque ISI access is not compiler-resolved"
+      ],
+      "triggers": []
+    },
+    {
+      "name": "route_exact_in_quote",
+      "kind": {
+        "kind": "Kotoage",
+        "value": null
+      },
+      "params": [
+        {
+          "name": "amount_in",
+          "type_name": "quantity"
+        },
+        {
+          "name": "min_out",
+          "type_name": "quantity"
+        }
+      ],
+      "argument_schema": {
+        "fields": [
+          {
+            "name": "amount_in",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "min_out",
+            "ty": {
+              "nodes": [
+                {
+                  "kind": "Leaf",
+                  "value": {
+                    "kind": "Quantity",
+                    "value": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "return_type": "quantity",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Quantity",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Permission",
+        "value": "AssetOps"
+      },
+      "read_keys": [
+        "asset:*",
+        "asset_def:*",
+        "account:$authority",
+        "account:*",
+        "*",
+        "state:*"
+      ],
+      "write_keys": [
+        "asset:*",
+        "asset_def:*",
+        "*",
+        "state:*"
+      ],
+      "access_hints_complete": false,
+      "access_hints_skipped": [
+        "contract call target is not compiler-resolved",
+        "dynamic state path is not compiler-resolved",
+        "opaque ISI access is not compiler-resolved"
+      ],
+      "triggers": []
+    }
+  ],
+  "states": [
+    {
+      "name": "RouterInitialized",
+      "type_name": "int"
+    },
+    {
+      "name": "RouterOwner",
+      "type_name": "AccountId"
+    },
+    {
+      "name": "RouterGuardian",
+      "type_name": "AccountId"
+    },
+    {
+      "name": "RouterPaused",
+      "type_name": "int"
+    },
+    {
+      "name": "BaseAsset",
+      "type_name": "AssetDefinitionId"
+    },
+    {
+      "name": "QuoteAsset",
+      "type_name": "AssetDefinitionId"
+    },
+    {
+      "name": "DefaultFeePips",
+      "type_name": "int"
+    },
+    {
+      "name": "RouterContractAccount",
+      "type_name": "AccountId"
+    },
+    {
+      "name": "PoolContract",
+      "type_name": "bytes"
+    },
+    {
+      "name": "SwapHistoryHead",
+      "type_name": "int"
+    },
+    {
+      "name": "SwapHistoryTrader",
+      "type_name": "StateMap<int, AccountId>"
+    },
+    {
+      "name": "SwapHistoryInputIsBase",
+      "type_name": "StateMap<int, int>"
+    },
+    {
+      "name": "SwapHistoryAmountIn",
+      "type_name": "StateMap<int, quantity>"
+    },
+    {
+      "name": "SwapHistoryAmountOut",
+      "type_name": "StateMap<int, quantity>"
+    },
+    {
+      "name": "SwapHistoryMinOut",
+      "type_name": "StateMap<int, quantity>"
+    },
+    {
+      "name": "SwapHistorySlot",
+      "type_name": "StateMap<int, int>"
+    }
+  ],
+  "error_types": [
+    {
+      "identity": "DlmmRouter::DlmmRouterError",
+      "variants": [
+        {
+          "name": "IdenticalAssets",
+          "code": 1
+        },
+        {
+          "name": "InvalidFeePips",
+          "code": 2
+        },
+        {
+          "name": "InvalidAmount",
+          "code": 3
+        },
+        {
+          "name": "InvalidMinOut",
+          "code": 4
+        },
+        {
+          "name": "InvalidDirection",
+          "code": 5
+        },
+        {
+          "name": "InvalidBinStep",
+          "code": 6
+        },
+        {
+          "name": "InvalidBinId",
+          "code": 7
+        },
+        {
+          "name": "InvalidReserve",
+          "code": 8
+        },
+        {
+          "name": "RouterAccountIsOwner",
+          "code": 9
+        },
+        {
+          "name": "RouterOwnerMismatch",
+          "code": 10
+        },
+        {
+          "name": "RouterGuardianMismatch",
+          "code": 11
+        },
+        {
+          "name": "RouterPaused",
+          "code": 12
+        },
+        {
+          "name": "InvalidPaused",
+          "code": 13
+        },
+        {
+          "name": "SwapHistoryMissing",
+          "code": 14
+        },
+        {
+          "name": "UnexpectedDefaultFee",
+          "code": 15
+        },
+        {
+          "name": "InvalidTransferPermission",
+          "code": 16
+        },
+        {
+          "name": "AssetDefinitionMissing",
+          "code": 17
+        }
+      ]
+    },
+    {
+      "identity": "kotodama::ListError",
+      "variants": [
+        {
+          "name": "IndexOutOfBounds",
+          "code": 1
+        },
+        {
+          "name": "CapacityExceeded",
+          "code": 2
+        }
+      ]
+    },
+    {
+      "identity": "kotodama::NumericError",
+      "variants": [
+        {
+          "name": "MantissaOverflow",
+          "code": 1
+        },
+        {
+          "name": "ScaleOverflow",
+          "code": 2
+        },
+        {
+          "name": "DivisionByZero",
+          "code": 3
+        },
+        {
+          "name": "RepeatingDecimal",
+          "code": 4
+        },
+        {
+          "name": "ExactDivisionScaleOverflow",
+          "code": 5
+        },
+        {
+          "name": "InvalidScale",
+          "code": 6
+        },
+        {
+          "name": "InexactConversion",
+          "code": 7
+        },
+        {
+          "name": "NegativeQuantity",
+          "code": 8
+        },
+        {
+          "name": "QuantityUnderflow",
+          "code": 9
+        },
+        {
+          "name": "NegativeSquareRoot",
+          "code": 13
+        }
+      ]
+    }
+  ],
+  "enum_types": [],
+  "error_messages": null,
+  "kotoba": null,
+  "provenance": null,
+  "environment": "testnet",
+  "contract_key": "dlmm.dlmm_router",
+  "contract_source": "contracts/dlmm/dlmm_router.ko",
+  "generated_at": "2026-12-27T04:14:59.688Z"
+}

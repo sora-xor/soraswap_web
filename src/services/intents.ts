@@ -1,6 +1,5 @@
 import { canonicalizeInteger, canonicalizeQuantity, quantityToScaledInteger } from '@/services/amounts';
 import { resolveContractAddressForRole } from '@/services/registry';
-import type { TradeMode } from '@/types';
 
 export interface ContractIntentSpec {
   contractKey: string;
@@ -13,10 +12,6 @@ type SwapIntentFields = {
   authorityAccountId: string;
   payToken: string;
   receiveToken: string;
-  payAssetId?: string;
-  receiveAssetId?: string;
-  spotBaseAssetId?: string;
-  spotQuoteAssetId?: string;
   amountIn: string;
   slippage: string;
   perpsDirection: 'Long' | 'Short';
@@ -57,13 +52,23 @@ export type PerpsSwapIntentInput = SwapIntentFields &
       }
   );
 
-type NonPerpsSwapIntentInput = SwapIntentFields & {
-  mode: Exclude<TradeMode, 'Perps'>;
+type SpotIntentInput = {
+  mode: 'Spot';
+  payAssetId: string;
+  receiveAssetId: string;
+  spotBaseAssetId: string;
+  spotQuoteAssetId: string;
+  amountIn: string;
+  minimumOut: string;
+};
+
+type OptionIntentInput = SwapIntentFields & {
+  mode: 'Options';
   perpsAction?: never;
   perpsMargin?: never;
 };
 
-export type SwapIntentInput = NonPerpsSwapIntentInput | PerpsSwapIntentInput;
+export type SwapIntentInput = SpotIntentInput | OptionIntentInput | PerpsSwapIntentInput;
 
 export interface LaunchpadCreateIntentInput {
   saleId: string;
@@ -284,16 +289,20 @@ export const buildSwapIntent = (input: SwapIntentInput): ContractIntentSpec => {
   switch (input.mode) {
     case 'Spot': {
       const { contractKey, contractAddress } = resolveContractBinding(ROLE_BY_CONTRACT_KEY.spotRouter);
-      const inputAssetId = requireNonEmptyString('Input asset', input.payAssetId || '');
-      const baseAssetId = requireNonEmptyString('Live DLMM base asset', input.spotBaseAssetId || '');
+      const { payAssetId, receiveAssetId, spotBaseAssetId, spotQuoteAssetId } = input;
+      const forward = payAssetId === spotBaseAssetId && receiveAssetId === spotQuoteAssetId;
+      const reverse = payAssetId === spotQuoteAssetId && receiveAssetId === spotBaseAssetId;
+      if (!spotBaseAssetId || !spotQuoteAssetId || payAssetId === receiveAssetId || !(forward || reverse)) {
+        throw new Error('The selected assets do not match the deployed DLMM pair.');
+      }
       return {
         contractKey,
         contractAddress,
         entrypoint: 'route_swap',
         payload: {
           amount_in: requirePositiveQuantityString('Amount in', input.amountIn),
-          input_is_base: inputAssetId === baseAssetId ? '1' : '0',
-          min_out: requirePositiveQuantityString('Minimum output', input.slippage)
+          input_is_base: forward ? '1' : '0',
+          min_out: requirePositiveQuantityString('Minimum output', input.minimumOut)
         }
       };
     }

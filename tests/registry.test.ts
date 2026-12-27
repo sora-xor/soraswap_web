@@ -1,22 +1,11 @@
 import { describe, expect, test } from 'vitest';
-import {
-  createRegistryAccess,
-  getContractRoleRegistryStatus,
-  getModuleContractAddresses,
-  getRegistryEntry,
-  getRegistryNetworkId,
-  getRegistrySourceLabel,
-  getSoraswapRegistry,
-  resolveContractAddressForRole,
-  summarizeModuleRegistryCoverage,
-  summarizeRegistryCoverage
-} from '@/services/registry';
-import type { ReadySoraswapContractRegistry } from '@/types';
+import { createRegistryAccess } from '@/services/registry';
+import type { ReadySoraswapContractRegistry, UnavailableSoraswapContractRegistry } from '@/types';
 
 const readyRegistry = {
   status: 'ready',
   sourceEnv: 'testnet',
-  networkId: 'fixture-network-id',
+  networkId: 'hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5',
   generatedAt: '20260826T000000Z',
   sourceRoot: '../soraswap/deployments/testnet',
   contracts: [
@@ -29,7 +18,8 @@ const readyRegistry = {
       abiHashHex: '2'.repeat(64),
       dataspaceAlias: 'universal',
       dataspaceId: '0',
-      entrypoints: ['main'],
+      entrypoints: { views: ['main'], calls: [] },
+      chainDiscriminant: 369,
       sourcePath: '../soraswap/deployments/testnet/dlmm.dlmm_pool.manifest.json'
     },
     {
@@ -41,7 +31,8 @@ const readyRegistry = {
       abiHashHex: '4'.repeat(64),
       dataspaceAlias: 'universal',
       dataspaceId: '0',
-      entrypoints: ['main'],
+      entrypoints: { views: ['main'], calls: [] },
+      chainDiscriminant: 369,
       sourcePath: '../soraswap/deployments/testnet/dlmm.dlmm_router.manifest.json'
     },
     {
@@ -53,7 +44,8 @@ const readyRegistry = {
       abiHashHex: '6'.repeat(64),
       dataspaceAlias: 'universal',
       dataspaceId: '0',
-      entrypoints: ['main'],
+      entrypoints: { views: ['main'], calls: [] },
+      chainDiscriminant: 369,
       sourcePath: '../soraswap/deployments/testnet/n3x.n3x_hub.manifest.json'
     }
   ]
@@ -62,31 +54,44 @@ const readyRegistry = {
 const readyAccess = createRegistryAccess(readyRegistry);
 
 describe('registry helpers', () => {
-  test('the committed registry is explicitly unavailable without deployment evidence', () => {
-    expect(getSoraswapRegistry()).toEqual({
+  test('never exposes stale Taira addresses, even on a matching historical endpoint', () => {
+    const networkId = 'hash:D78DD3BE4DCD8150CA50B9FA0184A77E16C1042E2E4CE60BDD588C42A49E6C43#1014';
+    const historical = createRegistryAccess({ ...readyRegistry, networkId });
+    expect(historical.isRegistryNetworkMatch(networkId)).toBe(false);
+    expect(historical.getSoraswapRegistry()).toMatchObject({ status: 'unavailable', contracts: [] });
+    expect(historical.getRegistryEntry('dlmm.dlmm_pool')).toBeNull();
+    expect(historical.resolveContractAddressForRole('spotRouter')).toBeNull();
+    expect(createRegistryAccess({ ...readyRegistry, networkId, sourceEnv: 'local' })
+      .isRegistryNetworkMatch(networkId)).toBe(true);
+  });
+
+  test('an unavailable registry exposes no contract addresses without deployment evidence', () => {
+    const fixture = {
       status: 'unavailable',
       sourceEnv: 'testnet',
       reason: 'current-deployment-evidence-required',
       contracts: []
-    });
-    expect(getRegistryNetworkId()).toBeNull();
-    expect(getRegistrySourceLabel()).toBe('testnet (deployment evidence unavailable)');
-    expect(getRegistryEntry('dlmm.dlmm_router')).toBeNull();
-    expect(resolveContractAddressForRole('spotRouter')).toBeNull();
-    expect(getModuleContractAddresses('dlmm')).toEqual([]);
-    expect(getContractRoleRegistryStatus('spotRouter', null)).toMatchObject({
+    } satisfies UnavailableSoraswapContractRegistry;
+    const unavailable = createRegistryAccess(fixture);
+    expect(unavailable.getSoraswapRegistry()).toEqual(fixture);
+    expect(unavailable.getRegistryNetworkId()).toBeNull();
+    expect(unavailable.getRegistrySourceLabel()).toBe('testnet (deployment evidence unavailable)');
+    expect(unavailable.getRegistryEntry('dlmm.dlmm_router')).toBeNull();
+    expect(unavailable.resolveContractAddressForRole('spotRouter')).toBeNull();
+    expect(unavailable.getModuleContractAddresses('dlmm')).toEqual([]);
+    expect(unavailable.getContractRoleRegistryStatus('spotRouter', null)).toMatchObject({
       contractAddress: null,
       status: 'registry-unavailable',
       ready: false
     });
-    expect(summarizeRegistryCoverage(null)).toMatchObject({
+    expect(unavailable.summarizeRegistryCoverage(null)).toMatchObject({
       status: 'unavailable',
       networkId: null,
       networkMatches: false,
       manifestTotal: 0,
       configuredRoleTotal: 0
     });
-    expect(summarizeModuleRegistryCoverage('dlmm', null)).toEqual({
+    expect(unavailable.summarizeModuleRegistryCoverage('dlmm', null)).toEqual({
       moduleId: 'dlmm',
       networkMatches: false,
       requiredRoleTotal: 2,
@@ -113,7 +118,7 @@ describe('registry helpers', () => {
       spotPool.contractAddress,
       spotRouter.contractAddress
     ]);
-    expect(n3xHub.entrypoints).toContain('main');
+    expect(n3xHub.entrypoints.views).toContain('main');
     expect(readyAccess.getRegistrySourceLabel()).toBe('testnet');
   });
 

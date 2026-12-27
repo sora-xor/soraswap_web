@@ -1,29 +1,34 @@
 --- a/javascript/iroha_js/src/connect.browser.js
 +++ b/javascript/iroha_js/src/connect.browser.js
-@@ -1516,6 +1516,7 @@
+@@ -1552,7 +1552,9 @@
+     accountId: approval.accountId,
+     networkId: approval.networkId,
      ...(approval.nativeIdentity === undefined ? {} : { nativeIdentity: approval.nativeIdentity }),
++    signingAlgorithm: approval.signingAlgorithm,
      signingPublicKey: Uint8Array.from(approval.signingPublicKey),
-     walletPublicKey: Uint8Array.from(approval.walletPublicKey),
 +    permissionBytes: Uint8Array.from(approval.permissionBytes),
+     walletCiphertext: Uint8Array.from(approval.walletCiphertext),
      signature: Uint8Array.from(approval.signature),
    });
- }
-@@ -1761,6 +1762,7 @@
+@@ -1825,7 +1827,9 @@
+             accountId: control.accountId,
+             networkId: preview.networkId,
              ...(nativeIdentity === undefined ? {} : { nativeIdentity }),
-             signingPublicKey: Uint8Array.from(signingPublicKey),
-             walletPublicKey: Uint8Array.from(control.walletPublicKey),
++            signingAlgorithm: connectSignatureSuite(approvedAlgorithm).algorithm,
+             signingPublicKey: Uint8Array.from(verified.publicKey),
 +            permissionBytes: Uint8Array.from(control.permissions),
+             walletCiphertext: Uint8Array.from(control.walletCiphertext),
              signature: Uint8Array.from(control.signature.signature),
            });
-           approval.resolve();
 --- a/javascript/iroha_js/connect.browser.d.ts
 +++ b/javascript/iroha_js/connect.browser.d.ts
-@@ -144,6 +144,8 @@
-   /** Ed25519 key cryptographically bound to `accountId` by wallet approval. */
+@@ -157,6 +157,9 @@
+    * (specs/account_id_commitment.md section 6.4). Never read out of the ID.
+    */
    readonly signingPublicKey: Uint8Array;
++  readonly signingAlgorithm: import("./index.js").CryptoAlgorithm;
 +  /** Exact Option<Permissions> bytes bound to the wallet approval. */
 +  readonly permissionBytes: Uint8Array;
-   /** Ephemeral X25519 key used only for the encrypted Connect transport. */
-   readonly walletPublicKey: Uint8Array;
+   /** ML-KEM-768 ciphertext used only for the encrypted Connect transport. */
+   readonly walletCiphertext: Uint8Array;
    readonly signature: Uint8Array;
- }

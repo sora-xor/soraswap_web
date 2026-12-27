@@ -9,7 +9,7 @@ import {
   type AssetDefinitionMetadata
 } from '@/services/assets';
 import {
-  createAuthorityFeePayment,
+  createAuthorityDraftRequest,
   fetchCoverManagerConfig,
   fetchFarmConfig,
   prepareContractCallDraft
@@ -275,9 +275,9 @@ watch(
     currentSlot.value = null;
 
     try {
-      const metrics = await toriiClient.fetchExplorerMetrics(context.toriiUrl);
+      const height = await toriiClient.fetchCommittedHeight(context.toriiUrl);
       if (requestId !== currentSlotRequestId) return;
-      currentSlot.value = metrics.blockHeight || null;
+      currentSlot.value = height || null;
     } catch {
       if (requestId !== currentSlotRequestId) return;
       currentSlot.value = null;
@@ -967,13 +967,12 @@ const prepareDraft = async () => {
         `No deployed contract address is configured for ${intent.contractKey}. Sync the registry from a live deployment before preparing Torii drafts.`
       );
     }
-    const request: ContractCallDraftRequest = {
+    const request = await createAuthorityDraftRequest(props.postCanonicalJson, {
       authority: authorityAccountId,
       contract_address: intent.contractAddress,
       entrypoint: intent.entrypoint,
-      payload: intent.payload,
-      fee_payment: createAuthorityFeePayment()
-    };
+      payload: intent.payload
+    }, draftAttempt.signal);
     const response = await prepareContractCallDraft(props.postCanonicalJson, request, draftAttempt.signal);
     if (!isCurrent()) return;
     draftRequest.value = request;

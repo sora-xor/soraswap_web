@@ -1,5 +1,6 @@
 import { onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter } from 'vue';
 import { toriiClient } from '@/services/torii';
+import { clearAssetAliasCache } from '@/services/assets';
 import type { RuntimeSnapshot } from '@/types';
 
 export const useToriiRuntime = (
@@ -13,29 +14,49 @@ export const useToriiRuntime = (
   const loading = ref(true);
   const error = ref<string | null>(null);
   let timer: number | null = null;
-  let requestGeneration = 0;
+  let active: { controller: AbortController; done: Promise<void> } | null = null;
 
-  const refresh = async () => {
-    const generation = ++requestGeneration;
+  const cancel = () => {
+    active?.controller.abort();
+    active = null;
+  };
+
+  const probe = async (signal: AbortSignal) => {
     const currentToriiUrl = toValue(toriiUrl);
     try {
       loading.value = snapshot.value.lastUpdatedAt === null;
+      // Keep the last result visible during background checks. Otherwise
+      // recovery actions disappear each time an offline endpoint is polled.
+      const endpoint = await toriiClient.probeEndpoint(currentToriiUrl, signal);
+      if (signal.aborted) return;
       error.value = null;
-      const endpoint = await toriiClient.probeEndpoint(currentToriiUrl);
-      if (generation !== requestGeneration) return;
+      if (snapshot.value.endpoint?.networkId !== endpoint.networkId) clearAssetAliasCache();
       snapshot.value = {
         endpoint,
         lastUpdatedAt: Date.now()
       };
     } catch (caught) {
-      if (generation !== requestGeneration) return;
+      if (signal.aborted) return;
+      clearAssetAliasCache();
       snapshot.value = { endpoint: null, lastUpdatedAt: Date.now() };
-      error.value = caught instanceof Error ? caught.message : String(caught);
+      error.value = caught instanceof Error && caught.name === 'TimeoutError'
+        ? 'Network verification timed out. Check your Torii URL and try again.'
+        : caught instanceof Error ? caught.message : String(caught);
     } finally {
-      if (generation === requestGeneration) {
-        loading.value = false;
-      }
+      if (!signal.aborted) loading.value = false;
     }
+  };
+
+  // An interval shorter than the Torii round trip must not continually
+  // supersede the only response that could clear an obsolete network proof.
+  const refresh = () => {
+    if (active) return active.done;
+    const controller = new AbortController();
+    const done = probe(controller.signal).finally(() => {
+      if (active?.controller === controller) active = null;
+    });
+    active = { controller, done };
+    return done;
   };
 
   const resetTimer = () => {
@@ -52,6 +73,8 @@ export const useToriiRuntime = (
   watch(
     () => toValue(toriiUrl),
     () => {
+      cancel();
+      clearAssetAliasCache();
       snapshot.value = { endpoint: null, lastUpdatedAt: null };
       error.value = null;
       void refresh();
@@ -68,7 +91,7 @@ export const useToriiRuntime = (
   );
 
   onScopeDispose(() => {
-    requestGeneration += 1;
+    cancel();
     if (timer !== null) {
       window.clearInterval(timer);
       timer = null;

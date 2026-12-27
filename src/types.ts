@@ -39,6 +39,7 @@ export interface RouteState {
 export type RegistrySourceEnv = 'testnet' | 'local';
 
 export interface SoraswapRegistryEntry {
+  chainDiscriminant: number;
   moduleId: string;
   contractKey: string;
   contractAlias: string;
@@ -47,7 +48,7 @@ export interface SoraswapRegistryEntry {
   dataspaceId: string;
   codeHashHex: string;
   abiHashHex: string;
-  entrypoints: string[];
+  entrypoints: { views: string[]; calls: string[] };
   sourcePath: string;
 }
 
@@ -143,6 +144,8 @@ export interface LiveConnectState {
   approvedAccountId: string | null;
   signingPublicKeyHex: string | null;
   canSignTransactions: boolean;
+  canRetryWithApproval: boolean;
+  transactionSigningBlocker: string | null;
   canAuthorizeTorii: boolean;
   pendingRequest: boolean;
   lastError: string | null;
@@ -154,6 +157,8 @@ export type ToriiCanonicalJsonPost = (input: {
   authority: string;
   body: unknown;
   signal?: AbortSignal;
+  /** Runs after HTTP authorization, immediately before the request leaves the browser. */
+  beforeDispatch?: () => void;
 }) => Promise<Response>;
 
 export interface ModuleSpec {
@@ -204,13 +209,12 @@ export interface ContractStateQuery {
 }
 
 export type ContractCallResponse = Omit<IrohaContractCallResponse, 'pipeline_status'> & {
-  pipeline_status?: PipelineTransactionStatusResponse | null;
+  pipeline_status: null;
 };
 
 export interface ContractCallSubmissionResponse extends ContractCallResponse {
   submitted: true;
   tx_hash_hex: string;
-  pipeline_status: PipelineTransactionStatusResponse;
   entrypoint_hash_hex: string;
   transaction_payload_b64: null;
   signing_message_b64: null;
@@ -237,6 +241,7 @@ export interface ContractStateEntry {
   value_b64?: string;
   value_len?: number;
   value_json?: unknown;
+  key_json?: unknown;
 }
 
 export interface ContractStateResponse {
@@ -469,6 +474,7 @@ export interface AssetDefinitionResponse {
   logo: string | null;
   metadata: Record<string, unknown>;
   balance_scope_policy: 'Global' | 'DataspaceRestricted';
+  owning_dataspace: string | null;
   owning_domain: string | null;
   owned_by: string;
   total_quantity: string;
@@ -488,7 +494,7 @@ export interface PipelineStatusPollResult {
 }
 
 export interface ContractCallSubmitResult {
-  response: ContractCallResponse;
+  response: ContractCallSubmissionResponse;
   pipelineStatus: PipelineTransactionStatusResponse | null;
   pipelineOutcome: PipelineStatusOutcome;
 }
